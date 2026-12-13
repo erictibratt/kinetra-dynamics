@@ -1,0 +1,15 @@
+{
+  "bore_m": 0.0845,
+  "stroke_m": 0.0928,
+  "rod_m": 0.154,
+  "compression_ratio": 12.5,
+  "bank_angle_deg": 90,
+  "cylinder_spacing_m": 0.092,
+  "firing_order": [1, 5, 4, 8, 6, 3, 7, 2],
+  "banks": [0, 0, 0, 0, 1, 1, 1, 1],
+  "intake_valve": [344, 574, 0.0105, 0.031],
+  "exhaust_valve": [133, 376, 0.010, 0.027],
+  "idle_rpm": 850,
+  "limit_rpm": 8250,
+  "cell_size_m": 0.020
+}

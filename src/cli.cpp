@@ -1,0 +1,203 @@
+#include "kinetra/audio.hpp"
+#include "kinetra/config.hpp"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <string_view>
+
+namespace {
+
+using namespace kinetra;
+using Clock = std::chrono::steady_clock;
+
+constexpr std::array scenarios{"start", "cold-idle", "warm-idle", "steady", "slow-sweep", "rapid-rev",
+                               "full-load", "partial-load", "release", "braking", "limiter", "shutdown"};
+
+bool validScenario(std::string_view name) {
+    return std::find(scenarios.begin(), scenarios.end(), name) != scenarios.end();
+}
+
+double number(std::string_view value) {
+    double result{};
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || !std::isfinite(result))
+        throw std::invalid_argument("invalid numeric argument");
+    return result;
+}
+
+Control scenario(std::string_view name, const EngineState& state) {
+    const double t = state.time;
+    Control input{0, 0, true, t < 0.9, {}};
+    if (t < 1.05) return input;
+    const double settle = t - 1.05;
+    const auto ramp = [settle](double duration) { return std::clamp(settle / duration, 0.0, 1.0); };
+    const auto govern = [&](double throttle, double target, double base) {
+        input.throttle = throttle;
+        input.brake = std::clamp(base + 0.36 * (state.rpm() - target), 0.0, 620.0)
+                    * std::clamp((state.rpm() - 650) / 650, 0.0, 1.0);
+    };
+    if (name == "steady") govern(0.42, 3200, 140);
+    else if (name == "slow-sweep") govern(0.64, 1300 + 5200 * ramp(6), 180);
+    else if (name == "rapid-rev") input.throttle = settle < 0.75 ? 0.9 : 0;
+    else if (name == "full-load") govern(1, 1500 + 6500 * ramp(5), 300);
+    else if (name == "partial-load") govern(0.3, 3000, 115);
+    else if (name == "release") input.throttle = settle < 1.25 ? 0.62 : 0;
+    else if (name == "braking") {
+        input.throttle = settle < 1.1 ? 0.74 : 0;
+        input.ignition = settle < 1.1;
+        input.brake = 22;
+    } else if (name == "limiter") input.throttle = 1;
+    else if (name == "shutdown") input.ignition = settle < 0.55;
+    return input;
+}
+
+void traceHeader(std::ostream& out) {
+    out << "time_s,rpm,crank_deg,throttle,shaft_nm,brake_nm,power_w,fuel_kg,plenum_pa,collector_pa,"
+           "collector_k,cyl1_pa,cyl1_k,cyl1_m3,tail0_flow_m3_s,tail1_flow_m3_s,intake_flow_m3_s,limiter\n";
+}
+
+void traceRow(std::ostream& out, const Engine& engine) {
+    const auto& s = engine.state();
+    const auto& cylinder = engine.cylinders().front();
+    const auto w = cylinder.state();
+    out << s.time << ',' << s.rpm() << ',' << s.angle / degrees << ',' << s.throttle << ','
+        << s.shaftTorque << ',' << s.brakeTorque << ',' << s.power << ',' << s.fuelUsed << ','
+        << s.intakePressure << ',' << s.exhaustPressure << ',' << s.exhaustTemperature << ','
+        << w.p << ',' << w.temperature() << ',' << cylinder.volume << ',' << s.exhaustFlow[0] << ','
+        << s.exhaustFlow[1] << ',' << s.intakeFlow << ',' << s.limiter << '\n';
+}
+
+int run(int argc, char** argv) {
+    std::filesystem::path configFile, wavFile, traceFile;
+    std::string_view name = "start";
+    double seconds = 2.4, fixed = 0, listener = 1.65;
+    int rate = 48000;
+    bool acoustics = false;
+    AudioMix mix;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view key = argv[i];
+        if (key == "--help") {
+            std::cout << "kinetra_cli [--config FILE] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
+                         "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
+                         "Scenarios:";
+            for (const auto option : scenarios) std::cout << ' ' << option;
+            std::cout << '\n';
+            return 0;
+        }
+        if (key == "--audio") { acoustics = true; continue; }
+        if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
+        const auto* value = argv[++i];
+        if (key == "--config") configFile = value;
+        else if (key == "--wav") { wavFile = value; acoustics = true; }
+        else if (key == "--trace") traceFile = value;
+        else if (key == "--scenario") name = value;
+        else if (key == "--seconds") seconds = number(value);
+        else if (key == "--fixed-dt") fixed = number(value);
+        else if (key == "--listener-distance") listener = number(value);
+        else if (key == "--rate") {
+            const auto requested = number(value);
+            if (requested != 48000 && requested != 96000) throw std::invalid_argument("expected 48000 or 96000 Hz");
+            rate = static_cast<int>(requested);
+        } else if (key == "--layer") {
+            const std::string_view layer = value;
+            mix = {layer == "exhaust", layer == "intake", layer == "mechanical", layer == "turbulence"};
+            if (!mix.exhaust && !mix.intake && !mix.mechanical && !mix.turbulence)
+                throw std::invalid_argument("expected exhaust, intake, mechanical or turbulence");
+        } else throw std::invalid_argument("unknown option " + std::string(key));
+    }
+    if (!validScenario(name) || !(seconds > 0 && seconds < 600) || fixed < 0)
+        throw std::invalid_argument("invalid scenario, duration or fixed timestep");
+    auto cfg = configFile.empty() ? EngineConfig{} : loadConfig(configFile);
+    if (name == "cold-idle") cfg.wallTemperature = roomTemperature;
+    Engine engine(cfg);
+    engine.enableProfiling(true);
+    std::unique_ptr<Acoustics> mixer;
+    std::unique_ptr<WavWriter> wav;
+    std::ofstream trace;
+    if (acoustics) mixer = std::make_unique<Acoustics>(rate, listener);
+    if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate);
+    if (!traceFile.empty()) {
+        trace.open(traceFile);
+        if (!trace) throw std::runtime_error("cannot open trace output");
+        trace << std::setprecision(10);
+        traceHeader(trace);
+    }
+    const auto before = engine.inventory();
+    const auto start = Clock::now();
+    double nextTrace{}, peakRpm{}, peakPressure{}, audioSeconds{}, audioPeak{}, squares{};
+    std::uint64_t audioFrames{}, clips{}, limiterSteps{};
+    while (engine.state().time < seconds - 1e-12) {
+        auto input = scenario(name, engine.state());
+        const double remaining = seconds - engine.state().time;
+        if (fixed > 0 && fixed <= remaining) input.fixedStep = fixed;
+        engine.step(input, std::min(1.0 / 30000, remaining));
+        const auto& state = engine.state();
+        peakRpm = std::max(peakRpm, state.rpm());
+        peakPressure = std::max(peakPressure, engine.cylinders().front().state().p);
+        if (state.limiter) ++limiterSteps;
+        if (mixer) {
+            const auto begin = Clock::now();
+            const auto frames = mixer->update(state, mix);
+            audioSeconds += std::chrono::duration<double>(Clock::now() - begin).count();
+            for (int i = 0; i < frames.count; ++i) {
+                const auto frame = frames.values[i];
+                const auto peak = std::max(std::abs(frame.left), std::abs(frame.right));
+                audioPeak = std::max(audioPeak, static_cast<double>(peak));
+                if (peak >= 1) ++clips;
+                squares += (frame.left * frame.left + frame.right * frame.right) * 0.5;
+                ++audioFrames;
+                if (wav) wav->append(frame);
+            }
+        }
+        if (trace.is_open() && state.time >= nextTrace) {
+            traceRow(trace, engine);
+            nextTrace += 0.00025;
+        }
+    }
+    if (wav) wav->finish();
+    if (trace.is_open()) {
+        trace.close();
+        if (!trace) throw std::runtime_error("trace write failed");
+    }
+    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    const auto after = engine.inventory();
+    const auto balance = engine.balance();
+    const auto profile = engine.profile();
+    const auto state = engine.state();
+    const double expected = balance.ambient.energy + balance.fuelSensible + balance.combustion
+                          + balance.cylinderHeat + balance.ductHeat - balance.cylinderWork;
+    std::cout << std::setprecision(10)
+              << "scenario=" << name << " cells=" << engine.cellCount() << " steps=" << profile.steps
+              << " retries=" << profile.retries << " first_order_steps=" << profile.firstOrder << '\n'
+              << "sim_s=" << state.time << " wall_s=" << wall << " real_time_factor=" << state.time / wall
+              << " cell_updates_s=" << engine.cellCount() * profile.steps / wall
+              << " mean_step_us=" << 1e6 * state.time / profile.steps << '\n'
+              << "cfl_s=" << profile.stableSeconds << " cfd_s=" << profile.pipeSeconds
+              << " coupling_s=" << profile.couplingSeconds << " thermodynamics_s=" << profile.cylinderSeconds
+              << " audio_s=" << audioSeconds << '\n'
+              << "final_rpm=" << state.rpm() << " peak_rpm=" << peakRpm << " cyl1_peak_pa=" << peakPressure
+              << " exhaust_k=" << state.exhaustTemperature << " limiter_steps=" << limiterSteps << '\n'
+              << "mass_residual_kg=" << after.mass - before.mass - balance.ambient.mass - balance.fuel
+              << " energy_residual_j=" << after.energy - before.energy - expected << '\n';
+    if (mixer) std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
+                         << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
+                         << " clipped_frames=" << clips << '\n';
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try { return run(argc, argv); }
+    catch (const std::exception& cause) {
+        std::cerr << "Kinetra: " << cause.what() << '\n';
+        return 1;
+    }
+}

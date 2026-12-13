@@ -1,0 +1,67 @@
+#pragma once
+
+#include <numbers>
+#include <vector>
+
+namespace kinetra {
+
+inline constexpr double pi = std::numbers::pi_v<double>;
+inline constexpr double degrees = pi / 180.0;
+inline constexpr double cycle = 4.0 * pi;
+
+struct ValveTiming {
+    double open;
+    double close;
+    double lift;
+    double diameter;
+};
+
+struct EngineConfig {
+    double bore = 0.0845, stroke = 0.0928, rod = 0.154, compression = 12.5;
+    double bankAngle = 90, cylinderSpacing = 0.092;
+    std::vector<int> firingOrder{1, 5, 4, 8, 6, 3, 7, 2};
+    std::vector<int> banks{0, 0, 0, 0, 1, 1, 1, 1};
+    std::vector<double> crankPhase{-1, -1, -1, -1, -1, -1, -1, -1};
+    ValveTiming intake{344, 574, 0.0105, 0.031};
+    ValveTiming exhaust{133, 376, 0.0100, 0.027};
+    double inertia = 0.25, flywheel = 0.12, baseFriction = 12, viscousFriction = 0.035;
+    double idleRpm = 850, limitRpm = 8250, starterTorque = 210, starterRpm = 410;
+    double ignitionAdvance = 20, burnDegrees = 57, efficiency = 0.88, airFuelRatio = 13.4;
+    double wallTemperature = 415, heatTransfer = 290;
+    double dx = 0.020, intakeRunner = 0.31, intakeDiameter = 0.043;
+    double exhaustRunner = 0.48, exhaustDiameter = 0.039;
+    double plenumVolume = 0.0040, collectorVolume = 0.0011, throttleDiameter = 0.079;
+    double tailLength = 1.24, tailDiameter = 0.062, airboxLength = 0.44, airboxDiameter = 0.083;
+    double mufflerLength = 0.26, mufflerDiameter = 0.108, exhaustFriction = 0.024;
+    double catalyticLoss = 0.30, resonatorLength = 0.14, resonatorDiameter = 0.024;
+    double airFilterLoss = 0.08, exhaustHeatTransfer = 48;
+
+    [[nodiscard]] double pistonArea() const;
+    [[nodiscard]] double displacement() const;
+    void validate() const;
+};
+
+struct Slider {
+    double crownFromTdc;
+    double volume;
+    double volumeDerivative;
+    double pinAlongBank;
+    double journalAlongBank;
+    double journalAcrossBank;
+};
+
+struct CylinderGeometry {
+    double firingAngle;
+    double phase;
+    double bankAngle;
+    double station;
+    int bank;
+};
+
+[[nodiscard]] double wrap(double angle, double period);
+[[nodiscard]] Slider slider(const EngineConfig& cfg, double localAngle);
+[[nodiscard]] double valveLift(const ValveTiming& valve, double localAngle);
+[[nodiscard]] double valveArea(const ValveTiming& valve, double lift);
+[[nodiscard]] std::vector<CylinderGeometry> geometry(const EngineConfig& cfg);
+
+} // namespace kinetra
