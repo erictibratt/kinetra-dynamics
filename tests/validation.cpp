@@ -1,5 +1,9 @@
 #include "kinetra/config.hpp"
+#include "kinetra/audio.hpp"
 #include "kinetra/pipe.hpp"
+#ifdef KINETRA_HAS_CUDA
+#include "kinetra/cuda_backend.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -136,6 +140,7 @@ void acoustics() {
     const auto coarse = acousticMode(64, 0.44, false);
     const auto fine = acousticMode(128, 0.44, false);
     const auto lowDt = acousticMode(128, 0.055, false);
+    const auto middleDt = acousticMode(128, 0.22, false);
     const auto closed = acousticMode(128, 0.44, true);
     metric("acoustic normalized RMS 64 cells", coarse.error);
     metric("acoustic normalized RMS 128 cells", fine.error);
@@ -143,9 +148,12 @@ void acoustics() {
     metric("acoustic phase error rad per period", fine.phase);
     metric("acoustic amplitude retained", fine.amplitude);
     metric("timestep sweep phase delta rad", std::abs(fine.phase - lowDt.phase));
+    const double temporalOrder = std::log2(std::abs(fine.phase-lowDt.phase)/std::abs(middleDt.phase-lowDt.phase));
+    metric("acoustic temporal order estimate",temporalOrder);
     metric("closed-closed fundamental period return RMS", closed.error);
     check(fine.error < 0.008 && coarse.error / fine.error > 2.5, "smooth acoustic convergence");
     check(std::abs(fine.phase - lowDt.phase) < 0.003 && fine.amplitude > 0.995, "acoustic dispersion or dissipation");
+    check(temporalOrder>1.6&&temporalOrder<2.8,"Runge–Kutta time convergence");
     check(closed.error < 0.006, "closed pipe resonance");
     const double wall = reflected(BoundaryType::wall);
     const double release = reflected(BoundaryType::pressureRelease);
@@ -154,6 +162,23 @@ void acoustics() {
     metric("pressure-release reflected pulse fraction", release);
     metric("anechoic reflected pulse fraction", matched);
     check(wall > 0.92 && release < -0.92 && std::abs(matched) < 0.01, "pulse reflection / radiation boundary");
+    for (double frequency : {300.0,3000.0}) {
+        constexpr double radius=0.031, dt=2e-6;
+        const double tau=2*0.6133*radius/air.soundSpeed();
+        double incoming=0, sine=0, cosine=0;
+        const int count=static_cast<int>(10/(frequency*dt));
+        for(int i=0;i<count;++i) {
+            const double phase=2*pi*frequency*i*dt;
+            auto w=air;
+            w.p+=2*std::sin(phase);
+            incoming=reflectedPressure(incoming,w,air,1,radius,dt);
+            if(i>=count/2) { sine+=incoming*std::sin(phase); cosine+=incoming*std::cos(phase); }
+        }
+        const double amplitude=2*std::hypot(sine,cosine)/(count-count/2);
+        const double exact=1/std::sqrt(1+std::pow(2*pi*frequency*tau,2));
+        metric(frequency<1000?"300 Hz radiation reflection magnitude":"3 kHz radiation reflection magnitude",amplitude);
+        check(std::abs(amplitude-exact)<0.002,"outlet radiation impedance");
+    }
 }
 
 void geometryFlow() {
@@ -205,15 +230,127 @@ void geometryFlow() {
     check(error < 0.018, "isentropic variable-area nozzle");
 }
 
+void expansion() {
+    Pipe tube(1,160,1,{1,-2,0.4,1});
+    for(int i=80;i<tube.size();++i) tube.set(i,{1,2,0.4,0});
+    const auto initial=tube.integral();
+    tube.advance(0.06);
+    const auto final=tube.integral();
+    check(std::abs(final.mass-initial.mass)<1e-12&&std::abs(final.energy-initial.energy)<1e-12,"expansion conservation");
+    const auto trough=tube.at(79);
+    metric("double-rarefaction minimum central density",trough.rho);
+    metric("double-rarefaction minimum central pressure",trough.p);
+    check(trough.rho>0&&trough.rho<0.15&&trough.p>0&&trough.p<0.045,"strong expansion positivity");
+}
+
+void balance(const Engine& engine,Gas initial) {
+    const auto final=engine.inventory();
+    const auto ledger=engine.balance();
+    const auto mass=final.mass-initial.mass-ledger.ambient.mass-ledger.fuel;
+    const auto energy=final.energy-initial.energy-(ledger.ambient.energy+ledger.fuelSensible+ledger.combustion+
+         ledger.cylinderHeat+ledger.ductHeat-ledger.cylinderWork);
+    metric("coupled gas mass residual kg",std::abs(mass));
+    metric("coupled gas energy residual J",std::abs(energy));
+    check(std::abs(mass)<2e-10&&std::abs(energy)<5e-5,"pipe/valve/junction mass or energy balance");
+}
+
+void engineOperations(EngineConfig cfg,bool cuda) {
+    cfg.crossover=cuda?2:0;
+    Engine engine(cfg);
+    if(cuda) engine.setCuda(true);
+    else engine.setThreadCount(3);
+    const auto before=engine.inventory();
+    double peakPressure=0;
+    auto acoustics=std::make_unique<Acoustics>();
+    std::uint64_t outputFrames{};
+    double audioPeak=0;
+    auto run=[&](double duration,Control input) {
+        const double stop=engine.state().time+duration;
+        const double start=engine.state().time;
+        double mean=0;
+        while(stop-engine.state().time>1e-11) {
+            const double dt=engine.step(input,std::min(stop-engine.state().time,1.0/30000));
+            const auto& state=engine.state();
+            mean+=state.rpm()*dt;
+            peakPressure=std::max(peakPressure,engine.cylinders()[0].state().p);
+            const auto audio=acoustics->update(state);
+            outputFrames+=audio.count;
+            for(int i=0;i<audio.count;++i)
+                audioPeak=std::max({audioPeak,double(std::abs(audio.values[i].left)),double(std::abs(audio.values[i].right))});
+        }
+        return mean/(stop-start);
+    };
+    if(cuda) {
+        run(0.14,{0,0,true,true,{}});
+        engine.refreshFields();
+        balance(engine,before);
+        check(engine.state().rpm()>100,"CUDA cranking");
+#ifdef KINETRA_HAS_CUDA
+        Pipe parallel(1,400,1,{1,0,1,1});
+        for(int i=200;i<400;++i) parallel.set(i,{0.125,0,0.1,0});
+        CudaNetwork device({&parallel,1});
+        constexpr int subdivisions=500;
+        device.advanceFixed({&parallel,1},0.2/subdivisions,subdivisions);
+        device.download({&parallel,1});
+        double error=0;
+        for(int i=0;i<400;++i) error+=std::abs(parallel.at(i).rho-exactSod((i+0.5)/400).rho)/400;
+        metric("CUDA Sod density L1",error);
+        check(error<0.006,"CUDA shock tube");
+#endif
+        return;
+    }
+    const auto start=run(0.85,{0,0,true,true,{}});
+    check(start>400,"engine start");
+    run(3.35,{0,0,true,false,{}});
+    const auto idle=run(1.0,{0,0,true,false,{}});
+    metric("warm idle mean RPM",idle);
+    check(idle>680&&idle<1110,"engine idle");
+    const auto rev=run(0.55,{0.72,0,true,false,{}});
+    const double preBrake=engine.state().rpm();
+    metric("unloaded peak before dyno RPM",preBrake);
+    check(rev>idle&&preBrake>2200,"free rev under combustion torque");
+    const auto loaded=run(0.60,{0.30,580,true,false,{}});
+    const double postBrake=engine.state().rpm();
+    metric("RPM after applying dynamometer load",postBrake);
+    check(postBrake<preBrake-300 && loaded<preBrake,"dynamometer response");
+    run(1.1,{0,650,false,false,{}});
+    metric("stalled RPM",engine.state().rpm());
+    check(engine.state().rpm()<20,"stall under load");
+    const auto restart=run(0.85,{0,0,true,true,{}});
+    metric("restart mean RPM",restart);
+    check(restart>350,"starter restart");
+    metric("cylinder peak pressure Pa",peakPressure);
+    metric("offline audio peak full scale",audioPeak);
+    check(peakPressure>2e6&&peakPressure<15e6,"combustion pressure");
+    check(audioPeak>0.005&&audioPeak<0.98,"physical audio level");
+    check(std::abs(double(outputFrames)-engine.state().time*48000)<1.01,"adaptive uniform audio sampling");
+    balance(engine,before);
+
+    cfg.crossover=1;
+    Engine crossover(cfg);
+    const auto inventory=crossover.inventory();
+    const double duration=0.075;
+    while(crossover.state().time<duration)
+        crossover.step({0.2,0,true,true,{}},std::min(duration-crossover.state().time,1.0/30000));
+    balance(crossover,inventory);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 2) throw std::runtime_error("expected path to V8 configuration");
-        mechanics(argv[1]);
-        sod();
-        acoustics();
-        geometryFlow();
+        if (argc<2||argc>3) throw std::runtime_error("expected path to V8 configuration and optional test mode");
+        if(argc==3) {
+            const std::string option=argv[2];
+            if(option!="--engine"&&option!="--cuda") throw std::runtime_error("unknown test mode");
+            engineOperations(loadConfig(argv[1]),option=="--cuda");
+        } else {
+            mechanics(argv[1]);
+            sod();
+            acoustics();
+            geometryFlow();
+            expansion();
+        }
         std::cout << "Validation passed\n";
         return 0;
     } catch (const std::exception& error) {

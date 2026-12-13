@@ -1,0 +1,37 @@
+# Kinetra Dynamics
+
+Kinetra is a native Windows engine test bench for an Audi-inspired 4.2 L crossplane V8. It combines independent cylinder thermodynamics, bidirectional compressible intake and exhaust flow, a torque-driven crankshaft, an interactive OpenGL viewport and physically sourced stereo audio.
+
+Run `out\kinetra.exe` after building. Click **Start** to crank the engine. Adjust **Throttle** and **Dyno brake** to change the operating point. **Torque load** switches between manual brake torque and a speed-holding brake controller. The viewport toolbar selects the cutaway, exploded and gas field modes. Drag to orbit, right-drag to pan and scroll to zoom. Space pauses, Enter engages the starter, and Home resets the camera. **Step** advances one physics step while paused.
+
+**Edit JSON**, **Open engine** and **Save engine** expose the entire configuration. Applying an edit rebuilds the simulation and procedural geometry. **Components** controls individual subsystem visibility. Choose an audio device, buffer size or source layer in the side panel. **Record WAV** writes the generated engine stream. **Device test tone** checks the Windows playback path.
+
+## Build on Windows
+
+Use the x64 MSVC developer environment with a Windows SDK, CMake 3.25 or newer and Ninja available. CUDA builds also require a compatible CUDA Toolkit and MSVC host compiler. The measured configuration used MSVC 19.44, CUDA 13.0 and architecture 86 for the RTX 3060 Ti. The shell script accepts `-ToolchainRoot` for an existing portable `msvc/` and optional `cuda/` toolchain.
+
+```powershell
+./scripts/build.ps1 -Test -Install
+./scripts/build.ps1 -Cuda -Test -Install
+./out/kinetra.exe --config configs/v8.json
+```
+
+The desktop application uses Win32, WGL/OpenGL and the Windows wave output API. The portable core and CLI build with a C++20 toolchain using `-DKINETRA_DESKTOP=OFF`. CUDA and runtime-dispatched AVX2 are optional. Set `KINETRA_AVX2=OFF` for the portable scalar code path.
+
+## Headless scenarios and reports
+
+```powershell
+New-Item -ItemType Directory -Force captures | Out-Null
+./out/kinetra_cli.exe --scenario full-load --threads 4 --seconds 8 --wav captures/full-load.wav --trace captures/full-load.csv
+./out/kinetra_cli.exe --scenario start --backend cuda --seconds 0.14
+./out/kinetra_bench.exe --cuda --steps 256
+python scripts/record_scenarios.py --exe out/kinetra_cli.exe --output captures/audio
+python scripts/audio_analysis.py captures/full-load.wav --trace captures/full-load.csv --json captures/full-load.json --svg captures/full-load.svg
+python scripts/dyno_report.py captures/full-load.csv --out captures/dyno
+```
+
+For a reproducible desktop run, use `kinetra.exe --capture captures/view.bmp --log captures/desktop.txt --seconds 8 --threads 4`. Add `--scenario full-load` for the dyno sweep or `--backend cuda` to exercise CUDA alongside OpenGL. The log records rendered frames, engine simulation time, diagnostics and the estimated audio queue latency. The standalone benchmark isolates pipe throughput and checks CPU/CUDA agreement.
+
+The JSON examples include a crossplane V8 and an inline four. Units appear in JSON keys. A valve array gives crank degrees for opening and closing, lift in meters, valve head diameter in meters, and an optional dimensionless nose-shape coefficient. Crank angle zero corresponds to firing TDC for the relevant cylinder. The default `crank_phase_deg` value of `-1` derives a throw phase from the firing order. The `exhaust_crossover` values are `0` for separate banks, `1` for an H branch, and `2` for a shared X junction.
+
+See [validation](VALIDATION.md), [performance](BENCHMARKS.md), [acoustics](AUDIO_QUALITY.md) and [architecture](ARCHITECTURE.md) for measured results and model limitations.

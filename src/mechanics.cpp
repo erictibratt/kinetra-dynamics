@@ -33,7 +33,8 @@ double valveLift(const ValveTiming& valve, double localAngle) {
     const double t = wrap(localAngle - valve.open * degrees, cycle) / ((valve.close - valve.open) * degrees);
     if (t >= 1) return 0;
     const double sine = std::sin(pi * t);
-    return valve.lift * sine * sine;
+    const double lift = sine*sine;
+    return valve.lift*lift*(1+valve.nose*(1-lift));
 }
 
 double valveArea(const ValveTiming& valve, double lift) {

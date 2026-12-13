@@ -42,8 +42,9 @@ KINETRA_HD inline Primitive primitive(Gas q) {
 }
 
 KINETRA_HD inline bool physical(Gas q) {
-    return q.mass > 0 && q.mass < HUGE_VAL && fabs(q.momentum) < HUGE_VAL
-        && q.energy > 0.5 * q.momentum * q.momentum / q.mass && q.energy < HUGE_VAL
+    constexpr double limit=1.7976931348623157e308;
+    return q.mass > 0 && q.mass <= limit && fabs(q.momentum) <= limit
+        && q.energy > 0.5 * q.momentum * q.momentum / q.mass && q.energy <= limit
         && q.fresh >= -1e-10 * q.mass && q.fresh <= (1.0 + 1e-10) * q.mass;
 }
 
@@ -58,13 +59,8 @@ KINETRA_HD inline Gas hllc(Primitive left, Primitive right) {
     const Gas l = conservative(left), r = conservative(right);
     const Gas fl = eulerFlux(left, l), fr = eulerFlux(right, r);
     const double al = left.soundSpeed(), ar = right.soundSpeed();
-    const double rl = sqrt(left.rho), rr = sqrt(right.rho);
-    const double u = (rl * left.u + rr * right.u) / (rl + rr);
-    const double du = right.u - left.u;
-    const double a = sqrt((rl * al * al + rr * ar * ar) / (rl + rr)
-                        + (gammaGas - 1) * 0.5 * rl * rr * du * du / ((rl + rr) * (rl + rr)));
-    const double sl = lower(left.u - al, u - a);
-    const double sr = upper(right.u + ar, u + a);
+    const double sl = lower(left.u - al, right.u - ar);
+    const double sr = upper(left.u + al, right.u + ar);
     if (sl >= 0) return fl;
     if (sr <= 0) return fr;
     const double ml = left.rho * (sl - left.u);
@@ -81,7 +77,13 @@ KINETRA_HD inline Gas hllc(Primitive left, Primitive right) {
             density * w.freshFraction};
         if (physical(star)) return (positive ? fl : fr) + (star - q) * s;
     }
-    return (fl * sr - fr * sl + (r - l) * (sl * sr)) * (1.0 / (sr - sl));
+    const double rl = sqrt(left.rho), rr = sqrt(right.rho);
+    const double u = (rl * left.u + rr * right.u) / (rl + rr);
+    const double du = right.u - left.u;
+    const double a = sqrt((rl * al * al + rr * ar * ar) / (rl + rr)
+                        + (gammaGas - 1) * 0.5 * rl * rr * du * du / ((rl + rr) * (rl + rr)));
+    const double lo = lower(sl, u - a), hi = upper(sr, u + a);
+    return (fl * hi - fr * lo + (r - l) * (lo * hi)) * (1.0 / (hi - lo));
 }
 
 KINETRA_HD inline double minmod(double before, double middle, double after) {
@@ -103,6 +105,7 @@ KINETRA_HD inline Primitive reconstruct(Primitive w, Primitive gradient, double 
 
 // Signed isentropic orifice mass flow (positive from A to B), using upstream stagnation data.
 inline double orifice(Primitive a, Primitive b, double effectiveArea) {
+    if (effectiveArea == 0) return 0;
     const double g = gammaGas;
     constexpr double criticalRatio = 0.5282817877171742;
     const bool forwards = a.p >= b.p;
@@ -111,6 +114,17 @@ inline double orifice(Primitive a, Primitive b, double effectiveArea) {
     const double phi = sqrt(2 * g / (g - 1) * std::pow(ratio, 2 / g)
                            * -std::expm1((g - 1) / g * std::log(ratio)));
     return (forwards ? 1 : -1) * effectiveArea * phi * upstream.p / sqrt(gasR * upstream.temperature());
+}
+
+// Incoming characteristic of a compact, unflanged outlet. The matched high
+// frequency resistance and low-frequency inertance form a positive-real load.
+inline double reflectedPressure(double prior, Primitive inside, Primitive outsideAir,
+                                double normal, double radius, double dt) {
+    const double speed=outsideAir.soundSpeed();
+    const double impedance=outsideAir.rho*speed;
+    const double outgoing=0.5*((inside.p-outsideAir.p)+normal*impedance*(inside.u-outsideAir.u));
+    const double timeConstant=2*0.6133*radius/speed;
+    return prior+(prior+outgoing)*std::expm1(-dt/timeConstant);
 }
 
 } // namespace kinetra

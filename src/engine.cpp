@@ -1,10 +1,19 @@
 #include "kinetra/engine.hpp"
+#ifdef KINETRA_HAS_CUDA
+#include "kinetra/cuda_backend.hpp"
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace kinetra {
 namespace {
@@ -33,21 +42,139 @@ double draw(std::uint32_t& seed) {
     return static_cast<double>(seed) / 4294967296.0;
 }
 
+Primitive stagnation(Primitive pipeState) {
+    const double ratio=1+(gammaGas-1)*0.5*pipeState.u*pipeState.u*pipeState.rho/(gammaGas*pipeState.p);
+    const double pressure=pipeState.p*ratio*ratio*ratio*std::sqrt(ratio);
+    return {pressure/(gasR*pipeState.temperature()*ratio),0,pressure,pipeState.freshFraction};
+}
+
 Gas restriction(Primitive a, Primitive b, double throat, double lineArea,
                  Primitive inside, bool pipeOnRight) {
-    const double flow = orifice(a, b, throat) / lineArea;
-    const auto source = flow >= 0 ? a : b;
+    const Primitive reflected{inside.rho, -inside.u, inside.p, inside.freshFraction};
+    const double wallPressure = pipeOnRight ? hllc(reflected, inside).momentum : hllc(inside, reflected).momentum;
+    if(throat<=0) return {0,wallPressure,0,0};
+    const Primitive upstreamA=!pipeOnRight&&a.u>0?stagnation(a):a;
+    const Primitive upstreamB=pipeOnRight&&b.u<0?stagnation(b):b;
+    const double flow = orifice(upstreamA,upstreamB,throat)/lineArea;
+    const auto source = flow >= 0 ? upstreamA : upstreamB;
     const double enthalpy = cpGas * source.temperature() + 0.5 * source.u * source.u;
     const bool intoPipe = (pipeOnRight && flow >= 0) || (!pipeOnRight && flow < 0);
     const double speed = intoPipe ? std::abs(flow) / source.rho : std::abs(inside.u);
-    const Primitive reflected{inside.rho, -inside.u, inside.p, inside.freshFraction};
-    const double wallPressure = pipeOnRight ? hllc(reflected, inside).momentum : hllc(inside, reflected).momentum;
     const double opening = std::min(throat / lineArea, 1.0);
     const double pressure = wallPressure * (1 - opening) + inside.p * opening;
     return {flow, pressure + std::abs(flow) * speed, flow * enthalpy, flow * source.freshFraction};
 }
 
 } // namespace
+
+class Engine::Dispatch {
+public:
+    Dispatch(std::vector<Pipe>& pipes,unsigned count) : pipes_(pipes), groups_(count) {
+        std::vector<std::size_t> order(pipes.size());
+        std::iota(order.begin(),order.end(),std::size_t{});
+        std::sort(order.begin(),order.end(),[&](auto a,auto b){return pipes[a].size()>pipes[b].size();});
+        std::vector<int> work(count);
+        for(const auto pipe:order) {
+            const auto group=static_cast<std::size_t>(std::min_element(work.begin(),work.end())-work.begin());
+            groups_[group].indices.push_back(pipe);
+            work[group]+=pipes[pipe].size();
+        }
+        try {
+            for(unsigned i=1;i<count;++i) workers_.emplace_back([this,i]{run(i);});
+        } catch(...) {
+            stop();
+            throw;
+        }
+    }
+
+    ~Dispatch() { stop(); }
+
+    [[nodiscard]] bool stage(double dt,bool linear) {
+        dt_=dt;
+        linear_=linear;
+        const auto token=generation_.fetch_add(1)+1;
+        if(sleeping_.load()>0) generation_.notify_all();
+        bool valid=work(groups_.front());
+        for(unsigned i=1;i<groups_.size();++i) {
+            auto& g=groups_[i];
+            unsigned spins=0;
+            auto done=g.done.load(std::memory_order_acquire);
+            while(done!=token) {
+                if(++spins<4800) {
+                    pause();
+                } else {
+                    g.waiting.store(true);
+                    if(g.done.load()==done) g.done.wait(done,std::memory_order_relaxed);
+                    g.waiting.store(false);
+                }
+                done=g.done.load(std::memory_order_acquire);
+            }
+            valid &= g.valid;
+        }
+        return valid;
+    }
+
+private:
+    struct alignas(64) Group {
+        std::vector<std::size_t> indices;
+        std::atomic<std::uint64_t> done{};
+        std::atomic<bool> waiting{};
+        bool valid{};
+    };
+
+    static void pause() {
+#if defined(_M_X64) || defined(__x86_64__)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    bool work(const Group& group) {
+        for(const auto i:group.indices) if(!pipes_[i].stage(dt_,linear_)) return false;
+        return true;
+    }
+
+    void run(unsigned index) {
+        std::uint64_t seen=0;
+        auto& group=groups_[index];
+        for(;;) {
+            auto token=generation_.load(std::memory_order_acquire);
+            unsigned spins=0;
+            while(token==seen) {
+                if(++spins<4800) {
+                    pause();
+                } else {
+                    sleeping_.fetch_add(1);
+                    if(generation_.load()==seen) generation_.wait(seen,std::memory_order_relaxed);
+                    sleeping_.fetch_sub(1);
+                }
+                token=generation_.load(std::memory_order_acquire);
+            }
+            if(stopping_.load(std::memory_order_acquire)) return;
+            group.valid=work(group);
+            group.done.store(token);
+            if(group.waiting.load()) group.done.notify_one();
+            seen=token;
+        }
+    }
+
+    void stop() {
+        stopping_.store(true,std::memory_order_release);
+        generation_.fetch_add(1,std::memory_order_release);
+        generation_.notify_all();
+        for(auto& thread:workers_) if(thread.joinable()) thread.join();
+    }
+
+    std::vector<Pipe>& pipes_;
+    std::vector<Group> groups_;
+    std::vector<std::thread> workers_;
+    std::atomic<bool> stopping_{};
+    std::atomic<unsigned> sleeping_{};
+    alignas(64) std::atomic<std::uint64_t> generation_{};
+    double dt_{};
+    bool linear_{};
+};
 
 Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     config_.validate();
@@ -58,10 +185,10 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     plenum_ = {conservative(ambient) * config_.plenumVolume, config_.plenumVolume};
     const Primitive exhaustInitial{atmosphere / (gasR * roomTemperature), 0, atmosphere, 0};
     for (auto& tank : collectors_) tank = {conservative(exhaustInitial) * config_.collectorVolume, config_.collectorVolume};
-    airbox_ = addPipe(PipeRole::airbox, 0, config_.airboxLength + 0.61 * config_.airboxDiameter / 2,
+    airbox_ = addPipe(PipeRole::airbox, 0, config_.airboxLength,
                       config_.airboxDiameter, ambient);
     auto& airbox = pipes_[airbox_];
-    airbox.left.type = BoundaryType::pressureRelease;
+    airbox.left.type = BoundaryType::radiation;
     const std::vector<double> inlet(airbox.size() + 1, airbox.area(0));
     std::vector<double> filter(airbox.size());
     filter[airbox.size() / 4] = config_.airFilterLoss;
@@ -79,10 +206,10 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
         runner.setGeometry(faces, config_.exhaustFriction, config_.exhaustHeatTransfer, config_.wallTemperature + 70);
         const int bank = layout_[i].bank;
         if (tails_[bank] >= 0) continue;
-        const double tailLength = config_.tailLength + 0.61 * config_.tailDiameter / 2;
+        const double tailLength = config_.tailLength;
         tails_[bank] = addPipe(PipeRole::tailpipe, bank, tailLength, config_.tailDiameter, exhaustInitial);
         auto& tail = pipes_[tails_[bank]];
-        tail.right.type = BoundaryType::pressureRelease;
+        tail.right.type = BoundaryType::radiation;
         std::vector<double> tailFaces(tail.size() + 1, area(config_.tailDiameter));
         std::vector<double> losses(tail.size());
         losses[tail.size() / 6] = config_.catalyticLoss;
@@ -95,6 +222,78 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
         tail.setGeometry(tailFaces, config_.exhaustFriction, config_.exhaustHeatTransfer, config_.wallTemperature, losses);
         resonators_[bank] = addPipe(PipeRole::resonator, bank, config_.resonatorLength, config_.resonatorDiameter, exhaustInitial);
     }
+    if(config_.crossover==1) {
+        crossover_[0]=addPipe(PipeRole::crossover,0,config_.crossoverLength,config_.crossoverDiameter,exhaustInitial);
+    } else if(config_.crossover==2) {
+        const double half=0.5*config_.crossoverLength;
+        const double volume=area(config_.crossoverDiameter)*0.065;
+        merge_={conservative(exhaustInitial)*volume,volume};
+        for(int bank=0;bank<2;++bank)
+            crossover_[bank]=addPipe(PipeRole::crossover,bank,half,config_.crossoverDiameter,exhaustInitial);
+    }
+}
+
+Engine::~Engine() = default;
+
+void Engine::setThreadCount(unsigned count) {
+    if(count==0||count>12) throw std::invalid_argument("CFD worker count must be between 1 and 12");
+    if(count==1) dispatch_.reset();
+    else dispatch_=std::make_unique<Dispatch>(pipes_,std::min(count,static_cast<unsigned>(pipes_.size())));
+}
+
+bool Engine::usingCuda() const {
+#ifdef KINETRA_HAS_CUDA
+    return static_cast<bool>(device_);
+#else
+    return false;
+#endif
+}
+
+void Engine::setCuda(bool enabled) {
+#ifdef KINETRA_HAS_CUDA
+    if(enabled&&!device_) device_=std::make_unique<CudaNetwork>(pipes_);
+    if(!enabled&&device_) {
+        refreshFields();
+        device_.reset();
+    }
+#else
+    if(enabled) throw std::runtime_error("CUDA support was disabled at build time");
+#endif
+}
+
+void Engine::refreshFields() {
+#ifdef KINETRA_HAS_CUDA
+    if(device_) device_->download(pipes_);
+#endif
+}
+
+Primitive Engine::port(int pipe,bool left) const {
+#ifdef KINETRA_HAS_CUDA
+    if(device_) {
+        const auto& report=device_->report(static_cast<std::size_t>(pipe));
+        return left?report.left:report.right;
+    }
+#endif
+    const auto& tube=pipes_[pipe];
+    return tube.at(left?0:tube.size()-1);
+}
+
+Gas Engine::flux(int pipe,bool left) const {
+#ifdef KINETRA_HAS_CUDA
+    if(device_) {
+        const auto& report=device_->stagedReport(static_cast<std::size_t>(pipe));
+        return left?report.leftFlux:report.rightFlux;
+    }
+#endif
+    const auto& tube=pipes_[pipe];
+    return left?tube.fluxLeft():tube.fluxRight();
+}
+
+Primitive Engine::pipeProbe(int pipe,double cellFraction) const {
+    const auto& tube=pipes_.at(static_cast<std::size_t>(pipe));
+    if(cellFraction<=0) return port(pipe,true);
+    if(cellFraction>=1) return port(pipe,false);
+    return tube.at(static_cast<int>((tube.size()-1)*cellFraction));
 }
 
 int Engine::addPipe(PipeRole role, int number, double length, double diameter, Primitive initial) {
@@ -109,6 +308,11 @@ double Engine::step(const Control& control, double maxStep) {
         throw std::invalid_argument("invalid engine controls or timestep");
     const auto start = detailedProfiling_ ? Clock::now() : Clock::time_point{};
     double dt = maxStep;
+#ifdef KINETRA_HAS_CUDA
+    if(device_) {
+        for(std::size_t i=0;i<pipes_.size();++i) dt=std::min(dt,device_->report(i).stableStep);
+    } else
+#endif
     for (const auto& pipe : pipes_) dt = std::min(dt, pipe.stableStep());
     if (control.fixedStep) {
         if (!(*control.fixedStep > 0 && *control.fixedStep <= dt * (1 + 1e-12)))
@@ -132,6 +336,7 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
     nextBalance_ = balance_;
     nextPlenum_ = plenum_;
     nextCollectors_ = collectors_;
+    nextMerge_=merge_;
     nextCylinders_ = cylinders_;
     const double rpm = state_.rpm();
     const double demand = std::clamp(control.throttle, 0.0, 1.0);
@@ -148,13 +353,20 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
     else
         nextIdleIntegral_ = idleIntegral_ * (1 - dt);
     const double idle = control.ignition ? std::clamp(0.0040 + nextIdleIntegral_ + 0.021 * error, 0.0018, 0.026) : 0.0007;
-    const double commanded = std::max(demand, idle);
+    // The intake throat uses the unoccluded projected area of a butterfly plate.
+    // Pedal angle and the idle controller's bypass flow area are separate inputs.
+    const double pedalArea=demand<1?1-std::cos(demand*pi*0.5):1;
+    const double commanded=std::max(pedalArea,idle);
+    nextState_.pedal=demand;
     nextState_.throttle += (commanded - state_.throttle) * (dt / (0.025 + dt));
     nextState_.limiter = rpm > config_.limitRpm || (state_.limiter && rpm > config_.limitRpm - 180);
     const auto fuelEnabled = control.ignition && !nextState_.limiter && rpm > 110;
 
     auto& airbox = pipes_[airbox_];
-    const auto inlet = airbox.at(airbox.size() - 1);
+    nextReflection_[0]=reflectedPressure(reflection_[0],port(airbox_,true),ambient,-1,
+                                         config_.airboxDiameter*0.5,dt);
+    airbox.left.incomingPressure=0.5*(reflection_[0]+nextReflection_[0]);
+    const auto inlet = port(airbox_,false);
     const auto plenum = plenum_.state();
     airbox.right = {BoundaryType::prescribed, {}, restriction(inlet, plenum,
                     0.82 * area(config_.throttleDiameter) * nextState_.throttle,
@@ -171,31 +383,52 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         intake.left = {BoundaryType::ambient, plenum};
         exhaust.right = {BoundaryType::ambient, collectors_[layout_[i].bank].state()};
         const auto cylinder = cyl.state();
-        const auto inletEnd = intake.at(intake.size() - 1);
-        const auto exhaustEnd = exhaust.at(0);
+        const auto inletEnd = port(runners_[i][0],false);
+        const auto exhaustEnd = port(runners_[i][1],true);
         intake.right = {BoundaryType::prescribed, {}, restriction(inletEnd, cylinder,
-                    0.72 * valveArea(config_.intake, cyl.intakeLift), intake.area(intake.size()), inletEnd, false)};
+                    config_.intakeDischarge*valveArea(config_.intake,cyl.intakeLift), intake.area(intake.size()), inletEnd, false)};
         exhaust.left = {BoundaryType::prescribed, {}, restriction(cylinder, exhaustEnd,
-                    0.73 * valveArea(config_.exhaust, cyl.exhaustLift), exhaust.area(0), exhaustEnd, true)};
+                    config_.exhaustDischarge*valveArea(config_.exhaust,cyl.exhaustLift), exhaust.area(0), exhaustEnd, true)};
     }
     for (int bank = 0; bank < 2; ++bank) {
         if (tails_[bank] < 0) continue;
-        pipes_[tails_[bank]].left = {BoundaryType::ambient, collectors_[bank].state()};
+        auto& tail=pipes_[tails_[bank]];
+        tail.left = {BoundaryType::ambient, collectors_[bank].state()};
+        nextReflection_[bank+1]=reflectedPressure(reflection_[bank+1],port(tails_[bank],false),ambient,1,
+                                                 config_.tailDiameter*0.5,dt);
+        tail.right.incomingPressure=0.5*(reflection_[bank+1]+nextReflection_[bank+1]);
         pipes_[resonators_[bank]].left = {BoundaryType::ambient, collectors_[bank].state()};
+        if(crossover_[bank]>=0) {
+            auto& duct=pipes_[crossover_[bank]];
+            duct.left={BoundaryType::ambient,collectors_[bank].state()};
+            duct.right={BoundaryType::ambient,config_.crossover==1?collectors_[1].state():merge_.state()};
+        }
     }
     if (detailedProfiling_) profile_.couplingSeconds += elapsed(start);
     const auto pipeStart = detailedProfiling_ ? Clock::now() : Clock::time_point{};
-    for (auto& pipe : pipes_) {
-        if (!pipe.stage(dt, linear)) return false;
-        nextBalance_.ductHeat += pipe.wallHeat();
+#ifdef KINETRA_HAS_CUDA
+    if(device_) {
+        if(!device_->stage(pipes_,dt,linear)) return false;
+        for(std::size_t i=0;i<pipes_.size();++i) nextBalance_.ductHeat+=device_->stagedReport(i).heat;
+    } else {
+#endif
+    if(dispatch_) {
+        if(!dispatch_->stage(dt,linear)) return false;
+    } else {
+        for(auto& pipe:pipes_) if(!pipe.stage(dt,linear)) return false;
     }
+    for (const auto& pipe:pipes_) nextBalance_.ductHeat += pipe.wallHeat();
+#ifdef KINETRA_HAS_CUDA
+    }
+#endif
     if (detailedProfiling_) profile_.pipeSeconds += elapsed(pipeStart);
     const auto thermoStart = detailedProfiling_ ? Clock::now() : Clock::time_point{};
 
-    const auto throughThrottle = airbox.fluxRight() * (dt * airbox.area(airbox.size()));
+    const auto intakeFlux=flux(airbox_,true);
+    const auto throughThrottle = flux(airbox_,false) * (dt * airbox.area(airbox.size()));
     nextPlenum_.gas += throughThrottle;
-    nextBalance_.ambient += airbox.fluxLeft() * (dt * airbox.area(0));
-    nextState_.intakeFlow = -airbox.fluxLeft().mass * airbox.area(0) / ambient.rho;
+    nextBalance_.ambient += intakeFlux * (dt * airbox.area(0));
+    nextState_.intakeFlow = -intakeFlux.mass * airbox.area(0) / ambient.rho;
     nextState_.intakeVelocity = nextState_.intakeFlow / airbox.area(0);
     nextState_.indicatedTorque = 0;
     nextState_.mechanicalForce = 0;
@@ -205,10 +438,10 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         auto& cyl = nextCylinders_[i];
         const auto& intake = pipes_[runners_[i][0]];
         const auto& exhaust = pipes_[runners_[i][1]];
-        nextPlenum_.gas += intake.fluxLeft() * (-dt * intake.area(0));
-        nextCollectors_[layout_[i].bank].gas += exhaust.fluxRight() * (dt * exhaust.area(exhaust.size()));
-        auto incoming = intake.fluxRight() * (dt * intake.area(intake.size()));
-        auto outgoing = exhaust.fluxLeft() * (dt * exhaust.area(0));
+        nextPlenum_.gas += flux(runners_[i][0],true) * (-dt * intake.area(0));
+        nextCollectors_[layout_[i].bank].gas += flux(runners_[i][1],false) * (dt * exhaust.area(exhaust.size()));
+        auto incoming = flux(runners_[i][0],false) * (dt * intake.area(intake.size()));
+        auto outgoing = flux(runners_[i][1],true) * (dt * exhaust.area(0));
         const double lost = std::max(0.0, -incoming.mass) + std::max(0.0, outgoing.mass);
         if (lost >= cyl.gas.mass) return false;
         cyl.fuel *= 1 - lost / cyl.gas.mass;
@@ -277,6 +510,17 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
 
     nextState_.exhaustPressure = 0;
     nextState_.exhaustTemperature = 0;
+    for(int bank=0;bank<2;++bank) {
+        const int duct=crossover_[bank];
+        if(duct<0) continue;
+        auto& destination=config_.crossover==1?nextCollectors_[1]:nextMerge_;
+        nextCollectors_[bank].gas+=flux(duct,true)*(-dt*pipes_[duct].area(0));
+        destination.gas+=flux(duct,false)*(dt*pipes_[duct].area(pipes_[duct].size()));
+    }
+    if(config_.crossover==2) {
+        nextMerge_.gas.momentum=0;
+        if(!physical(nextMerge_.gas)) return false;
+    }
     int activeBanks = 0;
     for (int bank = 0; bank < 2; ++bank) {
         if (tails_[bank] < 0) continue;
@@ -284,13 +528,15 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         const auto& tail = pipes_[tails_[bank]];
         const auto& resonator = pipes_[resonators_[bank]];
         auto& tank = nextCollectors_[bank];
-        tank.gas += tail.fluxLeft() * (-dt * tail.area(0)) + resonator.fluxLeft() * (-dt * resonator.area(0));
+        tank.gas += flux(tails_[bank],true) * (-dt * tail.area(0))
+                  + flux(resonators_[bank],true) * (-dt * resonator.area(0));
         tank.gas.momentum = 0;
         if (!physical(tank.gas)) return false;
         const double exitArea = tail.area(tail.size());
-        nextBalance_.ambient += tail.fluxRight() * (-dt * exitArea);
-        const auto exit = tail.at(tail.size() - 1);
-        nextState_.exhaustFlow[bank] = tail.fluxRight().mass * exitArea / exit.rho;
+        const auto outletFlux=flux(tails_[bank],false);
+        nextBalance_.ambient += outletFlux * (-dt * exitArea);
+        const auto exit = port(tails_[bank],false);
+        nextState_.exhaustFlow[bank] = outletFlux.mass * exitArea / exit.rho;
         nextState_.exhaustVelocity[bank] = nextState_.exhaustFlow[bank] / exitArea;
         nextState_.exhaustPressure += tank.state().p;
         nextState_.exhaustTemperature += tank.state().temperature();
@@ -312,10 +558,16 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
 }
 
 void Engine::commit() {
+#ifdef KINETRA_HAS_CUDA
+    if(device_) device_->commit();
+    else
+#endif
     for (auto& pipe : pipes_) pipe.commit();
     std::swap(cylinders_, nextCylinders_);
     plenum_ = nextPlenum_;
     collectors_ = nextCollectors_;
+    merge_=nextMerge_;
+    reflection_=nextReflection_;
     state_ = nextState_;
     balance_ = nextBalance_;
     idleIntegral_ = nextIdleIntegral_;
@@ -324,6 +576,7 @@ void Engine::commit() {
 
 Gas Engine::inventory() const {
     auto total = plenum_.gas;
+    if(config_.crossover==2) total+=merge_.gas;
     for (int bank = 0; bank < 2; ++bank) {
         if (tails_[bank] >= 0) total += collectors_[bank].gas;
     }

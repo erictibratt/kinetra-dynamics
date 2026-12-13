@@ -1,5 +1,6 @@
 #include "kinetra/audio.hpp"
 #include "kinetra/config.hpp"
+#include "kinetra/scenario.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +35,8 @@ double number(std::string_view value) {
 
 Control scenario(std::string_view name, const EngineState& state) {
     const double t = state.time;
-    Control input{0, 0, true, t < 0.9, {}};
+    if(name=="full-load") return fullLoadSweep(state);
+    Control input=warmStart(state);
     if (t < 1.05) return input;
     const double settle = t - 1.05;
     const auto ramp = [settle](double duration) { return std::clamp(settle / duration, 0.0, 1.0); };
@@ -46,7 +48,6 @@ Control scenario(std::string_view name, const EngineState& state) {
     if (name == "steady") govern(0.42, 3200, 140);
     else if (name == "slow-sweep") govern(0.64, 1300 + 5200 * ramp(6), 180);
     else if (name == "rapid-rev") input.throttle = settle < 0.75 ? 0.9 : 0;
-    else if (name == "full-load") govern(1, 1500 + 6500 * ramp(5), 300);
     else if (name == "partial-load") govern(0.3, 3000, 115);
     else if (name == "release") input.throttle = settle < 1.25 ? 0.62 : 0;
     else if (name == "braking") {
@@ -59,7 +60,7 @@ Control scenario(std::string_view name, const EngineState& state) {
 }
 
 void traceHeader(std::ostream& out) {
-    out << "time_s,rpm,crank_deg,throttle,shaft_nm,brake_nm,power_w,fuel_kg,plenum_pa,collector_pa,"
+    out << "time_s,rpm,crank_deg,pedal,throttle,shaft_nm,brake_nm,power_w,fuel_kg,plenum_pa,collector_pa,"
            "collector_k,cyl1_pa,cyl1_k,cyl1_m3,tail0_flow_m3_s,tail1_flow_m3_s,intake_flow_m3_s,limiter\n";
 }
 
@@ -67,7 +68,7 @@ void traceRow(std::ostream& out, const Engine& engine) {
     const auto& s = engine.state();
     const auto& cylinder = engine.cylinders().front();
     const auto w = cylinder.state();
-    out << s.time << ',' << s.rpm() << ',' << s.angle / degrees << ',' << s.throttle << ','
+    out << s.time << ',' << s.rpm() << ',' << s.angle / degrees << ',' << s.pedal << ',' << s.throttle << ','
         << s.shaftTorque << ',' << s.brakeTorque << ',' << s.power << ',' << s.fuelUsed << ','
         << s.intakePressure << ',' << s.exhaustPressure << ',' << s.exhaustTemperature << ','
         << w.p << ',' << w.temperature() << ',' << cylinder.volume << ',' << s.exhaustFlow[0] << ','
@@ -79,13 +80,15 @@ int run(int argc, char** argv) {
     std::string_view name = "start";
     double seconds = 2.4, fixed = 0, listener = 1.65;
     int rate = 48000;
-    bool acoustics = false;
+    unsigned threads = 1;
+    bool acoustics = false, cuda = false;
     AudioMix mix;
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
         if (key == "--help") {
             std::cout << "kinetra_cli [--config FILE] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
+                         "            [--threads N] [--backend cpu|cuda]\n"
                          "Scenarios:";
             for (const auto option : scenarios) std::cout << ' ' << option;
             std::cout << '\n';
@@ -101,6 +104,16 @@ int run(int argc, char** argv) {
         else if (key == "--seconds") seconds = number(value);
         else if (key == "--fixed-dt") fixed = number(value);
         else if (key == "--listener-distance") listener = number(value);
+        else if (key == "--backend") {
+            const std::string_view backend=value;
+            if(backend!="cpu"&&backend!="cuda") throw std::invalid_argument("expected cpu or cuda backend");
+            cuda=backend=="cuda";
+        }
+        else if (key == "--threads") {
+            const double n=number(value);
+            if(n<1||n>12||std::trunc(n)!=n) throw std::invalid_argument("expected 1 to 12 CPU threads");
+            threads=static_cast<unsigned>(n);
+        }
         else if (key == "--rate") {
             const auto requested = number(value);
             if (requested != 48000 && requested != 96000) throw std::invalid_argument("expected 48000 or 96000 Hz");
@@ -114,9 +127,11 @@ int run(int argc, char** argv) {
     }
     if (!validScenario(name) || !(seconds > 0 && seconds < 600) || fixed < 0)
         throw std::invalid_argument("invalid scenario, duration or fixed timestep");
-    auto cfg = configFile.empty() ? EngineConfig{} : loadConfig(configFile);
+    auto cfg = loadConfig(configFile.empty() ? defaultConfigPath(argv[0]) : configFile);
     if (name == "cold-idle") cfg.wallTemperature = roomTemperature;
     Engine engine(cfg);
+    engine.setThreadCount(threads);
+    engine.setCuda(cuda);
     engine.enableProfiling(true);
     std::unique_ptr<Acoustics> mixer;
     std::unique_ptr<WavWriter> wav;
@@ -167,6 +182,7 @@ int run(int argc, char** argv) {
         if (!trace) throw std::runtime_error("trace write failed");
     }
     const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    engine.refreshFields();
     const auto after = engine.inventory();
     const auto balance = engine.balance();
     const auto profile = engine.profile();
@@ -174,7 +190,8 @@ int run(int argc, char** argv) {
     const double expected = balance.ambient.energy + balance.fuelSensible + balance.combustion
                           + balance.cylinderHeat + balance.ductHeat - balance.cylinderWork;
     std::cout << std::setprecision(10)
-              << "scenario=" << name << " cells=" << engine.cellCount() << " steps=" << profile.steps
+              << "scenario=" << name << " cells=" << engine.cellCount() << " backend=" << (cuda?"cuda":"cpu")
+              << " threads=" << threads << " steps=" << profile.steps
               << " retries=" << profile.retries << " first_order_steps=" << profile.firstOrder << '\n'
               << "sim_s=" << state.time << " wall_s=" << wall << " real_time_factor=" << state.time / wall
               << " cell_updates_s=" << engine.cellCount() * profile.steps / wall

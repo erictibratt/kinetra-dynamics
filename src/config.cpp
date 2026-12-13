@@ -22,6 +22,8 @@ constexpr std::array fields{
     Field{"rod_m", &EngineConfig::rod},
     Field{"compression_ratio", &EngineConfig::compression},
     Field{"bank_angle_deg", &EngineConfig::bankAngle},
+    Field{"intake_discharge", &EngineConfig::intakeDischarge},
+    Field{"exhaust_discharge", &EngineConfig::exhaustDischarge},
     Field{"cylinder_spacing_m", &EngineConfig::cylinderSpacing},
     Field{"crank_inertia_kg_m2", &EngineConfig::inertia},
     Field{"flywheel_inertia_kg_m2", &EngineConfig::flywheel},
@@ -57,6 +59,9 @@ constexpr std::array fields{
     Field{"resonator_neck_diameter_m", &EngineConfig::resonatorDiameter},
     Field{"air_filter_loss_coefficient", &EngineConfig::airFilterLoss},
     Field{"exhaust_heat_transfer_w_m2k", &EngineConfig::exhaustHeatTransfer},
+    Field{"exhaust_crossover", &EngineConfig::crossover},
+    Field{"crossover_length_m", &EngineConfig::crossoverLength},
+    Field{"crossover_diameter_m", &EngineConfig::crossoverDiameter},
 };
 
 struct JsonValue {
@@ -154,6 +159,7 @@ void valveRanges(const ValveTiming& valve, double bore) {
     range(valve.close - valve.open, 20, 390, "valve duration");
     range(valve.lift, 0.0001, valve.diameter * 0.5, "valve lift");
     range(valve.diameter, 0.005, bore * 0.46, "valve diameter");
+    range(valve.nose, 0, 1, "valve nose profile");
 }
 
 } // namespace
@@ -187,6 +193,8 @@ void EngineConfig::validate() const {
     range(cylinderSpacing, bore, 0.6, "cylinder spacing");
     valveRanges(intake, bore);
     valveRanges(exhaust, bore);
+    range(intakeDischarge,0.10,1.0,"intake valve discharge coefficient");
+    range(exhaustDischarge,0.10,1.0,"exhaust valve discharge coefficient");
     range(inertia, 0.015, 10, "crank inertia");
     range(flywheel, 0, 10, "flywheel inertia");
     range(baseFriction, 0, 500, "friction");
@@ -213,6 +221,13 @@ void EngineConfig::validate() const {
     range(airFilterLoss, 0, 15, "air filter loss");
     range(plenumVolume, 0.0002, 0.1, "plenum volume");
     range(collectorVolume, 0.0001, 0.1, "collector volume");
+    if(crossover!=0&&crossover!=1&&crossover!=2)
+        throw std::invalid_argument("exhaust crossover must be 0 (dual), 1 (H), or 2 (X)");
+    if(crossover!=0 && (std::find(banks.begin(),banks.end(),0)==banks.end()
+                     || std::find(banks.begin(),banks.end(),1)==banks.end()))
+        throw std::invalid_argument("an exhaust crossover requires both cylinder banks");
+    range(crossoverLength, 4*dx, 3, "crossover length");
+    range(crossoverDiameter, 0.008, 0.15, "crossover diameter");
 }
 
 EngineConfig loadConfig(const std::filesystem::path& file) {
@@ -220,7 +235,11 @@ EngineConfig loadConfig(const std::filesystem::path& file) {
     if (!input) throw std::runtime_error("cannot read engine configuration");
     std::ostringstream data;
     data << input.rdbuf();
-    auto values = Reader(data.str()).read();
+    return parseConfig(data.str());
+}
+
+EngineConfig parseConfig(std::string document) {
+    auto values = Reader(std::move(document)).read();
     EngineConfig cfg;
     for (const auto& [key, member] : fields) {
         if (auto it = values.find(key); it != values.end()) {
@@ -245,10 +264,11 @@ EngineConfig loadConfig(const std::filesystem::path& file) {
         values.erase(it);
     };
     auto timing = [&vector](const char* name, ValveTiming& valve) {
-        std::vector<double> entries{valve.open, valve.close, valve.lift, valve.diameter};
+        std::vector<double> entries{valve.open, valve.close, valve.lift, valve.diameter, valve.nose};
         vector(name, entries);
-        if (entries.size() != 4) throw std::runtime_error(std::string(name) + " requires four numbers");
-        valve = {entries[0], entries[1], entries[2], entries[3]};
+        if (entries.size() < 4 || entries.size() > 5)
+            throw std::runtime_error(std::string(name) + " requires four numbers plus an optional nose-profile parameter");
+        valve = {entries[0], entries[1], entries[2], entries[3], entries.size()==5?entries[4]:0};
     };
     vector("firing_order", cfg.firingOrder);
     vector("banks", cfg.banks);
@@ -261,10 +281,9 @@ EngineConfig loadConfig(const std::filesystem::path& file) {
     return cfg;
 }
 
-void saveConfig(const EngineConfig& cfg, const std::filesystem::path& file) {
+std::string configJson(const EngineConfig& cfg) {
     cfg.validate();
-    std::ofstream output(file, std::ios::binary);
-    if (!output) throw std::runtime_error("cannot write engine configuration");
+    std::ostringstream output;
     output.imbue(std::locale::classic());
     output << std::setprecision(17) << "{\n";
     for (const auto& [key, member] : fields)
@@ -278,11 +297,27 @@ void saveConfig(const EngineConfig& cfg, const std::filesystem::path& file) {
     array("firing_order", cfg.firingOrder, ",");
     array("banks", cfg.banks, ",");
     array("crank_phase_deg", cfg.crankPhase, ",");
-    array("intake_valve", std::array{cfg.intake.open, cfg.intake.close, cfg.intake.lift, cfg.intake.diameter}, ",");
-    array("exhaust_valve", std::array{cfg.exhaust.open, cfg.exhaust.close, cfg.exhaust.lift, cfg.exhaust.diameter}, "");
+    array("intake_valve", std::array{cfg.intake.open,cfg.intake.close,cfg.intake.lift,cfg.intake.diameter,cfg.intake.nose}, ",");
+    array("exhaust_valve", std::array{cfg.exhaust.open,cfg.exhaust.close,cfg.exhaust.lift,cfg.exhaust.diameter,cfg.exhaust.nose}, "");
     output << "}\n";
+    return output.str();
+}
+
+void saveConfig(const EngineConfig& cfg, const std::filesystem::path& file) {
+    const auto json=configJson(cfg);
+    std::ofstream output(file,std::ios::binary);
+    if(!output) throw std::runtime_error("cannot write engine configuration");
+    output<<json;
     output.close();
     if (!output) throw std::runtime_error("configuration write failed");
+}
+
+std::filesystem::path defaultConfigPath(const std::filesystem::path& executable) {
+    const auto adjacent=executable.parent_path()/"configs"/"v8.json";
+    if(std::filesystem::is_regular_file(adjacent)) return adjacent;
+    const auto working=std::filesystem::path("configs")/"v8.json";
+    if(std::filesystem::is_regular_file(working)) return working;
+    throw std::runtime_error("reference V8 configuration is missing; pass --config or restore configs/v8.json");
 }
 
 } // namespace kinetra

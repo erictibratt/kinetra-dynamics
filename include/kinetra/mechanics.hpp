@@ -14,6 +14,7 @@ struct ValveTiming {
     double close;
     double lift;
     double diameter;
+    double nose = 0;
 };
 
 struct EngineConfig {
@@ -24,6 +25,7 @@ struct EngineConfig {
     std::vector<double> crankPhase{-1, -1, -1, -1, -1, -1, -1, -1};
     ValveTiming intake{344, 574, 0.0105, 0.031};
     ValveTiming exhaust{133, 376, 0.0100, 0.027};
+    double intakeDischarge = 0.72, exhaustDischarge = 0.73;
     double inertia = 0.25, flywheel = 0.12, baseFriction = 12, viscousFriction = 0.035;
     double idleRpm = 850, limitRpm = 8250, starterTorque = 210, starterRpm = 410;
     double ignitionAdvance = 20, burnDegrees = 57, efficiency = 0.88, airFuelRatio = 13.4;
@@ -35,6 +37,7 @@ struct EngineConfig {
     double mufflerLength = 0.26, mufflerDiameter = 0.108, exhaustFriction = 0.024;
     double catalyticLoss = 0.30, resonatorLength = 0.14, resonatorDiameter = 0.024;
     double airFilterLoss = 0.08, exhaustHeatTransfer = 48;
+    double crossover = 0, crossoverLength = 0.30, crossoverDiameter = 0.044;
 
     [[nodiscard]] double pistonArea() const;
     [[nodiscard]] double displacement() const;

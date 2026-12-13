@@ -6,12 +6,13 @@
 
 namespace kinetra {
 
-enum class BoundaryType { wall, ambient, pressureRelease, anechoic, periodic, prescribed };
+enum class BoundaryType { wall, ambient, pressureRelease, anechoic, periodic, prescribed, radiation };
 
 struct Boundary {
     BoundaryType type = BoundaryType::wall;
     Primitive reservoir{atmosphere / (gasR * roomTemperature), 0, atmosphere, 1};
     Gas flow{}; // Specified conserved flux per unit area, positive along the pipe.
+    double incomingPressure{};
 };
 
 struct PipeCell {
@@ -48,9 +49,10 @@ KINETRA_HD inline Primitive outside(Primitive inner, Boundary edge, double direc
     // comes from the pipe and the incoming invariant from the far field.
     const double impedance = reference.rho * reference.soundSpeed();
     const double outgoing = (inner.p - reference.p) + direction * impedance * (inner.u - reference.u);
-    const double p = reference.p + outgoing * 0.5;
+    const double incoming = edge.type==BoundaryType::radiation?edge.incomingPressure:0;
+    const double p = reference.p + outgoing * 0.5 + incoming;
     if (!(p > 0)) return reference;
-    const double velocity = reference.u + direction * outgoing / (2 * impedance);
+    const double velocity = reference.u + direction * (outgoing * 0.5 - incoming) / impedance;
     const auto entropyState = velocity * direction >= 0 ? inner : reference;
     return {entropyState.rho * pow(p / entropyState.p, 1 / gammaGas), velocity, p, entropyState.freshFraction};
 }
@@ -75,6 +77,7 @@ public:
     [[nodiscard]] std::span<const Gas> state() const { return state_; }
     [[nodiscard]] std::span<const PipeCell> cells() const { return cells_; }
     void set(int i, Primitive w);
+    void replaceState(std::span<const Gas> state);
     [[nodiscard]] Gas fluxLeft() const { return finalLeft_; }
     [[nodiscard]] Gas fluxRight() const { return finalRight_; }
     [[nodiscard]] double wallHeat() const { return wallHeat_; }

@@ -5,9 +5,12 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 namespace kinetra {
+
+class CudaNetwork;
 
 struct Control {
     double throttle{};
@@ -28,7 +31,7 @@ struct Cylinder {
 
 struct EngineState {
     double time{}, angle{}, omega{}, indicatedTorque{}, frictionTorque{}, shaftTorque{}, brakeTorque{}, power{};
-    double fuelUsed{}, throttle{}, intakePressure{}, exhaustPressure{}, exhaustTemperature{};
+    double fuelUsed{}, pedal{}, throttle{}, intakePressure{}, exhaustPressure{}, exhaustTemperature{};
     double exhaustFlow[2]{}, exhaustVelocity[2]{}, intakeFlow{}, intakeVelocity{};
     double mechanicalForce{}, valveSeatVelocity{};
     bool limiter{};
@@ -45,7 +48,7 @@ struct EngineProfile {
     std::uint64_t steps{}, retries{}, firstOrder{};
 };
 
-enum class PipeRole { intake, exhaust, airbox, tailpipe, resonator };
+enum class PipeRole { intake, exhaust, airbox, tailpipe, resonator, crossover };
 
 struct PipeLocation {
     PipeRole role;
@@ -55,6 +58,7 @@ struct PipeLocation {
 class Engine {
 public:
     explicit Engine(EngineConfig cfg);
+    ~Engine();
     double step(const Control& control, double maxStep = 1.0 / 30000);
     [[nodiscard]] const EngineState& state() const { return state_; }
     [[nodiscard]] const EngineConfig& config() const { return config_; }
@@ -67,6 +71,12 @@ public:
     [[nodiscard]] Gas inventory() const;
     [[nodiscard]] std::size_t cellCount() const;
     void enableProfiling(bool enabled) { detailedProfiling_ = enabled; }
+    // Includes the calling thread. Set before entering the simulation loop.
+    void setThreadCount(unsigned count);
+    void setCuda(bool enabled);
+    void refreshFields();
+    [[nodiscard]] bool usingCuda() const;
+    [[nodiscard]] Primitive pipeProbe(int pipe,double cellFraction) const;
 
 private:
     struct Tank {
@@ -78,6 +88,8 @@ private:
     [[nodiscard]] bool stage(const Control& control, double dt, bool linear);
     int addPipe(PipeRole role, int number, double length, double diameter, Primitive initial);
     void commit();
+    [[nodiscard]] Primitive port(int pipe,bool left) const;
+    [[nodiscard]] Gas flux(int pipe,bool left) const;
     EngineConfig config_;
     std::vector<CylinderGeometry> layout_;
     std::vector<Cylinder> cylinders_, nextCylinders_;
@@ -85,14 +97,21 @@ private:
     std::vector<PipeLocation> locations_;
     std::vector<std::array<int, 2>> runners_;
     std::array<int, 2> tails_{-1, -1}, resonators_{-1, -1};
+    std::array<int, 2> crossover_{-1,-1};
     int airbox_{};
-    Tank plenum_, nextPlenum_;
+    Tank plenum_, nextPlenum_, merge_{}, nextMerge_{};
     std::array<Tank, 2> collectors_, nextCollectors_;
     EngineState state_, nextState_;
     EngineProfile profile_;
     Balance balance_, nextBalance_;
     double idleIntegral_{}, nextIdleIntegral_{};
+    std::array<double,3> reflection_{}, nextReflection_{};
     bool detailedProfiling_{};
+    class Dispatch;
+    std::unique_ptr<Dispatch> dispatch_;
+#ifdef KINETRA_HAS_CUDA
+    std::unique_ptr<CudaNetwork> device_;
+#endif
 };
 
 } // namespace kinetra

@@ -3,8 +3,34 @@
 
 #include <algorithm>
 #include <stdexcept>
+#if defined(KINETRA_ENABLE_AVX2) && defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace kinetra {
+
+#ifdef KINETRA_ENABLE_AVX2
+int pipeFluxAvx2(const Primitive* state,const Primitive* slopes,Gas* flux,int count);
+int pipeRkAvx2(const Primitive* w,const PipeCell* cells,const Gas* flux,const Gas* source,
+               const Gas* initial,Gas* output,int count,double dt,bool& valid,double& heat);
+int pipeCflAvx2(const Gas* state,const PipeCell* cells,int count,double dx,double& rate);
+
+namespace {
+bool avx2Supported() {
+#ifdef _MSC_VER
+    int data[4]{};
+    __cpuid(data,0);
+    if(data[0]<7) return false;
+    __cpuid(data,1);
+    if((data[2]&0x18000000)!=0x18000000||(_xgetbv(0)&6)!=6) return false;
+    __cpuidex(data,7,0);
+    return (data[1]&0x20)!=0;
+#else
+    return __builtin_cpu_supports("avx2");
+#endif
+}
+} // namespace
+#endif
 
 Pipe::Pipe(double length, int cells, double area, Primitive initial) {
     if (cells < 4 || !(length > 0) || !std::isfinite(length) || !physical(conservative(initial)))
@@ -24,7 +50,8 @@ Pipe::Pipe(double length, int cells, double area, Primitive initial) {
 void Pipe::setGeometry(std::span<const double> faceArea, double friction, double heatTransfer,
                        double wallTemperature, std::span<const double> localLoss) {
     if (faceArea.size() != flux_.size() || (!localLoss.empty() && localLoss.size() != cells_.size())
-        || !(friction >= 0 && heatTransfer >= 0 && wallTemperature > 0))
+        || !(friction >= 0 && heatTransfer >= 0 && wallTemperature > 0)
+        || !std::isfinite(friction) || !std::isfinite(heatTransfer) || !std::isfinite(wallTemperature))
         throw std::invalid_argument("invalid pipe geometry or wall source");
     for (double area : faceArea) {
         if (!(area > 0) || !std::isfinite(area)) throw std::invalid_argument("invalid face area");
@@ -53,13 +80,24 @@ void Pipe::set(int i, Primitive w) {
     state_.at(static_cast<std::size_t>(i)) = value;
 }
 
+void Pipe::replaceState(std::span<const Gas> state) {
+    if (state.size()!=state_.size()||!std::all_of(state.begin(),state.end(),physical))
+        throw std::invalid_argument("invalid pipe field size or state");
+    std::copy(state.begin(),state.end(),state_.begin());
+}
+
 double Pipe::area(int face) const {
     return face == size() ? cells_.back().areaRight : cells_.at(static_cast<std::size_t>(face)).areaLeft;
 }
 
 double Pipe::stableStep(double cfl) const {
     double rate = 0;
-    for (std::size_t i = 0; i < state_.size(); ++i) {
+    std::size_t first=0;
+#ifdef KINETRA_ENABLE_AVX2
+    static const bool avx2=avx2Supported();
+    if(avx2) first=pipeCflAvx2(state_.data(),cells_.data(),size(),dx_,rate);
+#endif
+    for (std::size_t i = first; i < state_.size(); ++i) {
         const auto w = primitive(state_[i]);
         const auto cell = cells_[i];
         rate = std::max(rate, (std::abs(w.u) + w.soundSpeed()) / dx_);
@@ -93,7 +131,12 @@ void Pipe::evaluate(std::span<const Gas> q, bool linear) {
         slopes_.back() = slope(w_[n - 2], w_.back(), ghostR);
     }
     auto face = [&](int i, double offset) { return linear ? reconstruct(w_[i], slopes_[i], offset) : w_[i]; };
-    for (int i = 1; i < n; ++i) flux_[i] = hllc(face(i - 1, 0.5), face(i, -0.5));
+    int first=1;
+#ifdef KINETRA_ENABLE_AVX2
+    static const bool avx2=avx2Supported();
+    if(avx2&&n>=5) first+=pipeFluxAvx2(w_.data(),linear?slopes_.data():nullptr,flux_.data()+1,n-1);
+#endif
+    for (int i = first; i < n; ++i) flux_[i] = hllc(face(i - 1, 0.5), face(i, -0.5));
     if (periodic) {
         flux_[0] = flux_[n] = hllc(face(n - 1, 0.5), face(0, -0.5));
     } else {
@@ -104,13 +147,19 @@ void Pipe::evaluate(std::span<const Gas> q, bool linear) {
 }
 
 bool Pipe::stage(double dt, bool linear) {
+    if (!(dt>0&&std::isfinite(dt))) throw std::invalid_argument("invalid integration timestep");
     verifyBoundaries();
     bool valid = true;
     evaluate(state_, linear);
     finalLeft_ = flux_.front() * 0.5;
     finalRight_ = flux_.back() * 0.5;
     wallHeat_ = 0;
-    for (std::size_t i = 0; i < state_.size(); ++i) {
+    std::size_t first=0;
+#ifdef KINETRA_ENABLE_AVX2
+    static const bool avx2=avx2Supported();
+    if(avx2) first=pipeRkAvx2(w_.data(),cells_.data(),flux_.data(),state_.data(),nullptr,trial_.data(),size(),dt,valid,wallHeat_);
+#endif
+    for (std::size_t i = first; i < state_.size(); ++i) {
         const auto& cell = cells_[i];
         const auto rhs = pipeRhs(w_[i], cell, flux_[i], flux_[i + 1]);
         trial_[i] = state_[i] + rhs * dt;
@@ -121,7 +170,11 @@ bool Pipe::stage(double dt, bool linear) {
     evaluate(trial_, linear);
     finalLeft_ += flux_.front() * 0.5;
     finalRight_ += flux_.back() * 0.5;
-    for (std::size_t i = 0; i < state_.size(); ++i) {
+    first=0;
+#ifdef KINETRA_ENABLE_AVX2
+    if(avx2) first=pipeRkAvx2(w_.data(),cells_.data(),flux_.data(),trial_.data(),state_.data(),end_.data(),size(),dt,valid,wallHeat_);
+#endif
+    for (std::size_t i = first; i < state_.size(); ++i) {
         const auto& cell = cells_[i];
         end_[i] = (state_[i] + trial_[i] + pipeRhs(w_[i], cell, flux_[i], flux_[i + 1]) * dt) * 0.5;
         if (cell.heat != 0) wallHeat_ += cell.heat * (cell.wallTemperature - w_[i].temperature()) / cell.inverseVolume;
