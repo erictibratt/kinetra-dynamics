@@ -61,7 +61,8 @@ Control scenario(std::string_view name, const EngineState& state) {
 
 void traceHeader(std::ostream& out) {
     out << "time_s,rpm,crank_deg,pedal,throttle,shaft_nm,brake_nm,power_w,fuel_kg,plenum_pa,collector_pa,"
-           "collector_k,cyl1_pa,cyl1_k,cyl1_m3,tail0_flow_m3_s,tail1_flow_m3_s,intake_flow_m3_s,limiter\n";
+           "collector_k,cyl1_pa,cyl1_k,cyl1_m3,tail0_flow_m3_s,tail1_flow_m3_s,intake_flow_m3_s,limiter,"
+           "cyl1_charge_fresh_kg,cyl1_charge_residual_kg,indicated_nm,friction_nm\n";
 }
 
 void traceRow(std::ostream& out, const Engine& engine) {
@@ -72,7 +73,8 @@ void traceRow(std::ostream& out, const Engine& engine) {
         << s.shaftTorque << ',' << s.brakeTorque << ',' << s.power << ',' << s.fuelUsed << ','
         << s.intakePressure << ',' << s.exhaustPressure << ',' << s.exhaustTemperature << ','
         << w.p << ',' << w.temperature() << ',' << cylinder.volume << ',' << s.exhaustFlow[0] << ','
-        << s.exhaustFlow[1] << ',' << s.intakeFlow << ',' << s.limiter << '\n';
+        << s.exhaustFlow[1] << ',' << s.intakeFlow << ',' << s.limiter << ',' << cylinder.chargeFresh << ','
+        << cylinder.chargeResidual << ',' << s.indicatedTorque << ',' << s.frictionTorque << '\n';
 }
 
 int run(int argc, char** argv) {
@@ -192,7 +194,8 @@ int run(int argc, char** argv) {
     std::cout << std::setprecision(10)
               << "scenario=" << name << " cells=" << engine.cellCount() << " backend=" << (cuda?"cuda":"cpu")
               << " threads=" << threads << " steps=" << profile.steps
-              << " retries=" << profile.retries << " first_order_steps=" << profile.firstOrder << '\n'
+              << " retries=" << profile.retries << " first_order_steps=" << profile.firstOrder
+              << " cpu_assisted_groups=" << profile.cpuAssistedGroups << '\n'
               << "sim_s=" << state.time << " wall_s=" << wall << " real_time_factor=" << state.time / wall
               << " cell_updates_s=" << engine.cellCount() * profile.steps / wall
               << " mean_step_us=" << 1e6 * state.time / profile.steps << '\n'
@@ -203,6 +206,9 @@ int run(int argc, char** argv) {
               << " exhaust_k=" << state.exhaustTemperature << " limiter_steps=" << limiterSteps << '\n'
               << "mass_residual_kg=" << after.mass - before.mass - balance.ambient.mass - balance.fuel
               << " energy_residual_j=" << after.energy - before.energy - expected << '\n';
+    if (cuda) std::cout << "cuda_upload_s=" << profile.cudaUploadSeconds << " cuda_compute_s=" << profile.cudaComputeSeconds
+                       << " cuda_download_s=" << profile.cudaDownloadSeconds << " cuda_sync_s=" << profile.cudaSyncSeconds
+                       << " cuda_submit_s=" << profile.cudaSubmitSeconds << '\n';
     if (mixer) std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
                          << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
                          << " clipped_frames=" << clips << '\n';

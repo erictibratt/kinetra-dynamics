@@ -836,12 +836,18 @@ void Application::finishSmoke() {
            <<"\ncpu_ms="<<avgCpu_<<"\ngpu_ms="<<avgGpu_
            <<"\nshadow_gpu_ms="<<passes[0]<<"\nlighting_gpu_ms="<<passes[1]<<"\nresolve_gpu_ms="<<passes[2]
            <<"\nsimulated_s="<<frame.state.time<<"\nrpm="<<frame.state.rpm()
-           <<"\ncfd_steps="<<frame.profile.steps<<"\nphysics_factor="<<frame.throughput
+           <<"\ncfd_steps="<<frame.profile.steps<<"\ncpu_assisted_groups="<<frame.profile.cpuAssistedGroups
+           <<"\nphysics_factor="<<frame.throughput
            <<"\ncfl_s="<<frame.profile.stableSeconds<<"\ncoupling_s="<<frame.profile.couplingSeconds
            <<"\nthermodynamics_s="<<frame.profile.cylinderSeconds<<"\ncfd_s="<<frame.profile.pipeSeconds
            <<"\naudio_latency_ms="<<(player_?player_->latencyMs():-1)
            <<"\naudio_underrun_blocks="<<(player_?player_->underruns():0)
            <<"\nerror="<<output_.error<<"\naudio_error="<<std::filesystem::path(error_).string()<<'\n';
+        if(output_.cuda) out<<"cuda_upload_s="<<frame.profile.cudaUploadSeconds
+                            <<"\ncuda_compute_s="<<frame.profile.cudaComputeSeconds
+                            <<"\ncuda_download_s="<<frame.profile.cudaDownloadSeconds
+                            <<"\ncuda_sync_s="<<frame.profile.cudaSyncSeconds
+                            <<"\ncuda_submit_s="<<frame.profile.cudaSubmitSeconds<<'\n';
     }
     KillTimer(window_,1);
     PostQuitMessage(captured&&output_.error.empty()&&totalFrames_>1?0:1);

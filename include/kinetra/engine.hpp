@@ -24,6 +24,7 @@ struct Cylinder {
     Gas gas; // The extensive mass, internal energy and fresh-air mass.
     double volume{}, fuel{}, burnFuel{}, burnProgress{}, burnScale{1};
     double intakeLift{}, exhaustLift{}, pressureTorque{};
+    double chargeFresh{}, chargeResidual{}; // Masses sampled immediately before the last scheduled ignition.
     std::uint32_t randomState{};
     [[nodiscard]] Primitive state() const { return primitive(gas * (1 / volume)); }
     [[nodiscard]] double residualMass() const { return gas.mass - gas.fresh - fuel; }
@@ -45,7 +46,8 @@ struct Balance {
 
 struct EngineProfile {
     double stableSeconds{}, cylinderSeconds{}, pipeSeconds{}, couplingSeconds{};
-    std::uint64_t steps{}, retries{}, firstOrder{};
+    double cudaUploadSeconds{}, cudaComputeSeconds{}, cudaDownloadSeconds{}, cudaSyncSeconds{}, cudaSubmitSeconds{};
+    std::uint64_t steps{}, retries{}, firstOrder{}, cpuAssistedGroups{};
 };
 
 enum class PipeRole { intake, exhaust, airbox, tailpipe, resonator, crossover };

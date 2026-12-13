@@ -26,6 +26,10 @@ Slider validation checks rod length, displacement, compression ratio and the vol
 
 The final recorded CUDA Sod density L1 error was 0.00149, and total gas mass and energy residuals for the coupled X test were 1.83e-17 kg and 8.87e-12 J. The calibrated CPU tests idled near 825 RPM and stopped under brake load. A portable scalar build passed the independent fluid suite and started the inline four.
 
+The additional CPU tests compare a prepared adaptive CFL bound with a fresh scan after accepted steps, first-order reconstruction, state edits and geometry edits. A fixed-step V8 case compares every conserved pipe variable and crank RPM between one and six CPU workers and requires exact equality. Scalar and AVX2 builds both passed these checks.
+
+Single-block CUDA tests use periodic, variable-area pipes with wall heat and drag at 53 and 128 cells. After 81 accepted steps and a rejected nonphysical boundary trial, the maximum pressure deltas against CPU were 7.28e-11 and 1.02e-10 Pa. The tests also compare accepted boundary mass flux, wall heat and CFL and check that the rejected attempt preserves the previously committed report. The coupled X-network mass and energy residuals for this path were 1.29e-17 kg and 5.00e-12 J.
+
 The energy ledger measures the gas domain. Shaft friction and starter work appear in the mechanical equations. The coupling uses a short explicit step and a reduced-order mixed junction without a resolved transverse momentum field. It needs comparison against real port-pressure measurements for detailed blowdown, overlap and pumping validation.
 
 ## Dynamometer
@@ -35,3 +39,31 @@ Use the full-load sweep and `scripts/dyno_report.py` for binned shaft torque, sh
 The original uncalibrated setup produced about 396 N·m at 4,500 RPM, 323 N·m at 6,000 RPM and 200 kW near 7,800 RPM. The calibration varied runner geometry and valve events. The selected candidate uses 198 mm intake runners, 340 mm exhaust primaries and the flattened valve lift profiles in `configs/v8.json`. Its 6.7 s development sweep gave 448 N·m at 4,500 RPM, 389 N·m at 6,000 RPM and 263 kW in the 7,750 RPM band. The published figures imply deviations of approximately +4%, −9% and −15%, respectively. The cam event phasing and prototype manifold dimensions remain model assumptions. [Audi service training on the related high-revving 4.2 FSI](https://doczz.net/doc/2210488/ssp377-audi-4.2-litre-v8-fsi-engine).
 
 At 30% pedal, the partial-load recording averaged approximately 388 N·m and 81.6 kPa manifold pressure in the 3,000 RPM band, and 321 N·m and 74.6 kPa in the 3,500 RPM band. These are transient simulator results from the virtual brake sweep.
+
+## Loaded V8 mesh sensitivity
+
+The same configuration and full-load input were run with 20 mm and 10 mm cell sizes. Both runs integrated 7.6 s of physical time. The table uses the 6.8–7.6 s high-speed hold, with trapped charge sampled immediately before cylinder 1 ignition.
+
+| Quantity | 20 mm | 10 mm |
+|---|---:|---:|
+| Mean engine speed, RPM | 8,036.37 | 8,038.72 |
+| Mean shaft power, kW | 263.66 | 264.37 |
+| Fresh charge per cylinder 1 cycle, mg | 399.90 | 400.96 |
+| Residual gas per cylinder 1 cycle, mg | 29.87 | 29.69 |
+| Mean plenum pressure, kPa absolute | 98.67 | 98.65 |
+| Mean collector pressure, kPa absolute | 126.81 | 126.80 |
+
+The nominal 7,750 RPM sweep bin increased from 263.17 to 263.88 kW. The measured changes in fresh charge and power were below 0.3% on this setup. Fresh charge in the high-speed hold was approximately 64% of the mass in one swept volume filled at the configured ambient density. Grid refinement by itself leaves almost the entire rated-power discrepancy to investigate in breathing, thermal assumptions and calibration. This two-mesh comparison measures sensitivity of this operating point. The analytical propagation and shock tests provide independent solver accuracy and convergence evidence.
+
+## Cam timing sensitivity
+
+The following trial configurations shifted the opening and closing event of one cam together. Valve lift, opening duration and the 20 mm network were held fixed. The operating protocol was the 7.6 s full-load sweep.
+
+| Static cam shift | Torque at 4,500 RPM, N·m | Torque at 6,000 RPM, N·m | Power near 7,750 RPM, kW |
+|---|---:|---:|---:|
+| Current fixed timing | 448.4 | 389.3 | 263.2 |
+| Intake advanced by 12 crank degrees | 414.3 | 352.5 | 235.6 |
+| Intake retarded by 12 crank degrees | 458.7 | 407.1 | 278.0 |
+| Exhaust advanced by 10 crank degrees | 428.6 | 361.2 | 230.5 |
+
+Intake retard improved the high-speed result by approximately 14.9 kW in this prototype sweep and increased the existing torque bias near 4,500 RPM. This supports investigating load- and speed-dependent phasing in the gas-exchange model. [BYH camshaft adjusters](https://charm.li/Audi/2009/R8%20Quattro%20Coupe%20%28423%29%20V8-4.2L%20%28BYH%29/Repair%20and%20Diagnosis/Powertrain%20Management/Computers%20and%20Control%20Systems/Locations/).

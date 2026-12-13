@@ -8,10 +8,13 @@
 - M4 and M5 have torque-driven cranking, idle and load response; ignition and fuel cut; cylinder mass and energy ledgers; plenum, runner, collector, resonator and outlet coupling; and configurable dual, H and X exhaust arrangements. Engine operation and both crossover paths have conservation coverage.
 - M6 has layered intake, exhaust, mechanical and turbulence audio, stereo radiation paths, asynchronous playback, recording, scenario automation, waveform/FFT/spectrogram/order analysis and a reference-comparison workflow.
 - M7 and M8 have a live dyno with torque and speed-holding controls, an offline calibration report, editable validated JSON, and working V8 and inline-four configurations.
+- CPU adaptive stepping prepares the next CFL bound in the accepted RK stage, with AVX2 also handling primitive recovery and slope limiting. Dispatch workers and the caller can share unstarted groups. Four workers advanced 59.85 simulated seconds in a 60-second desktop full-load capture with zero reported software audio underruns.
+- Compact CUDA networks now run both RK stages and report reduction in one kernel. The CUDA conservation suite includes transactional rejection, short-pipe field parity and port-flux tests. The CLI exports CUDA phase timings and the trapped charge data needed to diagnose high-speed power.
+- The controlled 20 mm and 10 mm mesh study found less than 0.3% high-speed power or fresh-charge sensitivity in the V8, with a measurable change in the exhaust spectrum and a 2.7× increase in wall time. The rated-power gap remains a model calibration problem.
 
 ## Still open
 
-- M6 acceptance needs metered reference recordings and perceptual testing. Instrumented live audio runs need to meet continuity targets under load.
+- M6 acceptance needs metered reference recordings, perceptual testing and device loopback latency. Four CPU workers sustained software playback in the measured full-load capture. The small-network CUDA path remains too slow for uninterrupted playback.
 - M7 calibration needs additional high-speed breathing and combustion data. The current model underpredicts published R8 power near rated speed.
 - M9 target throughput, system-level audio latency, extended GPU sanitizer and leak runs, renderer portability and long-duration verification remain open. The benchmark report distinguishes isolated and coupled execution.
 

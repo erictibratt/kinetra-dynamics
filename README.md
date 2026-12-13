@@ -28,10 +28,13 @@ New-Item -ItemType Directory -Force captures | Out-Null
 python scripts/record_scenarios.py --exe out/kinetra_cli.exe --output captures/audio
 python scripts/audio_analysis.py captures/full-load.wav --trace captures/full-load.csv --json captures/full-load.json --svg captures/full-load.svg
 python scripts/dyno_report.py captures/full-load.csv --out captures/dyno
+python scripts/mesh_study.py --exe out/kinetra_cli.exe --threads 4
 ```
 
 For a reproducible desktop run, use `kinetra.exe --capture captures/view.bmp --log captures/desktop.txt --seconds 8 --threads 4`. Add `--scenario full-load` for the dyno sweep or `--backend cuda` to exercise CUDA alongside OpenGL. The log records rendered frames, engine simulation time, diagnostics and the estimated audio queue latency. The standalone benchmark isolates pipe throughput and checks CPU/CUDA agreement.
 
 The JSON examples include a crossplane V8 and an inline four. Units appear in JSON keys. A valve array gives crank degrees for opening and closing, lift in meters, valve head diameter in meters, and an optional dimensionless nose-shape coefficient. Crank angle zero corresponds to firing TDC for the relevant cylinder. The default `crank_phase_deg` value of `-1` derives a throw phase from the firing order. The `exhaust_crossover` values are `0` for separate banks, `1` for an H branch, and `2` for a shared X junction.
+
+The mesh study runs the same full-load scenario on 20 mm and 10 mm meshes. It saves the source configurations, synchronized exhaust-only WAVs, engine traces, timing logs and a high-speed comparison in `captures/mesh-study`. The cylinder charge columns in a CLI trace report fresh and residual gas mass at the last scheduled ignition, before fuel injection.
 
 See [validation](VALIDATION.md), [performance](BENCHMARKS.md), [acoustics](AUDIO_QUALITY.md) and [architecture](ARCHITECTURE.md) for measured results and model limitations.

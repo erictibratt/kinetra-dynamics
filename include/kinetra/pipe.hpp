@@ -7,6 +7,7 @@
 namespace kinetra {
 
 enum class BoundaryType { wall, ambient, pressureRelease, anechoic, periodic, prescribed, radiation };
+enum class StepLimit { deferred, prepareNext };
 
 struct Boundary {
     BoundaryType type = BoundaryType::wall;
@@ -65,7 +66,8 @@ public:
                      std::span<const double> localLoss = {});
     void fill(Primitive initial);
     [[nodiscard]] double stableStep(double cfl = 0.44) const;
-    [[nodiscard]] bool stage(double dt, bool linear = true);
+    // Adaptive callers can prepare the next CFL bound for publication at commit.
+    [[nodiscard]] bool stage(double dt, bool linear = true, StepLimit limit = StepLimit::deferred);
     void commit();
     void advance(double dt);
     [[nodiscard]] Gas integral() const;
@@ -94,6 +96,7 @@ private:
     std::vector<Primitive> w_, slopes_;
     Gas finalLeft_, finalRight_;
     double wallHeat_{};
+    double waveRate_{}, stagedWaveRate_{};
 };
 
 } // namespace kinetra

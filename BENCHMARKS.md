@@ -40,6 +40,25 @@ The calibrated configuration has 378 pipe cells at nominal 20 mm. Desktop runs u
 
 A separate six-second warm-idle recording reached 1.35× with the same CPU worker count. The slower headless runs and faster native runs bracket the performance observed during this session. The CUDA/OpenGL run completed without a reported device or solver error. GPU rendering in the CPU-backed desktop averaged 3.31 ms per frame at idle and 3.19 ms in the four-worker full-load sweep. The loaded runs reached roughly 8,038 RPM and averaged 0.871×, 0.909× and 0.925× physics throughput with four, five and six workers. The software playback API reported zero underruns in those captures. The four-worker configuration remains the desktop default and achieved 62 FPS during the loaded sweep. Mean CFD steps in the two headless workloads were 16.49 µs at warm idle and 10.56 µs at full load. The 2× headroom and continuous full-load real-time objectives remain open.
 
+## Adaptive CFL and coupled CUDA updates
+
+The following pairs alternated the `06a1019` binaries and the optimized build on the same host and 378-cell V8 configuration. Desktop full-load captures ran for 12 wall seconds and used the same sweep and high-speed hold.
+
+| CPU workers | Baseline simulated s | Optimized simulated s | Baseline / optimized render FPS | Baseline / optimized underrun blocks |
+|---:|---:|---:|---:|---:|
+| 4 | 10.748 | 12.001 | 63.3 / 59.3 | 0 / 1 |
+| 6 | 11.465 | 11.631 | 61.6 / 59.5 | 0 / 0 |
+
+With four workers the standalone CFL scan and reduction fell from 1.445 to 0.059 s in the capture even as the simulation completed more steps. The next CFL bound is now evaluated inside RK2 and its cost appears under CFD. The calling thread claimed 5,232 otherwise unclaimed pipe groups in that run. Six workers completed 20,646 groups this way. In a separate headless dispatch experiment, six-worker wall time for 2.1 s of simulated full-load sweep fell from 26.34 s with static assignment to 8.12 s with caller assistance. That experiment also included an HLLC algebra variant that was removed from the shipped backend. These figures characterize the observed scheduling sensitivity, and the twelve-second desktop runs provide the direct release comparison.
+
+The coupled CUDA startup case ran 29,439 steps to 0.48 simulated s. Across three alternating pairs, median wall time decreased from 4.189 to 3.647 s, moving from 0.115× to 0.132× real time. Final speed and cylinder peak pressure agreed to the printed precision. The new path launches one kernel per coupled CFD step for networks whose longest pipe has at most 128 cells. The median case reported approximately 0.39 s of upload event time, 2.34 s of compute event time, 0.13 s of download event time, 1.81 s of host synchronization wait and 1.02 s of host submission time. These intervals overlap and should be read independently. The larger-pipe graph benchmark continues to use its original multikernel path.
+
+The installed four-worker CPU build completed 59.848 simulated seconds in a 60-second full-load capture, ending at 8,033 RPM. It rendered 3,663 frames at about 62 FPS and reported zero software audio underrun blocks. Samples every three seconds recorded private memory in 191.28–191.79 MiB and working set in 134.80–135.53 MiB. Handle count moved from 405 to 407. The observations cover the desktop process during this interval. End-to-end audio latency and GPU allocation lifetime require separate instrumentation.
+
+The installed CUDA build ran alongside OpenGL for an eight-second startup capture. It advanced 1.117 simulated seconds, rendered at roughly 64 FPS and reported 637 software audio underrun blocks. The four-worker CPU stays the desktop default. It now sustains near-real-time simulation in this full-load capture, and the 2× headroom objective remains open.
+
+The full-load mesh study used four workers and exhaust-only audio for 7.6 simulated seconds. The 378-cell, 20 mm configuration took 19.63 s wall time with a 10.61 µs mean step. The 754-cell, 10 mm configuration took 53.34 s wall time with a 5.22 µs mean step. Both completed without a positivity retry or first-order fallback on this run. [Mesh validation](VALIDATION.md#loaded-v8-mesh-sensitivity).
+
 ## Reproduction
 
 `scripts/benchmark.ps1 -Cuda` records the standalone pipe matrix, warm-idle and full-load headless runs, and desktop CPU/CUDA runs. The audio latency display reports queued frames divided by 48 kHz. Actual acoustic latency through the system driver and output hardware requires a loopback measurement. GPU timings use elapsed OpenGL queries. CPU render submission and frame rate are separate metrics.

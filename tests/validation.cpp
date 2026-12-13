@@ -243,6 +243,97 @@ void expansion() {
     check(trough.rho>0&&trough.rho<0.15&&trough.p>0&&trough.p<0.045,"strong expansion positivity");
 }
 
+void preparedStepLimit() {
+    Pipe pipe(0.22, 11, 0.003, {1.2, 0, atmosphere, 0.7});
+    const std::vector<double> areas{0.003,0.003,0.003,0.0025,0.002,0.002,0.002,0.0025,0.003,0.003,0.003,0.003};
+    pipe.setGeometry(areas, 0.04, 100, 520);
+    pipe.set(10, {1.3, 240, 160000, 0.6});
+    auto verify = [&] {
+        Pipe fresh = pipe;
+        fresh.replaceState(pipe.state());
+        check(std::abs(pipe.stableStep(0.25) / fresh.stableStep(0.25) - 1) < 2e-15, "prepared CFL vs direct scan");
+    };
+    for (int step = 0; step < 12; ++step) {
+        const double dt = pipe.stableStep() * 0.75;
+        check(pipe.stage(dt, true, StepLimit::prepareNext), "prepare adaptive CFL state");
+        pipe.commit();
+        verify();
+    }
+
+    pipe.set(0, {0.6, -320, 180000, 0.3});
+    verify();
+    check(pipe.stage(pipe.stableStep() * 0.5, false, StepLimit::prepareNext), "prepare first-order CFL state");
+    pipe.commit();
+    pipe.setGeometry(areas, 0.04, 1e7, 520);
+    verify();
+}
+
+void workerParity(const EngineConfig& cfg) {
+    Engine serial(cfg);
+    Engine parallel(cfg);
+    parallel.setThreadCount(6);
+    const Control control{0.1, 0, true, true, 1e-5};
+    for (int i = 0; i < 1000; ++i) {
+        serial.step(control);
+        parallel.step(control);
+    }
+    check(serial.state().rpm() == parallel.state().rpm(), "parallel engine RPM reproducibility");
+    for (std::size_t p = 0; p < serial.pipes().size(); ++p) {
+        const auto first = serial.pipes()[p].state();
+        const auto second = parallel.pipes()[p].state();
+        for (std::size_t c = 0; c < first.size(); ++c) {
+            const auto delta = first[c] - second[c];
+            check(delta.mass == 0 && delta.momentum == 0 && delta.energy == 0 && delta.fresh == 0,
+                  "parallel pipe state reproducibility");
+        }
+    }
+}
+
+#ifdef KINETRA_HAS_CUDA
+void cudaShortPipe(int cells) {
+    Pipe cpu(0.02*cells, cells, 0.003, {1.2,0,atmosphere,0.7});
+    std::vector<double> areas(static_cast<std::size_t>(cells)+1);
+    for (int i=0;i<cells;++i) {
+        const double phase=2*pi*i/cells;
+        areas[i]=0.003+0.0004*std::cos(phase);
+        cpu.set(i,{1.2+0.08*std::sin(phase), 55*std::sin(phase), atmosphere+5000*std::cos(phase), 0.6+0.2*std::cos(phase)});
+    }
+    areas.back()=areas.front();
+    cpu.setGeometry(areas,0.04,190,510);
+    cpu.left.type=cpu.right.type=BoundaryType::periodic;
+    CudaNetwork device({&cpu,1});
+    constexpr double dt=1e-5;
+    for (int step=0;step<80;++step) {
+        const bool linear=step!=40;
+        check(cpu.stage(dt,linear,StepLimit::prepareNext),"short CPU pipe step");
+        check(device.stage({&cpu,1},dt,linear),"short CUDA pipe step");
+        cpu.commit();
+        device.commit();
+    }
+    const auto committed=device.report(0);
+    auto invalid=cpu;
+    invalid.left={BoundaryType::prescribed,{},Gas{-1e7,0,0,0}};
+    invalid.right.type=BoundaryType::wall;
+    check(!device.stage({&invalid,1},dt,true),"short CUDA pipe rejects negative mass");
+    check(device.report(0).left.p==committed.left.p,"short CUDA pipe keeps accepted report on rejection");
+
+    check(cpu.stage(dt,true,StepLimit::prepareNext),"short CPU pipe after retry");
+    check(device.stage({&cpu,1},dt,true),"short CUDA pipe after retry");
+    cpu.commit();
+    device.commit();
+    auto gpu=cpu;
+    device.download({&gpu,1});
+    double pressureError=0;
+    for(int i=0;i<cells;++i) pressureError=std::max(pressureError,std::abs(cpu.at(i).p-gpu.at(i).p));
+    const auto report=device.report(0);
+    metric(cells==53?"CUDA 53-cell pressure delta Pa":"CUDA 128-cell pressure delta Pa",pressureError);
+    check(pressureError<1e-6,"short CUDA pipe field parity");
+    check(std::abs(report.leftFlux.mass-cpu.fluxLeft().mass)<1e-8,"short CUDA pipe boundary flux parity");
+    check(std::abs(report.heat-cpu.wallHeat())<1e-10,"short CUDA pipe wall heat parity");
+    check(std::abs(report.stableStep/cpu.stableStep()-1)<1e-12,"short CUDA pipe CFL parity");
+}
+#endif
+
 void balance(const Engine& engine,Gas initial) {
     const auto final=engine.inventory();
     const auto ledger=engine.balance();
@@ -286,6 +377,8 @@ void engineOperations(EngineConfig cfg,bool cuda) {
         balance(engine,before);
         check(engine.state().rpm()>100,"CUDA cranking");
 #ifdef KINETRA_HAS_CUDA
+        cudaShortPipe(53);
+        cudaShortPipe(128);
         Pipe parallel(1,400,1,{1,0,1,1});
         for(int i=200;i<400;++i) parallel.set(i,{0.125,0,0.1,0});
         CudaNetwork device({&parallel,1});
@@ -350,6 +443,8 @@ int main(int argc, char** argv) {
             acoustics();
             geometryFlow();
             expansion();
+            preparedStepLimit();
+            workerParity(loadConfig(argv[1]));
         }
         std::cout << "Validation passed\n";
         return 0;

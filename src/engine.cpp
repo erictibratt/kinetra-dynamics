@@ -89,12 +89,16 @@ public:
 
     ~Dispatch() { stop(); }
 
-    [[nodiscard]] bool stage(double dt,bool linear) {
+    [[nodiscard]] bool stage(double dt,bool linear,std::uint64_t& assists) {
         dt_=dt;
         linear_=linear;
         const auto token=generation_.fetch_add(1)+1;
         if(sleeping_.load()>0) generation_.notify_all();
         bool valid=work(groups_.front());
+        // A worker can be asleep or descheduled when this stage is published.
+        // Claim any remaining groups on the caller before waiting on running work.
+        for(unsigned i=1;i<groups_.size();++i)
+            if(process(groups_[i],token)) ++assists;
         for(unsigned i=1;i<groups_.size();++i) {
             auto& g=groups_[i];
             unsigned spins=0;
@@ -117,6 +121,7 @@ public:
 private:
     struct alignas(64) Group {
         std::vector<std::size_t> indices;
+        std::atomic<std::uint64_t> claimed{};
         std::atomic<std::uint64_t> done{};
         std::atomic<bool> waiting{};
         bool valid{};
@@ -131,7 +136,17 @@ private:
     }
 
     bool work(const Group& group) {
-        for(const auto i:group.indices) if(!pipes_[i].stage(dt_,linear_)) return false;
+        for(const auto i:group.indices) if(!pipes_[i].stage(dt_,linear_,StepLimit::prepareNext)) return false;
+        return true;
+    }
+
+    bool process(Group& group,std::uint64_t token) {
+        auto expected=token-1;
+        if(group.claimed.load(std::memory_order_relaxed)!=expected ||
+           !group.claimed.compare_exchange_strong(expected,token,std::memory_order_relaxed)) return false;
+        group.valid=work(group);
+        group.done.store(token);
+        if(group.waiting.load()) group.done.notify_one();
         return true;
     }
 
@@ -152,9 +167,7 @@ private:
                 token=generation_.load(std::memory_order_acquire);
             }
             if(stopping_.load(std::memory_order_acquire)) return;
-            group.valid=work(group);
-            group.done.store(token);
-            if(group.waiting.load()) group.done.notify_one();
+            process(group,token);
             seen=token;
         }
     }
@@ -408,14 +421,23 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
     const auto pipeStart = detailedProfiling_ ? Clock::now() : Clock::time_point{};
 #ifdef KINETRA_HAS_CUDA
     if(device_) {
-        if(!device_->stage(pipes_,dt,linear)) return false;
+        const bool valid=device_->stage(pipes_,dt,linear);
+        if(detailedProfiling_) {
+            const auto& timing=device_->timing();
+            profile_.cudaUploadSeconds=timing.uploadMs*0.001;
+            profile_.cudaComputeSeconds=timing.computeMs*0.001;
+            profile_.cudaDownloadSeconds=timing.downloadMs*0.001;
+            profile_.cudaSyncSeconds=timing.syncMs*0.001;
+            profile_.cudaSubmitSeconds=timing.submitMs*0.001;
+        }
+        if(!valid) return false;
         for(std::size_t i=0;i<pipes_.size();++i) nextBalance_.ductHeat+=device_->stagedReport(i).heat;
     } else {
 #endif
     if(dispatch_) {
-        if(!dispatch_->stage(dt,linear)) return false;
+        if(!dispatch_->stage(dt,linear,profile_.cpuAssistedGroups)) return false;
     } else {
-        for(auto& pipe:pipes_) if(!pipe.stage(dt,linear)) return false;
+        for(auto& pipe:pipes_) if(!pipe.stage(dt,linear,StepLimit::prepareNext)) return false;
     }
     for (const auto& pipe:pipes_) nextBalance_.ductHeat += pipe.wallHeat();
 #ifdef KINETRA_HAS_CUDA
@@ -464,6 +486,8 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         const double sinceIgnition = wrap(phase + config_.ignitionAdvance * degrees, cycle);
         const bool spark = sinceIgnition + delta >= cycle;
         if (spark) {
+            cyl.chargeFresh = cyl.gas.fresh;
+            cyl.chargeResidual = cyl.residualMass();
             cyl.burnProgress = 0;
             cyl.burnFuel = 0;
             if (fuelEnabled) {

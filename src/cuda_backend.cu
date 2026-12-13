@@ -39,7 +39,8 @@ template<typename T> struct PinnedArray {
     }
 };
 
-__device__ Primitive get(const Gas* q,Segment pipe,Ends ends,int cell) {
+template<class State>
+__device__ Primitive get(const State* q,Segment pipe,Ends ends,int cell) {
     if(cell<0) return ends.left.type==BoundaryType::periodic
        ? primitive(q[pipe.offset+pipe.count-1]) : outside(primitive(q[pipe.offset]),ends.left,-1);
     if(cell>=pipe.count) return ends.right.type==BoundaryType::periodic
@@ -67,14 +68,15 @@ __device__ Gas numericalFlux(Faces previous,Faces current,int face,Segment pipe,
     return hllc(previous.right,current.left);
 }
 
-__global__ void advanceStage(const Gas* initial,const Gas* source,Gas* target,const PipeCell* geometry,
-                            const Segment* segments,const Ends* boundaries,BoundaryFlux* portFlux,
-                            double* wallHeat,int* valid,double dt,bool linear,bool second) {
-    const auto pipe=segments[blockIdx.y];
-    const auto edges=boundaries[blockIdx.y];
-    const int cell=blockIdx.x*blockDim.x+threadIdx.x;
-    if(cell>=pipe.count) return;
-    const int i=pipe.offset+cell;
+struct CellUpdate {
+    Gas state;
+    BoundaryFlux flux;
+    double heat;
+};
+
+template<class State>
+__device__ CellUpdate eulerStep(const State* source,Segment pipe,Ends edges,int cell,
+                               PipeCell geom,double dt,bool linear) {
     const auto w=get(source,pipe,edges,cell);
     const auto before=get(source,pipe,edges,cell-1), after=get(source,pipe,edges,cell+1);
     const auto current=endpoints(before,w,after,linear);
@@ -89,10 +91,21 @@ __global__ void advanceStage(const Gas* initial,const Gas* source,Gas* target,co
     }
     const auto left=numericalFlux(previous,current,cell,pipe,edges);
     const auto right=numericalFlux(current,following,cell+1,pipe,edges);
-    const auto geom=geometry[i];
-    const auto rhs=pipeRhs(w,geom,left,right);
-    const auto provisional=source[i]+rhs*dt;
-    const auto result=second?(initial[i]+provisional)*0.5:provisional;
+    const Gas initial=source[pipe.offset+cell];
+    return {initial+pipeRhs(w,geom,left,right)*dt,{left,right},
+            geom.heat*(geom.wallTemperature-w.temperature())/geom.inverseVolume};
+}
+
+__global__ void advanceStage(const Gas* initial,const Gas* source,Gas* target,const PipeCell* geometry,
+                            const Segment* segments,const Ends* boundaries,BoundaryFlux* portFlux,
+                            double* wallHeat,int* valid,double dt,bool linear,bool second) {
+    const auto pipe=segments[blockIdx.y];
+    const auto edges=boundaries[blockIdx.y];
+    const int cell=blockIdx.x*blockDim.x+threadIdx.x;
+    if(cell>=pipe.count) return;
+    const int i=pipe.offset+cell;
+    const auto step=eulerStep(source,pipe,edges,cell,geometry[i],dt,linear);
+    const auto result=second?(initial[i]+step.state)*0.5:step.state;
     if(!physical(result)) {
         atomicExch(valid,0);
         target[i]=initial[i];
@@ -100,15 +113,33 @@ __global__ void advanceStage(const Gas* initial,const Gas* source,Gas* target,co
     }
     target[i]=result;
     if(cell==0) {
-        if(second) portFlux[blockIdx.y].left=(portFlux[blockIdx.y].left+left)*0.5;
-        else portFlux[blockIdx.y].left=left;
+        if(second) portFlux[blockIdx.y].left=(portFlux[blockIdx.y].left+step.flux.left)*0.5;
+        else portFlux[blockIdx.y].left=step.flux.left;
     }
     if(cell==pipe.count-1) {
-        if(second) portFlux[blockIdx.y].right=(portFlux[blockIdx.y].right+right)*0.5;
-        else portFlux[blockIdx.y].right=right;
+        if(second) portFlux[blockIdx.y].right=(portFlux[blockIdx.y].right+step.flux.right)*0.5;
+        else portFlux[blockIdx.y].right=step.flux.right;
     }
-    const double heat=geom.heat*(geom.wallTemperature-w.temperature())/geom.inverseVolume;
-    wallHeat[i]=second?(heat+wallHeat[i])*0.5*dt:heat;
+    wallHeat[i]=second?(step.heat+wallHeat[i])*0.5*dt:step.heat;
+}
+
+__device__ double cellRate(Primitive w,PipeCell geom,double dx) {
+    const double speed=fabs(w.u);
+    return upper((speed+w.soundSpeed())/dx,geom.drag*speed+geom.heat/(w.rho*cvGas));
+}
+
+__device__ void reduceReport(double* rates,double* heating,double rate,double heat) {
+    const int lane=threadIdx.x;
+    rates[lane]=rate;
+    heating[lane]=heat;
+    __syncthreads();
+    for(int offset=blockDim.x/2;offset>0;offset/=2) {
+        if(lane<offset) {
+            rates[lane]=upper(rates[lane],rates[lane+offset]);
+            heating[lane]+=heating[lane+offset];
+        }
+        __syncthreads();
+    }
 }
 
 __global__ void inspect(const Gas* state,const PipeCell* geometry,const Segment* segments,
@@ -126,24 +157,75 @@ __global__ void inspect(const Gas* state,const PipeCell* geometry,const Segment*
         const int i=pipe.offset+cell;
         const auto w=primitive(state[i]);
         const auto local=geometry[i];
-        rate=upper(rate,(fabs(w.u)+w.soundSpeed())/pipe.dx);
-        rate=upper(rate,local.drag*fabs(w.u)+local.heat/(w.rho*cvGas));
+        rate=upper(rate,cellRate(w,local,pipe.dx));
         energy+=heat[i];
     }
-    rates[lane]=rate;
-    heating[lane]=energy;
-    __syncthreads();
-    for(int offset=blockSize/2;offset>0;offset/=2) {
-        if(lane<offset) {
-            rates[lane]=upper(rates[lane],rates[lane+offset]);
-            heating[lane]+=heating[lane+offset];
-        }
-        __syncthreads();
-    }
+    reduceReport(rates,heating,rate,energy);
     if(lane==0) {
         const auto boundary=flux[blockIdx.x];
         reports[blockIdx.x]={primitive(state[pipe.offset]),primitive(state[pipe.offset+pipe.count-1]),
                              boundary.left,boundary.right,0.44/rates[0],heating[0],1};
+    }
+}
+
+// Shared storage has trivial initialization. Physics still exchanges Gas values.
+struct SharedGas {
+    double mass,momentum,energy,fresh;
+    __device__ void store(Gas value) {
+        mass=value.mass;
+        momentum=value.momentum;
+        energy=value.energy;
+        fresh=value.fresh;
+    }
+    __device__ operator Gas() const { return {mass,momentum,energy,fresh}; }
+};
+
+__global__ void advanceShortPipes(const Gas* initial,Gas* output,const PipeCell* geometry,
+                                 const Segment* segments,const Ends* boundaries,
+                                 DevicePipeReport* reports,double dt,bool linear) {
+    const auto pipe=segments[blockIdx.x];
+    const auto edges=boundaries[blockIdx.x];
+    const int cell=threadIdx.x;
+    const int i=pipe.offset+cell;
+    const bool active=cell<pipe.count;
+    __shared__ SharedGas trial[blockSize];
+    __shared__ SharedGas leftFlux,rightFlux;
+    __shared__ double rates[blockSize],heating[blockSize];
+    CellUpdate first{};
+    PipeCell geom{};
+    if(active) {
+        geom=geometry[i];
+        first=eulerStep(initial,pipe,edges,cell,geom,dt,linear);
+        trial[cell].store(first.state);
+    }
+    if(__syncthreads_or(active&&!physical(first.state))) {
+        if(cell==0) reports[blockIdx.x].valid=0;
+        return;
+    }
+
+    CellUpdate second{};
+    Gas final{};
+    if(active) {
+        second=eulerStep(trial,Segment{0,pipe.count,pipe.dx},edges,cell,geom,dt,linear);
+        final=(initial[i]+second.state)*0.5;
+    }
+    if(__syncthreads_or(active&&!physical(final))) {
+        if(cell==0) reports[blockIdx.x].valid=0;
+        return;
+    }
+
+    double rate=0,heat=0;
+    if(active) {
+        output[i]=final;
+        rate=cellRate(primitive(final),geom,pipe.dx);
+        heat=(first.heat+second.heat)*0.5*dt;
+        if(cell==0) leftFlux.store((first.flux.left+second.flux.left)*0.5);
+        if(cell==pipe.count-1) rightFlux.store((first.flux.right+second.flux.right)*0.5);
+    }
+    reduceReport(rates,heating,rate,heat);
+    if(cell==0) {
+        reports[blockIdx.x]={primitive(output[pipe.offset]),primitive(output[pipe.offset+pipe.count-1]),
+                             leftFlux,rightFlux,0.44/rates[0],heating[0],1};
     }
 }
 
@@ -176,9 +258,9 @@ struct CudaNetwork::Impl {
         if(stream) cudaStreamDestroy(stream);
     }
     void open(std::span<const Pipe> pipes);
-    void upload(std::span<const Pipe> pipes);
+    void upload(std::span<const Pipe> pipes,bool resetValidity=true);
     void execute(const Gas* source,Gas* output,double dt,bool linear);
-    bool finish(const Gas* result);
+    bool finish(const Gas* result,bool inspectState=true);
     void mark(cudaEvent_t event) { check(cudaEventRecord(event,stream),"record CUDA event"); }
 };
 
@@ -220,7 +302,7 @@ void CudaNetwork::Impl::open(std::span<const Pipe> pipes) {
     check(cudaStreamSynchronize(stream),"initialize CUDA network");
 }
 
-void CudaNetwork::Impl::upload(std::span<const Pipe> pipes) {
+void CudaNetwork::Impl::upload(std::span<const Pipe> pipes,bool resetValidity) {
     if(pipes.size()!=static_cast<std::size_t>(count)) throw std::invalid_argument("CUDA topology cannot change during a solve");
     for(int i=0;i<count;++i) {
         if((pipes[i].left.type==BoundaryType::periodic)!=(pipes[i].right.type==BoundaryType::periodic) ||
@@ -230,7 +312,8 @@ void CudaNetwork::Impl::upload(std::span<const Pipe> pipes) {
     }
     mark(e0);
     check(cudaMemcpyAsync(deviceEnds.pointer,pinnedEnds.pointer,count*sizeof(Ends),cudaMemcpyHostToDevice,stream),"upload pipe boundaries");
-    check(cudaMemsetAsync(valid.pointer,1,sizeof(int),stream),"initialize CUDA admissibility flag");
+    if(resetValidity)
+        check(cudaMemsetAsync(valid.pointer,1,sizeof(int),stream),"initialize CUDA admissibility flag");
     mark(e1);
 }
 
@@ -242,9 +325,10 @@ void CudaNetwork::Impl::execute(const Gas* source,Gas* output,double dt,bool lin
         deviceEnds.pointer,flux.pointer,wallHeat.pointer,valid.pointer,dt,linear,true);
 }
 
-bool CudaNetwork::Impl::finish(const Gas* result) {
-    inspect<<<count,blockSize,0,stream>>>(result,geometry.pointer,deviceSegments.pointer,flux.pointer,
-                                         wallHeat.pointer,valid.pointer,deviceReports.pointer);
+bool CudaNetwork::Impl::finish(const Gas* result,bool inspectState) {
+    if(inspectState)
+        inspect<<<count,blockSize,0,stream>>>(result,geometry.pointer,deviceSegments.pointer,flux.pointer,
+                                             wallHeat.pointer,valid.pointer,deviceReports.pointer);
     check(cudaPeekAtLastError(),"launch CUDA pipe kernels");
     mark(e2);
     check(cudaMemcpyAsync(pinnedReports.pointer,deviceReports.pointer,count*sizeof(DevicePipeReport),cudaMemcpyDeviceToHost,stream),
@@ -270,11 +354,20 @@ CudaNetwork::~CudaNetwork()=default;
 
 bool CudaNetwork::stage(std::span<const Pipe> ports,double dt,bool linear) {
     auto& sys=*impl_;
+    sys.staged=false;
+    if(!(dt>0)||!std::isfinite(dt)) throw std::invalid_argument("invalid CUDA stage timestep");
+    const bool shortPipes=sys.longest<=blockSize;
     const auto start=Clock::now();
-    sys.upload(ports);
-    sys.execute(sys.state.pointer,sys.end.pointer,dt,linear);
+    sys.upload(ports,!shortPipes);
+    if(shortPipes) {
+        const int threads=sys.longest<=64?64:blockSize;
+        advanceShortPipes<<<sys.count,threads,0,sys.stream>>>(sys.state.pointer,sys.end.pointer,sys.geometry.pointer,
+            sys.deviceSegments.pointer,sys.deviceEnds.pointer,sys.deviceReports.pointer,dt,linear);
+    } else {
+        sys.execute(sys.state.pointer,sys.end.pointer,dt,linear);
+    }
     sys.time.submitMs+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-    sys.staged=sys.finish(sys.end.pointer);
+    sys.staged=sys.finish(sys.end.pointer,!shortPipes);
     return sys.staged;
 }
 
