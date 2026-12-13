@@ -26,7 +26,8 @@ struct Cylinder {
     double intakeLift{}, exhaustLift{}, pressureTorque{};
     double chargeFresh{}, chargeResidual{}; // Masses sampled immediately before the last scheduled ignition.
     std::uint32_t randomState{};
-    [[nodiscard]] Primitive state() const { return primitive(gas * (1 / volume)); }
+    bool variableGas{};
+    [[nodiscard]] Primitive state() const { return primitive(gas * (1 / volume), variableGas); }
     [[nodiscard]] double residualMass() const { return gas.mass - gas.fresh - fuel; }
 };
 
@@ -85,10 +86,10 @@ private:
     struct Tank {
         Gas gas;
         double volume;
-        [[nodiscard]] Primitive state() const { return primitive(gas * (1 / volume)); }
+        [[nodiscard]] Primitive state(bool variable) const { return primitive(gas * (1 / volume), variable); }
     };
 
-    [[nodiscard]] bool stage(const Control& control, double dt, bool linear);
+    template<bool variable> [[nodiscard]] bool stage(const Control& control, double dt, bool linear);
     int addPipe(PipeRole role, int number, double length, double diameter, Primitive initial);
     void commit();
     [[nodiscard]] Primitive port(int pipe,bool left) const;

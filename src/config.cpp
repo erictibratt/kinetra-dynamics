@@ -45,6 +45,7 @@ constexpr std::array fields{
     Field{"air_fuel_ratio", &EngineConfig::airFuelRatio},
     Field{"wall_temperature_k", &EngineConfig::wallTemperature},
     Field{"wall_heat_transfer_w_m2k", &EngineConfig::heatTransfer},
+    Field{"gas_model", &EngineConfig::gasModel},
     Field{"cell_size_m", &EngineConfig::dx},
     Field{"intake_runner_m", &EngineConfig::intakeRunner},
     Field{"intake_diameter_m", &EngineConfig::intakeDiameter},
@@ -221,6 +222,8 @@ void EngineConfig::validate() const {
     range(airFuelRatio, 8, 24, "air-fuel ratio");
     range(wallTemperature, 250, 950, "wall temperature");
     range(heatTransfer, 0, 3000, "wall heat transfer");
+    if (gasModel != 0 && gasModel != 1)
+        throw std::invalid_argument("gas model must be 0 (constant properties) or 1 (thermally perfect)");
     range(dx, 0.001, 0.020, "cell size");
     for (double d : {intakeDiameter, exhaustDiameter, throttleDiameter, tailDiameter, airboxDiameter, mufflerDiameter, resonatorDiameter})
         range(d, 0.008, 0.30, "pipe or throttle diameter");

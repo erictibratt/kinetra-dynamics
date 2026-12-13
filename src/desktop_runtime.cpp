@@ -31,8 +31,8 @@ struct Average {
     }
 };
 
-Sample sample(Primitive w) {
-    return {static_cast<float>(w.p),static_cast<float>(w.temperature()),
+Sample sample(Primitive w,bool variable) {
+    return {static_cast<float>(w.p),static_cast<float>(w.temperature(variable)),
             static_cast<float>(w.u),static_cast<float>(w.rho)};
 }
 
@@ -48,11 +48,11 @@ Snapshot snapshot(const Engine& engine,const EngineState& previous,const Average
     result.throughput=throughput;
     result.cfdRate=rate;
     result.cells=engine.cellCount();
-    for (const auto& cyl:engine.cylinders()) result.cylinders.push_back(sample(cyl.state()));
+    for (const auto& cyl:engine.cylinders()) result.cylinders.push_back(sample(cyl.state(),cyl.variableGas));
     for (const auto& pipe:engine.pipes()) {
         auto& cells=result.pipes.emplace_back();
         cells.reserve(pipe.size());
-        for(int i=0;i<pipe.size();++i) cells.push_back(sample(pipe.at(i)));
+        for(int i=0;i<pipe.size();++i) cells.push_back(sample(pipe.at(i),pipe.variableGas()));
     }
     return result;
 }
@@ -225,7 +225,8 @@ void Bench::run(std::stop_token stop,EngineConfig config) {
                         const auto w=engine->pipeProbe(p,controls.cellFraction);
                         probes[probeIndex++&(probes.size()-1)]={static_cast<float>(wrap(state.angle-engine->layout()[i].phase,cycle)/degrees),
                              static_cast<float>(cyl.state().p),static_cast<float>(cyl.volume),static_cast<float>(state.intakePressure),
-                             static_cast<float>(state.exhaustPressure),static_cast<float>(w.temperature()),static_cast<float>(w.u)};
+                             static_cast<float>(state.exhaustPressure),static_cast<float>(w.temperature(engine->config().gasModel==1)),
+                             static_cast<float>(w.u)};
                         nextProbe+=0.00025;
                     }
                     const auto frames=mixer->update(state,controls.audio);

@@ -42,22 +42,41 @@ double draw(std::uint32_t& seed) {
     return static_cast<double>(seed) / 4294967296.0;
 }
 
-Primitive stagnation(Primitive pipeState) {
-    const double ratio=1+(gammaGas-1)*0.5*pipeState.u*pipeState.u*pipeState.rho/(gammaGas*pipeState.p);
-    const double pressure=pipeState.p*ratio*ratio*ratio*std::sqrt(ratio);
-    return {pressure/(gasR*pipeState.temperature()*ratio),0,pressure,pipeState.freshFraction};
+template<bool variable> Primitive stagnation(Primitive pipeState) {
+    if constexpr (variable) {
+        const auto gas=caloricGas(pipeState.freshFraction);
+        const double temperature=pipeState.p/(pipeState.rho*gas.r);
+        const double totalH=gas.energy(temperature)+gas.r*temperature+0.5*pipeState.u*pipeState.u;
+        const double totalT=gas.temperature(totalH,true);
+        const double cp=gas.cv(0.5*(temperature+totalT))+gas.r;
+        const double totalP=pipeState.p*std::pow(totalT/temperature,cp/gas.r);
+        return {totalP/(gas.r*totalT),0,totalP,pipeState.freshFraction};
+    } else {
+        const double ratio=1+(gammaGas-1)*0.5*pipeState.u*pipeState.u*pipeState.rho/(gammaGas*pipeState.p);
+        const double pressure=pipeState.p*ratio*ratio*ratio*std::sqrt(ratio);
+        return {pressure/(gasR*pipeState.temperature()*ratio),0,pressure,pipeState.freshFraction};
+    }
 }
 
+template<bool variable>
 Gas restriction(Primitive a, Primitive b, double throat, double lineArea,
                  Primitive inside, bool pipeOnRight) {
     const Primitive reflected{inside.rho, -inside.u, inside.p, inside.freshFraction};
-    const double wallPressure = pipeOnRight ? hllc(reflected, inside).momentum : hllc(inside, reflected).momentum;
+    const double wallPressure = pipeOnRight ? hllc(reflected, inside, variable).momentum
+                                            : hllc(inside, reflected, variable).momentum;
     if(throat<=0) return {0,wallPressure,0,0};
-    const Primitive upstreamA=!pipeOnRight&&a.u>0?stagnation(a):a;
-    const Primitive upstreamB=pipeOnRight&&b.u<0?stagnation(b):b;
-    const double flow = orifice(upstreamA,upstreamB,throat)/lineArea;
+    const Primitive upstreamA=!pipeOnRight&&a.u>0?stagnation<variable>(a):a;
+    const Primitive upstreamB=pipeOnRight&&b.u<0?stagnation<variable>(b):b;
+    const double flow = orifice(upstreamA,upstreamB,throat,variable)/lineArea;
     const auto source = flow >= 0 ? upstreamA : upstreamB;
-    const double enthalpy = cpGas * source.temperature() + 0.5 * source.u * source.u;
+    double sensible;
+    if constexpr (variable) {
+        const auto gas=caloricGas(source.freshFraction);
+        sensible=gas.energy(source.p/(source.rho*gas.r))+source.p/source.rho;
+    } else {
+        sensible=cpGas*source.temperature();
+    }
+    const double enthalpy = sensible + 0.5 * source.u * source.u;
     const bool intoPipe = (pipeOnRight && flow >= 0) || (!pipeOnRight && flow < 0);
     const double speed = intoPipe ? std::abs(flow) / source.rho : std::abs(inside.u);
     const double opening = std::min(throat / lineArea, 1.0);
@@ -191,13 +210,16 @@ private:
 
 Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     config_.validate();
+    const bool variable = config_.gasModel == 1;
     layout_ = geometry(config_);
     cylinders_.resize(layout_.size());
     nextCylinders_.resize(layout_.size());
     runners_.resize(layout_.size());
-    plenum_ = {conservative(ambient) * config_.plenumVolume, config_.plenumVolume};
-    const Primitive exhaustInitial{atmosphere / (gasR * roomTemperature), 0, atmosphere, 0};
-    for (auto& tank : collectors_) tank = {conservative(exhaustInitial) * config_.collectorVolume, config_.collectorVolume};
+    plenum_ = {conservative(ambient, variable) * config_.plenumVolume, config_.plenumVolume};
+    const double exhaustR = variable ? caloricGas(0).r : gasR;
+    const Primitive exhaustInitial{atmosphere / (exhaustR * roomTemperature), 0, atmosphere, 0};
+    for (auto& tank : collectors_)
+        tank = {conservative(exhaustInitial, variable) * config_.collectorVolume, config_.collectorVolume};
     airbox_ = addPipe(PipeRole::airbox, 0, config_.airboxLength,
                       config_.airboxDiameter, ambient);
     auto& airbox = pipes_[airbox_];
@@ -210,7 +232,8 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     for (std::size_t i = 0; i < cylinders_.size(); ++i) {
         auto& cylinder = cylinders_[i];
         cylinder.volume = slider(config_, -layout_[i].phase).volume;
-        cylinder.gas = conservative(ambient) * cylinder.volume;
+        cylinder.gas = conservative(ambient, variable) * cylinder.volume;
+        cylinder.variableGas = variable;
         cylinder.randomState = 0xb5297a4du * static_cast<std::uint32_t>(i + 1);
         runners_[i][0] = addPipe(PipeRole::intake, static_cast<int>(i), config_.intakeRunner, config_.intakeDiameter, ambient);
         const int exhaust = runners_[i][1] = addPipe(PipeRole::exhaust, static_cast<int>(i), config_.exhaustRunner, config_.exhaustDiameter, exhaustInitial);
@@ -240,7 +263,7 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     } else if(config_.crossover==2) {
         const double half=0.5*config_.crossoverLength;
         const double volume=area(config_.crossoverDiameter)*0.065;
-        merge_={conservative(exhaustInitial)*volume,volume};
+        merge_={conservative(exhaustInitial,variable)*volume,volume};
         for(int bank=0;bank<2;++bank)
             crossover_[bank]=addPipe(PipeRole::crossover,bank,half,config_.crossoverDiameter,exhaustInitial);
     }
@@ -311,7 +334,8 @@ Primitive Engine::pipeProbe(int pipe,double cellFraction) const {
 
 int Engine::addPipe(PipeRole role, int number, double length, double diameter, Primitive initial) {
     const auto index = static_cast<int>(pipes_.size());
-    pipes_.emplace_back(length, std::max(4, static_cast<int>(std::ceil(length / config_.dx))), area(diameter), initial);
+    pipes_.emplace_back(length, std::max(4, static_cast<int>(std::ceil(length / config_.dx))),
+                        area(diameter), initial, config_.gasModel == 1);
     locations_.push_back({role, number});
     return index;
 }
@@ -333,9 +357,14 @@ double Engine::step(const Control& control, double maxStep) {
         dt = *control.fixedStep;
     }
     if (detailedProfiling_) profile_.stableSeconds += elapsed(start);
+    const bool variable = config_.gasModel == 1;
     for (unsigned attempt = 0; attempt < 15; ++attempt) {
-        if (stage(control, dt, true)) { commit(); return dt; }
-        if (stage(control, dt, false)) { ++profile_.firstOrder; commit(); return dt; }
+        if (variable ? stage<true>(control, dt, true) : stage<false>(control, dt, true)) { commit(); return dt; }
+        if (variable ? stage<true>(control, dt, false) : stage<false>(control, dt, false)) {
+            ++profile_.firstOrder;
+            commit();
+            return dt;
+        }
         if (control.fixedStep) throw std::runtime_error("fixed step failed positivity check");
         ++profile_.retries;
         dt *= 0.5;
@@ -343,7 +372,7 @@ double Engine::step(const Control& control, double maxStep) {
     throw std::runtime_error("engine coupling could not produce an admissible step");
 }
 
-bool Engine::stage(const Control& control, double dt, bool linear) {
+template<bool variable> bool Engine::stage(const Control& control, double dt, bool linear) {
     const auto start = detailedProfiling_ ? Clock::now() : Clock::time_point{};
     nextState_ = state_;
     nextBalance_ = balance_;
@@ -388,11 +417,11 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
 
     auto& airbox = pipes_[airbox_];
     nextReflection_[0]=reflectedPressure(reflection_[0],port(airbox_,true),ambient,-1,
-                                         config_.airboxDiameter*0.5,dt);
+                                         config_.airboxDiameter*0.5,dt,variable);
     airbox.left.incomingPressure=0.5*(reflection_[0]+nextReflection_[0]);
     const auto inlet = port(airbox_,false);
-    const auto plenum = plenum_.state();
-    airbox.right = {BoundaryType::prescribed, {}, restriction(inlet, plenum,
+    const auto plenum = plenum_.state(variable);
+    airbox.right = {BoundaryType::prescribed, {}, restriction<variable>(inlet, plenum,
                     0.82 * area(config_.throttleDiameter) * nextState_.throttle,
                     airbox.area(airbox.size()), inlet, false)};
 
@@ -405,27 +434,28 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         auto& intake = pipes_[runners_[i][0]];
         auto& exhaust = pipes_[runners_[i][1]];
         intake.left = {BoundaryType::ambient, plenum};
-        exhaust.right = {BoundaryType::ambient, collectors_[layout_[i].bank].state()};
+        exhaust.right = {BoundaryType::ambient, collectors_[layout_[i].bank].state(variable)};
         const auto cylinder = cyl.state();
         const auto inletEnd = port(runners_[i][0],false);
         const auto exhaustEnd = port(runners_[i][1],true);
-        intake.right = {BoundaryType::prescribed, {}, restriction(inletEnd, cylinder,
+        intake.right = {BoundaryType::prescribed, {}, restriction<variable>(inletEnd, cylinder,
                     config_.intakeDischarge*valveArea(config_.intake,cyl.intakeLift), intake.area(intake.size()), inletEnd, false)};
-        exhaust.left = {BoundaryType::prescribed, {}, restriction(cylinder, exhaustEnd,
+        exhaust.left = {BoundaryType::prescribed, {}, restriction<variable>(cylinder, exhaustEnd,
                     config_.exhaustDischarge*valveArea(config_.exhaust,cyl.exhaustLift), exhaust.area(0), exhaustEnd, true)};
     }
     for (int bank = 0; bank < 2; ++bank) {
         if (tails_[bank] < 0) continue;
         auto& tail=pipes_[tails_[bank]];
-        tail.left = {BoundaryType::ambient, collectors_[bank].state()};
+        const auto collector=collectors_[bank].state(variable);
+        tail.left = {BoundaryType::ambient, collector};
         nextReflection_[bank+1]=reflectedPressure(reflection_[bank+1],port(tails_[bank],false),ambient,1,
-                                                 config_.tailDiameter*0.5,dt);
+                                                 config_.tailDiameter*0.5,dt,variable);
         tail.right.incomingPressure=0.5*(reflection_[bank+1]+nextReflection_[bank+1]);
-        pipes_[resonators_[bank]].left = {BoundaryType::ambient, collectors_[bank].state()};
+        pipes_[resonators_[bank]].left = {BoundaryType::ambient, collector};
         if(crossover_[bank]>=0) {
             auto& duct=pipes_[crossover_[bank]];
-            duct.left={BoundaryType::ambient,collectors_[bank].state()};
-            duct.right={BoundaryType::ambient,config_.crossover==1?collectors_[1].state():merge_.state()};
+            duct.left={BoundaryType::ambient,collector};
+            duct.right={BoundaryType::ambient,config_.crossover==1?collectors_[1].state(variable):merge_.state(variable)};
         }
     }
     if (detailedProfiling_) profile_.couplingSeconds += elapsed(start);
@@ -485,7 +515,13 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         const double phase = wrap(state_.angle - layout_[i].phase, cycle);
         const auto position = slider(config_, phase + delta);
         const double beforeWork = cyl.gas.energy;
-        cyl.gas.energy *= std::pow(cyl.volume / position.volume, gammaGas - 1);
+        const double ratio = cyl.volume / position.volume;
+        if constexpr (variable) {
+            const auto gas = caloricGas(cyl.gas.fresh / cyl.gas.mass);
+            cyl.gas.energy = cyl.gas.mass * adiabaticEnergy(beforeWork / cyl.gas.mass, gas, ratio);
+        } else {
+            cyl.gas.energy *= std::pow(ratio, gammaGas - 1);
+        }
         const double work = beforeWork - cyl.gas.energy;
         nextBalance_.cylinderWork += work;
         const double deltaVolume = position.volume - cyl.volume;
@@ -504,7 +540,7 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
             if (fuelEnabled) {
                 constexpr double stoichiometric = 14.7;
                 const double amount = cyl.gas.fresh / config_.airFuelRatio;
-                const double sensible = amount * cvGas * roomTemperature;
+                const double sensible = amount * (variable ? caloricGas(0).energy(roomTemperature) : cvGas * roomTemperature);
                 cyl.gas.mass += amount;
                 cyl.gas.energy += sensible;
                 cyl.fuel += amount;
@@ -531,7 +567,7 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         }
         const auto thermodynamic = cyl.state();
         const double surface = 2 * config_.pistonArea() + 4 * cyl.volume / config_.bore;
-        const double heat = config_.heatTransfer * surface * (config_.wallTemperature - thermodynamic.temperature()) * dt;
+        const double heat = config_.heatTransfer * surface * (config_.wallTemperature - thermodynamic.temperature(variable)) * dt;
         cyl.gas.energy += heat;
         nextBalance_.cylinderHeat += heat;
         if (!physical(cyl.gas)) return false;
@@ -573,14 +609,15 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         const auto exit = port(tails_[bank],false);
         nextState_.exhaustFlow[bank] = outletFlux.mass * exitArea / exit.rho;
         nextState_.exhaustVelocity[bank] = nextState_.exhaustFlow[bank] / exitArea;
-        nextState_.exhaustPressure += tank.state().p;
-        nextState_.exhaustTemperature += tank.state().temperature();
+        const auto exhaust = tank.state(variable);
+        nextState_.exhaustPressure += exhaust.p;
+        nextState_.exhaustTemperature += exhaust.temperature(variable);
     }
     nextState_.exhaustPressure /= activeBanks;
     nextState_.exhaustTemperature /= activeBanks;
     nextPlenum_.gas.momentum = 0;
     if (!physical(nextPlenum_.gas)) return false;
-    nextState_.intakePressure = nextPlenum_.state().p;
+    nextState_.intakePressure = nextPlenum_.state(variable).p;
     nextState_.frictionTorque = friction;
     nextState_.shaftTorque = nextState_.indicatedTorque - friction;
     nextState_.brakeTorque = brake;

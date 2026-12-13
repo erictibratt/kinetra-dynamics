@@ -1,19 +1,9 @@
 #pragma once
 
-#include <cmath>
-
-#ifdef __CUDACC__
-#define KINETRA_HD __host__ __device__
-#else
-#define KINETRA_HD
-#endif
+#include "kinetra/thermo.hpp"
 
 namespace kinetra {
 
-inline constexpr double gammaGas = 1.4;
-inline constexpr double gasR = 287.05;
-inline constexpr double cvGas = gasR / (gammaGas - 1);
-inline constexpr double cpGas = cvGas + gasR;
 inline constexpr double atmosphere = 101325.0;
 inline constexpr double roomTemperature = 293.15;
 
@@ -27,18 +17,40 @@ struct Gas {
 
 struct Primitive {
     double rho{}, u{}, p{}, freshFraction{};
-    KINETRA_HD double temperature() const { return p / (rho * gasR); }
-    KINETRA_HD double soundSpeed() const { return sqrt(gammaGas * p / rho); }
+    KINETRA_HD double temperature(bool variable = false) const {
+        return p / (rho * (variable ? caloricGas(freshFraction).r : gasR));
+    }
+    KINETRA_HD double gamma(bool variable) const {
+        if (!variable) return gammaGas;
+        const auto gas = caloricGas(freshFraction);
+        return 1 + gas.r / gas.cv(p / (rho * gas.r));
+    }
+    KINETRA_HD double soundSpeed(bool variable = false) const { return sqrt(gamma(variable) * p / rho); }
+    KINETRA_HD double heatCapacity(bool variable) const {
+        if (!variable) return cvGas;
+        const auto gas = caloricGas(freshFraction);
+        return gas.cv(p / (rho * gas.r));
+    }
 };
 
-KINETRA_HD inline Gas conservative(Primitive w) {
-    return {w.rho, w.rho * w.u, w.p / (gammaGas - 1) + 0.5 * w.rho * w.u * w.u,
-            w.rho * w.freshFraction};
+KINETRA_HD inline Gas conservative(Primitive w, bool variable = false) {
+    double internal = w.p / (gammaGas - 1);
+    if (variable) {
+        const auto gas = caloricGas(w.freshFraction);
+        internal = w.rho * gas.energy(w.p / (w.rho * gas.r));
+    }
+    return {w.rho, w.rho * w.u, internal + 0.5 * w.rho * w.u * w.u, w.rho * w.freshFraction};
 }
 
-KINETRA_HD inline Primitive primitive(Gas q) {
+KINETRA_HD inline Primitive primitive(Gas q, bool variable = false) {
     const double velocity = q.momentum / q.mass;
-    return {q.mass, velocity, (gammaGas - 1) * (q.energy - 0.5 * q.momentum * velocity), q.fresh / q.mass};
+    const double internal = q.energy - 0.5 * q.momentum * velocity;
+    const double fresh = q.fresh / q.mass;
+    if (variable) {
+        const auto gas = caloricGas(fresh);
+        return {q.mass, velocity, q.mass * gas.r * gas.temperature(internal / q.mass), fresh};
+    }
+    return {q.mass, velocity, (gammaGas - 1) * internal, fresh};
 }
 
 KINETRA_HD inline bool physical(Gas q) {
@@ -55,10 +67,10 @@ KINETRA_HD inline Gas eulerFlux(Primitive w, Gas q) {
 KINETRA_HD inline double lower(double a, double b) { return a < b ? a : b; }
 KINETRA_HD inline double upper(double a, double b) { return a > b ? a : b; }
 
-KINETRA_HD inline Gas hllc(Primitive left, Primitive right) {
-    const Gas l = conservative(left), r = conservative(right);
+KINETRA_HD inline Gas hllc(Primitive left, Primitive right, bool variable = false) {
+    const Gas l = conservative(left, variable), r = conservative(right, variable);
     const Gas fl = eulerFlux(left, l), fr = eulerFlux(right, r);
-    const double al = left.soundSpeed(), ar = right.soundSpeed();
+    const double al = left.soundSpeed(variable), ar = right.soundSpeed(variable);
     const double sl = lower(left.u - al, right.u - ar);
     const double sr = upper(left.u + al, right.u + ar);
     if (sl >= 0) return fl;
@@ -80,8 +92,9 @@ KINETRA_HD inline Gas hllc(Primitive left, Primitive right) {
     const double rl = sqrt(left.rho), rr = sqrt(right.rho);
     const double u = (rl * left.u + rr * right.u) / (rl + rr);
     const double du = right.u - left.u;
+    const double gamma = variable ? upper(left.gamma(true), right.gamma(true)) : gammaGas;
     const double a = sqrt((rl * al * al + rr * ar * ar) / (rl + rr)
-                        + (gammaGas - 1) * 0.5 * rl * rr * du * du / ((rl + rr) * (rl + rr)));
+                        + (gamma - 1) * 0.5 * rl * rr * du * du / ((rl + rr) * (rl + rr)));
     const double lo = lower(sl, u - a), hi = upper(sr, u + a);
     return (fl * hi - fr * lo + (r - l) * (lo * hi)) * (1.0 / (hi - lo));
 }
@@ -93,34 +106,45 @@ KINETRA_HD inline double minmod(double before, double middle, double after) {
     return c < 0 ? upper(upper(a, b), c) : lower(lower(a, b), c);
 }
 
-KINETRA_HD inline Primitive slope(Primitive a, Primitive b, Primitive c) {
+KINETRA_HD inline Primitive slope(Primitive a, Primitive b, Primitive c, bool variable = false) {
+    if (variable) {
+        // Limit both partial densities so the reconstruction preserves a
+        // pressure-balanced contact and resolves a nearly pure constituent.
+        const double freshA=a.rho*a.freshFraction, freshB=b.rho*b.freshFraction, freshC=c.rho*c.freshFraction;
+        const double fresh=minmod(freshA,freshB,freshC);
+        const double products=minmod(a.rho-freshA,b.rho-freshB,c.rho-freshC);
+        return {fresh+products,minmod(a.u,b.u,c.u),minmod(a.p,b.p,c.p),fresh};
+    }
     return {minmod(a.rho, b.rho, c.rho), minmod(a.u, b.u, c.u), minmod(a.p, b.p, c.p),
-            minmod(a.freshFraction, b.freshFraction, c.freshFraction)};
+            minmod(a.freshFraction,b.freshFraction,c.freshFraction)};
 }
 
-KINETRA_HD inline Primitive reconstruct(Primitive w, Primitive gradient, double offset) {
-    return {w.rho + offset * gradient.rho, w.u + offset * gradient.u,
-            w.p + offset * gradient.p, w.freshFraction + offset * gradient.freshFraction};
+KINETRA_HD inline Primitive reconstruct(Primitive w, Primitive gradient, double offset, bool variable = false) {
+    const double density = w.rho + offset * gradient.rho;
+    const double fresh = variable ? lower(1,upper(0,(w.rho*w.freshFraction+offset*gradient.freshFraction)/density))
+                                  : w.freshFraction + offset * gradient.freshFraction;
+    return {density, w.u + offset * gradient.u, w.p + offset * gradient.p, fresh};
 }
 
 // Signed isentropic orifice mass flow (positive from A to B), using upstream stagnation data.
-inline double orifice(Primitive a, Primitive b, double effectiveArea) {
+inline double orifice(Primitive a, Primitive b, double effectiveArea, bool variable = false) {
     if (effectiveArea == 0) return 0;
-    const double g = gammaGas;
-    constexpr double criticalRatio = 0.5282817877171742;
     const bool forwards = a.p >= b.p;
     const Primitive upstream = forwards ? a : b;
+    const double g = upstream.gamma(variable);
+    const double criticalRatio = variable ? std::pow(2 / (g + 1), g / (g - 1)) : 0.5282817877171742;
     const double ratio = upper(criticalRatio, (forwards ? b.p : a.p) / upstream.p);
     const double phi = sqrt(2 * g / (g - 1) * std::pow(ratio, 2 / g)
                            * -std::expm1((g - 1) / g * std::log(ratio)));
-    return (forwards ? 1 : -1) * effectiveArea * phi * upstream.p / sqrt(gasR * upstream.temperature());
+    const double rt = variable ? upstream.p / upstream.rho : gasR * upstream.temperature();
+    return (forwards ? 1 : -1) * effectiveArea * phi * upstream.p / sqrt(rt);
 }
 
 // Incoming characteristic of a compact, unflanged outlet. The matched high
 // frequency resistance and low-frequency inertance form a positive-real load.
 inline double reflectedPressure(double prior, Primitive inside, Primitive outsideAir,
-                                double normal, double radius, double dt) {
-    const double speed=outsideAir.soundSpeed();
+                                double normal, double radius, double dt, bool variable = false) {
+    const double speed=outsideAir.soundSpeed(variable);
     const double impedance=outsideAir.rho*speed;
     const double outgoing=0.5*((inside.p-outsideAir.p)+normal*impedance*(inside.u-outsideAir.u));
     const double timeConstant=2*0.6133*radius/speed;

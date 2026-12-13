@@ -32,6 +32,7 @@ struct EngineConfig {
     double idleRpm = 850, limitRpm = 8250, starterTorque = 210, starterRpm = 410;
     double ignitionAdvance = 20, burnDegrees = 57, efficiency = 0.88, airFuelRatio = 13.4;
     double wallTemperature = 415, heatTransfer = 290;
+    double gasModel = 0;
     double dx = 0.020, intakeRunner = 0.31, intakeDiameter = 0.043;
     double exhaustRunner = 0.48, exhaustDiameter = 0.039;
     double plenumVolume = 0.0040, collectorVolume = 0.0011, throttleDiameter = 0.079;

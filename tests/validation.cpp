@@ -47,6 +47,14 @@ void mechanics(const std::filesystem::path& file) {
     check(restored.firingOrder == cfg.firingOrder && restored.displacement() == cfg.displacement(), "configuration round trip");
     check(restored.intakeCamRetard == cfg.intakeCamRetard && restored.camRampEndRpm == cfg.camRampEndRpm,
           "cam phasing configuration round trip");
+    auto thermal = cfg;
+    thermal.gasModel = 1;
+    check(parseConfig(configJson(thermal)).gasModel == 1, "thermal gas model configuration round trip");
+    check(parseConfig("{}").gasModel == 0, "legacy configuration selects the constant gas model");
+    bool invalidGas = false;
+    try { (void)parseConfig("{\"gas_model\":0.5}"); }
+    catch (const std::invalid_argument&) { invalidGas = true; }
+    check(invalidGas, "invalid gas model rejected");
     const auto four = loadConfig(file.parent_path() / "inline4.json");
     check(four.banks.size() == 4 && geometry(four)[2].firingAngle == pi, "inline-four configuration");
     metric("V8 displacement m3", cfg.displacement());
@@ -95,17 +103,17 @@ constexpr Primitive air{atmosphere / (gasR * roomTemperature), 0, atmosphere, 1}
 
 struct Mode { double error, phase, amplitude; };
 
-Mode acousticMode(int n, double cfl, bool closed) {
-    Pipe pipe(1, n, 1, air);
+Mode acousticMode(int n, double cfl, bool closed, Primitive background = air, bool variable = false) {
+    Pipe pipe(1, n, 1, background, variable);
     if (!closed) pipe.left.type = pipe.right.type = BoundaryType::periodic;
-    const double c = air.soundSpeed();
+    const double c = background.soundSpeed(variable);
     const double k = (closed ? 1 : 2) * pi;
     const double duration = (closed ? 2 : 1) / c;
     constexpr double amplitude = 0.5;
     for (int i = 0; i < n; ++i) {
         const double perturbation = amplitude * std::cos(k * (i + 0.5) * pipe.dx());
-        pipe.set(i, {air.rho + perturbation / (c * c), closed ? 0 : perturbation / (air.rho * c),
-                     air.p + perturbation, 1});
+        pipe.set(i, {background.rho + perturbation / (c * c), closed ? 0 : perturbation / (background.rho * c),
+                     background.p + perturbation, background.freshFraction});
     }
     double clock = 0;
     while (clock < duration) {
@@ -117,12 +125,91 @@ Mode acousticMode(int n, double cfl, bool closed) {
     double error{}, cosine{}, sine{};
     for (int i = 0; i < n; ++i) {
         const double x = k * (i + 0.5) * pipe.dx();
-        const double value = (pipe.at(i).p - air.p) / amplitude;
+        const double value = (pipe.at(i).p - background.p) / amplitude;
         error += std::pow(value - std::cos(x), 2) / n;
         cosine += 2 * value * std::cos(x) / n;
         sine += 2 * value * std::sin(x) / n;
     }
     return {std::sqrt(error), std::atan2(sine, cosine), std::hypot(cosine, sine)};
+}
+
+void thermalGas() {
+    constexpr double temperatures[]{300,600,1000,1500,2500,3500};
+    constexpr double airCv[]{716.47,763.24,855.66,923.02,989.53,1021.54};
+    constexpr double productCv[]{778.10,861.02,983.27,1081.97,1178.35,1217.25};
+    for (int i=0;i<6;++i) {
+        check(std::abs(caloricGas(1).cv(temperatures[i])/airCv[i]-1)<0.023, "air heat capacity reference");
+        check(std::abs(caloricGas(0).cv(temperatures[i])/productCv[i]-1)<0.034, "product heat capacity reference");
+    }
+    for (double fresh : {0.0, 0.4, 1.0}) {
+        const auto gas = caloricGas(fresh);
+        for (double temperature : {10.0, 293.15, 429.99, 430.01, 950.0, 2000.0, 6000.0, 16000.0}) {
+            const double u = gas.energy(temperature);
+            check(std::abs(gas.temperature(u)/temperature-1)<1e-12, "sensible energy inversion");
+            check(std::abs(gas.temperature(u+gas.r*temperature,true)/temperature-1)<1e-12, "enthalpy inversion");
+            const Primitive initial{0.7,210,0.7*gas.r*temperature,fresh};
+            const auto back = primitive(conservative(initial,true),true);
+            check(std::abs(back.p/initial.p-1)<1e-12 && std::abs(back.freshFraction-fresh)<1e-14,
+                  "thermal primitive and conservative round trip");
+        }
+    }
+
+    const auto gas=caloricGas(0.52);
+    constexpr double initialT=320, ratio=12.5;
+    const auto entropyError=[&](int steps) {
+        double u=gas.energy(initialT);
+        const double stepRatio=std::pow(ratio,1.0/steps);
+        for(int i=0;i<steps;++i) u=adiabaticEnergy(u,gas,stepRatio);
+        constexpr int subdivisions=4096;
+        const double span=(gas.temperature(u)-initialT)/subdivisions;
+        double sum=0;
+        for(int i=0;i<subdivisions;++i) {
+            const double t=initialT+(i+0.5)*span;
+            sum+=gas.cv(t)/t;
+        }
+        return std::abs(sum*span/(gas.r*std::log(ratio))-1);
+    };
+    const double coarse=entropyError(64), fine=entropyError(256);
+    metric("thermal adiabatic relative entropy error",fine);
+    check(fine<2e-6 && coarse/fine>11, "second-order thermal adiabatic work");
+
+    const auto exhaust=caloricGas(0);
+    const Primitive hot{atmosphere/(exhaust.r*1500),0,atmosphere,0};
+    const auto wave=acousticMode(128,0.44,false,hot,true);
+    metric("hot product acoustic normalized RMS",wave.error);
+    check(wave.error<0.008 && wave.amplitude>0.995, "temperature-dependent acoustic propagation");
+    const Primitive low{hot.rho*0.25,0,hot.p*0.25,0};
+    const double rate=orifice(hot,low,0.001,true);
+    check(rate>0 && rate==-orifice(low,hot,0.001,true)
+          && rate==orifice(hot,{low.rho/2,0,low.p/2,0},0.001,true), "thermal orifice choking and reversal");
+
+    constexpr double speed=120,temperature=1400;
+    Pipe contact(1,128,1,{atmosphere/(exhaust.r*temperature),speed,atmosphere,0},true);
+    contact.left.type=contact.right.type=BoundaryType::periodic;
+    for(int i=0;i<contact.size()/2;++i)
+        contact.set(i,{atmosphere/(gasR*temperature),speed,atmosphere,1});
+    const auto freshBefore=contact.integral().fresh;
+    contact.advance(0.25/speed);
+    double pressureError=0;
+    for(int i=0;i<contact.size();++i)
+        pressureError=std::max(pressureError,std::abs(contact.at(i).p-atmosphere));
+    metric("isothermal mixture contact pressure error Pa",pressureError);
+    check(pressureError<1e-5 && std::abs(contact.integral().fresh/freshBefore-1)<1e-12,
+          "advected isothermal mixture preserves pressure and fresh-air mass");
+
+    for (bool diluteFresh : {false,true}) {
+        const auto mixture=[diluteFresh](double density,double dilute) {
+            const double fraction=dilute/density;
+            return Primitive{density,0,atmosphere,diluteFresh?fraction:1-fraction};
+        };
+        const auto middle=mixture(1.1,0.001);
+        const auto gradients=slope(mixture(1,0.01),middle,mixture(1.2,0.02),true);
+        for(double side : {-0.5,0.5}) {
+            const auto face=reconstruct(middle,gradients,side,true);
+            const double dilute=face.rho*(diluteFresh?face.freshFraction:1-face.freshFraction);
+            check(std::abs(dilute-0.001)<1e-14,"dilute constituent stays at its local density minimum");
+        }
+    }
 }
 
 double reflected(BoundaryType type) {
@@ -245,8 +332,8 @@ void expansion() {
     check(trough.rho>0&&trough.rho<0.15&&trough.p>0&&trough.p<0.045,"strong expansion positivity");
 }
 
-void preparedStepLimit() {
-    Pipe pipe(0.22, 11, 0.003, {1.2, 0, atmosphere, 0.7});
+void preparedStepLimit(bool thermal = false) {
+    Pipe pipe(0.22, 11, 0.003, {1.2, 0, atmosphere, 0.7},thermal);
     const std::vector<double> areas{0.003,0.003,0.003,0.0025,0.002,0.002,0.002,0.0025,0.003,0.003,0.003,0.003};
     pipe.setGeometry(areas, 0.04, 100, 520);
     pipe.set(10, {1.3, 240, 160000, 0.6});
@@ -316,25 +403,31 @@ void camPhasing(EngineConfig cfg,bool cuda=false) {
 }
 
 #ifdef KINETRA_HAS_CUDA
-void cudaShortPipe(int cells) {
-    Pipe cpu(0.02*cells, cells, 0.003, {1.2,0,atmosphere,0.7});
+void cudaPipe(int cells,bool thermal=false) {
+    const double pressure=thermal?380000:atmosphere;
+    Pipe cpu(0.02*cells, cells, 0.003, {1.2,0,pressure,0.7},thermal);
     std::vector<double> areas(static_cast<std::size_t>(cells)+1);
     for (int i=0;i<cells;++i) {
         const double phase=2*pi*i/cells;
         areas[i]=0.003+0.0004*std::cos(phase);
-        cpu.set(i,{1.2+0.08*std::sin(phase), 55*std::sin(phase), atmosphere+5000*std::cos(phase), 0.6+0.2*std::cos(phase)});
+        cpu.set(i,{1.2+0.08*std::sin(phase), 55*std::sin(phase), pressure+5000*std::cos(phase), 0.6+0.2*std::cos(phase)});
     }
     areas.back()=areas.front();
     cpu.setGeometry(areas,0.04,190,510);
     cpu.left.type=cpu.right.type=BoundaryType::periodic;
     CudaNetwork device({&cpu,1});
     constexpr double dt=1e-5;
-    for (int step=0;step<80;++step) {
+    constexpr int steps=80;
+    const bool batch=cells>128;
+    if(batch) device.advanceFixed({&cpu,1},dt,steps);
+    for (int step=0;step<steps;++step) {
         const bool linear=step!=40;
-        check(cpu.stage(dt,linear,StepLimit::prepareNext),"short CPU pipe step");
-        check(device.stage({&cpu,1},dt,linear),"short CUDA pipe step");
+        check(cpu.stage(dt,batch||linear,StepLimit::prepareNext),"CPU pipe comparison step");
+        if(!batch) {
+            check(device.stage({&cpu,1},dt,linear),"CUDA pipe comparison step");
+            device.commit();
+        }
         cpu.commit();
-        device.commit();
     }
     const auto committed=device.report(0);
     auto invalid=cpu;
@@ -352,7 +445,8 @@ void cudaShortPipe(int cells) {
     double pressureError=0;
     for(int i=0;i<cells;++i) pressureError=std::max(pressureError,std::abs(cpu.at(i).p-gpu.at(i).p));
     const auto report=device.report(0);
-    metric(cells==53?"CUDA 53-cell pressure delta Pa":"CUDA 128-cell pressure delta Pa",pressureError);
+    const auto label=std::string(thermal?"Thermal CUDA ":"CUDA ")+std::to_string(cells)+"-cell pressure delta Pa";
+    metric(label.c_str(),pressureError);
     check(pressureError<1e-6,"short CUDA pipe field parity");
     check(std::abs(report.leftFlux.mass-cpu.fluxLeft().mass)<1e-8,"short CUDA pipe boundary flux parity");
     check(std::abs(report.heat-cpu.wallHeat())<1e-10,"short CUDA pipe wall heat parity");
@@ -369,6 +463,27 @@ void balance(const Engine& engine,Gas initial) {
     metric("coupled gas mass residual kg",std::abs(mass));
     metric("coupled gas energy residual J",std::abs(energy));
     check(std::abs(mass)<2e-10&&std::abs(energy)<5e-5,"pipe/valve/junction mass or energy balance");
+}
+
+void thermalEngine(EngineConfig cfg,bool cuda) {
+    cfg.gasModel=1;
+    cfg.crossover=2;
+    Engine engine(cfg);
+    if(cuda) engine.setCuda(true);
+    else engine.setThreadCount(3);
+    const auto initial=engine.inventory();
+    double peak=0;
+    while(engine.state().time<0.32) {
+        engine.step({0.33,0,true,true,{}});
+        peak=std::max(peak,engine.cylinders()[0].state().p);
+    }
+    engine.refreshFields();
+    balance(engine,initial);
+    metric(cuda?"CUDA thermal engine RPM":"CPU thermal engine RPM",engine.state().rpm());
+    check(peak>2e6 && engine.balance().combustion>0 && engine.state().rpm()>cfg.starterRpm,
+          "thermal coupled engine fires and makes starter-independent torque");
+    check(engine.profile().firstOrder*200<engine.profile().steps && engine.profile().retries==0,
+          "thermal coupled runner reconstruction at nearly pure gas states");
 }
 
 void engineOperations(EngineConfig cfg,bool cuda) {
@@ -404,8 +519,11 @@ void engineOperations(EngineConfig cfg,bool cuda) {
         check(engine.state().rpm()>100,"CUDA cranking");
 #ifdef KINETRA_HAS_CUDA
         camPhasing(cfg,true);
-        cudaShortPipe(53);
-        cudaShortPipe(128);
+        cudaPipe(53);
+        cudaPipe(128);
+        cudaPipe(53,true);
+        cudaPipe(149,true);
+        thermalEngine(cfg,true);
         Pipe parallel(1,400,1,{1,0,1,1});
         for(int i=200;i<400;++i) parallel.set(i,{0.125,0,0.1,0});
         CudaNetwork device({&parallel,1});
@@ -453,6 +571,7 @@ void engineOperations(EngineConfig cfg,bool cuda) {
     while(crossover.state().time<duration)
         crossover.step({0.2,0,true,true,{}},std::min(duration-crossover.state().time,1.0/30000));
     balance(crossover,inventory);
+    thermalEngine(cfg,false);
 }
 
 } // namespace
@@ -468,11 +587,16 @@ int main(int argc, char** argv) {
             mechanics(argv[1]);
             sod();
             acoustics();
+            thermalGas();
             geometryFlow();
             expansion();
             preparedStepLimit();
-            workerParity(loadConfig(argv[1]));
-            camPhasing(loadConfig(argv[1]));
+            preparedStepLimit(true);
+            auto cfg=loadConfig(argv[1]);
+            workerParity(cfg);
+            camPhasing(cfg);
+            cfg.gasModel=1;
+            workerParity(cfg);
         }
         std::cout << "Validation passed\n";
         return 0;

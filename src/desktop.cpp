@@ -832,6 +832,7 @@ void Application::finishSmoke() {
         const auto passes=renderer_->gpuPassMs();
         out<<"renderer="<<renderer_->driver()<<"\nframes="<<totalFrames_<<"\nfps="<<fps_
            <<"\nphysics_backend="<<(output_.cuda?"CUDA":"CPU")
+           <<"\ngas_model="<<(config_.gasModel==1?"thermal":"constant")
            <<"\nphysics_workers="<<output_.threads
            <<"\ncpu_ms="<<avgCpu_<<"\ngpu_ms="<<avgGpu_
            <<"\nshadow_gpu_ms="<<passes[0]<<"\nlighting_gpu_ms="<<passes[1]<<"\nresolve_gpu_ms="<<passes[2]

@@ -34,6 +34,30 @@ Compute Sanitizer 2025.3.0 ran the CUDA conservation executable under `synccheck
 
 The energy ledger measures the gas domain. Shaft friction and starter work appear in the mechanical equations. The coupling uses a short explicit step and a reduced-order mixed junction without a resolved transverse momentum field. It needs comparison against real port-pressure measurements for detailed blowdown, overlap and pumping validation.
 
+## Temperature-dependent gas properties
+
+The dry-air reference uses mole proportions 78.084 N₂, 20.946 O₂ and 0.934 Ar. The product reference uses complete stoichiometric oxidation of iso-octane with that oxidizer. The five NASA7 species curves give reference `cv` and sensible internal energy using a common zero. Below 300 K the reference integral uses the 300 K heat capacity. From 300 K through 3,500 K the fit minimizes squared relative errors in both `cv` and `u/T` at 10 K intervals. A grid search over the common onset from 250 to 450 K in 10 K increments and scale from 1,000 to 4,000 K in 50 K increments gave 430 K and 2,150 K. The linear heat-capacity coefficients were fitted separately for the end members. Over the reference range, maximum errors in `cv` were 2.03% for air and 3.16% for products, and maximum errors in sensible energy were 0.30% and 1.21%, respectively. [GRI-Mech species data](https://cantera.org/stable/examples/input/gri30.html).
+
+The thermal suite checks energy and enthalpy inversion at three mixture fractions, primitive/conservative conversion and a 12.5:1 closed compression from 320 K. The 256-step compression gave 1.42e-6 relative isentropic error against numerical integration of `cv(T)/T`. The 128-cell hot-product acoustic wave gave 0.00358 normalized RMS pressure error after one period. A periodic isothermal contact conserved fresh-air mass within 1e-12 relative. Reconstructing both partial densities reduced its maximum pressure error from 1.47e-3 Pa to below 3e-10 Pa in scalar and AVX2 builds. Other checks cover the locally frozen choked mass-flow limit, reversal, direct and cached CFL bounds, and exact fixed-step CPU worker parity.
+
+The CPU and CUDA four-stroke X-network tests both reached 1,938 RPM after 0.32 s and sustained combustion beyond starter free speed. Gas mass and energy residuals were below 3e-16 kg and 1.4e-10 J. CPU/CUDA maximum pressure differences were below 4.1e-10 Pa in both 53-cell and 149-cell mixed-gas pipes. These cases include fused and graph-batched CUDA execution and a rejected nonphysical boundary trial.
+
+The inline-four preset also started with the temperature-dependent option. The two-worker CPU run reached 1,769 RPM in 0.6 simulated seconds with zero first-order fallbacks or timestep retries.
+
+Two eight-second full-load sweeps used the same V8 geometry, cam map, fuel command and 20 mm grid. The constant-property run used four CPU workers and the temperature-dependent run used one. All values in the table are means in the 50 RPM bin centered at 7,800 RPM.
+
+| Quantity | Constant properties | Temperature dependent |
+|---|---:|---:|
+| Mean speed, RPM | 7,800.3 | 7,803.2 |
+| Cylinder 1 fresh charge at spark, mg | 437.91 | 431.26 |
+| Indicated torque, N·m | 390.5 | 295.7 |
+| Shaft power, kW | 285.84 | 208.49 |
+| Mean collector temperature, K | 1,261 | 1,322 |
+
+Across each complete sweep, net cylinder work was 1.799 and 1.341 MJ from 3.279 and 3.138 MJ of combustion heat. During the 6.8–7.6 s holds, the mean sampled peak fresh mass while the intake valve was open exceeded fresh mass at closure by less than 0.12 mg in either model. This resolves the charge change at the trace cadence of 4 kHz. The holds settled at 8,108 and 7,870 RPM, respectively. Within the thermal hold, the 429 mg trapped fresh charge was roughly 68% of the mass in a swept cylinder volume of room-temperature air. The rated-point charge differs by 1.5% between models, while indicated torque differs by 24%. The current default keeps the calibrated constant-property map. Rated output in the temperature-dependent option remains 32.5% below the published reference and requires separate calibration of cylinder filling, combustion and heat transfer.
+
+An intermediate reconstruction that limited total and fresh density independently preserved pressure in the contact test, but forced a first-order step on 82% of a thermal V8 full-load sweep. The final limiter reconstructs both partial densities separately. It preserved the isothermal contact and completed 759,339 coupled steps in the eight-second sweep with zero first-order fallbacks or timestep retries. The residuals over that sweep were 1.72e-15 kg and 7.21e-8 J.
+
 ## Dynamometer
 
 Use the full-load sweep and `scripts/dyno_report.py` for binned shaft torque, shaft power, manifold pressure and exhaust temperature. Bins represent transient load-sweep averages with at least 40 measured points. Audi's publication lists 430 N·m at 4,500–6,000 RPM and 309 kW at 7,800 RPM. The engine is inspired by the early R8. Its current high-speed cylinder filling underpredicts published power. [Audi technical data](https://www.ausmotive.com/downloads/Audi/R8-tech-data.pdf).

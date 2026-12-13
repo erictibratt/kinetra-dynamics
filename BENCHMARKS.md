@@ -65,6 +65,22 @@ The installed four-worker CPU build with the active cam map advanced 59.529 simu
 
 The active-map mesh comparison used the same four-worker exhaust-only workload as the fixed-cam study. The 20 mm run took 22.06 s with a 10.52 µs mean step. The 10 mm run took 61.18 s with a 5.18 µs mean step. Both completed 7.6 simulated seconds without a retry or first-order fallback.
 
+## Temperature-dependent gas properties
+
+The four-worker CPU ran the same 378-cell thermal V8 during four requested 12-second full-load desktop captures. The order was scalar, AVX2, AVX2, scalar. Both builds used the same source revision, settings and pipe dispatcher. AVX2 evaluated temperature inversion, heat capacity, reconstruction, fluxes and RK updates across four cells or faces at a time.
+
+| Gas evaluation | Simulated seconds | Viewport FPS | Software audio underrun blocks |
+|---|---:|---:|---:|
+| Scalar A | 4.940 | 59.8 | 1,093 |
+| AVX2 A | 8.411 | 63.9 | 0 |
+| AVX2 B | 9.155 | 56.6 | 0 |
+| Scalar B | 5.100 | 61.6 | 215 |
+| Constant properties, AVX2 | 11.683 | 64.2 | 0 |
+
+The two thermal AVX2 captures averaged 1.75× the integrated duration of the scalar builds. The best thermal result was 0.76 simulated seconds per requested wall second, and average CFD cost was 9.1–10.3 µs per step compared with 21.7–22.6 µs in the scalar runs. The constant-property control used the same AVX2 executable and completed 0.97 simulated seconds per requested wall second. Current measurements apply to the requested 12-second window, which includes startup and the climb to full load.
+
+The eight-second CUDA thermal startup capture advanced 0.666 simulated seconds, rendered at 61.4 FPS, and reported 660 software audio underrun blocks. The renderer and GPU solver both completed the capture without a reported device or solver error.
+
 ## Reproduction
 
 `scripts/benchmark.ps1 -Cuda` records the standalone pipe matrix, warm-idle and full-load headless runs, and desktop CPU/CUDA runs. The audio latency display reports queued frames divided by 48 kHz. Actual acoustic latency through the system driver and output hardware requires a loopback measurement. GPU timings use elapsed OpenGL queries. CPU render submission and frame rate are separate metrics.

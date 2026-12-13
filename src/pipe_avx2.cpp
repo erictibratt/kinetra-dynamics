@@ -42,8 +42,14 @@ void scatter(Columns c, State* output, double State::*first) {
     _mm256_storeu_pd(&(output[3].*first),rows.fresh.value);
 }
 
-Columns offset(Columns c,Columns s,Vec4 fraction) {
-    return {c.rho+s.rho*fraction,c.u+s.u*fraction,c.p+s.p*fraction,c.fresh+s.fresh*fraction};
+template<bool variable> Columns offset(Columns c,Columns s,Vec4 fraction) {
+    const auto density=c.rho+s.rho*fraction;
+    auto fresh=c.fresh+s.fresh*fraction;
+    if constexpr(variable) {
+        const auto ratio=(c.fresh*c.rho+s.fresh*fraction)/density;
+        fresh=_mm256_min_pd(Vec4(1).value,_mm256_max_pd(_mm256_setzero_pd(),ratio.value));
+    }
+    return {density,c.u+s.u*fraction,c.p+s.p*fraction,fresh};
 }
 
 Vec4 choose(Vec4 no,Vec4 yes,__m256d mask) { return _mm256_blendv_pd(no.value,yes.value,mask); }
@@ -52,15 +58,99 @@ Columns choose(Columns no,Columns yes,__m256d mask) {
     return {choose(no.rho,yes.rho,mask),choose(no.u,yes.u,mask),choose(no.p,yes.p,mask),choose(no.fresh,yes.fresh,mask)};
 }
 
-Vec4 sound(Columns w) { return _mm256_sqrt_pd((Vec4(gammaGas)*w.p/w.rho).value); }
+Vec4 nonnegative(Vec4 x) { return _mm256_max_pd(_mm256_setzero_pd(),x.value); }
+Vec4 root(Vec4 x) { return _mm256_sqrt_pd(x.value); }
 
-int solve(Columns l,Columns r,Gas* output) {
-    const auto al=sound(l), ar=sound(r);
+struct CaloricColumns {
+    Vec4 r,baseCv,rise;
+
+    Vec4 cv(Vec4 t) const {
+        const auto x=nonnegative(t-Vec4(CaloricGas::onset));
+        const auto ratio=Vec4(CaloricGas::scale)/(Vec4(CaloricGas::scale)+x);
+        return baseCv+rise*(Vec4(1)-ratio*ratio);
+    }
+
+    Vec4 energy(Vec4 t) const {
+        const auto x=nonnegative(t-Vec4(CaloricGas::onset));
+        return baseCv*t+rise*x*(x/(Vec4(CaloricGas::scale)+x));
+    }
+
+    Vec4 temperature(Vec4 energy) const {
+        const auto shifted=energy-baseCv*Vec4(CaloricGas::onset);
+        const auto warm=_mm256_cmp_pd(shifted.value,_mm256_setzero_pd(),_CMP_GT_OQ);
+        const auto positive=nonnegative(shifted);
+        const auto b=baseCv*Vec4(CaloricGas::scale)-positive;
+        const auto c=positive*Vec4(CaloricGas::scale);
+        const auto upperCv=baseCv+rise;
+        const auto discriminant=root(b*b+Vec4(4)*upperCv*c);
+        const auto nonnegativeB=_mm256_cmp_pd(b.value,_mm256_setzero_pd(),_CMP_GE_OQ);
+        // Use the stable form of the positive root in each lane. Select the
+        // divisor first so an unused branch cannot divide by zero.
+        const auto numerator=choose(discriminant-b,Vec4(2)*c,nonnegativeB);
+        const auto denominator=choose(Vec4(2)*upperCv,discriminant+b,nonnegativeB);
+        return choose(energy/baseCv,Vec4(CaloricGas::onset)+numerator/denominator,warm);
+    }
+};
+
+CaloricColumns caloricColumns(Vec4 fraction) {
+    const Vec4 fresh=_mm256_min_pd(nonnegative(fraction).value,Vec4(1).value);
+    return {Vec4(productCaloric.r)+Vec4(airCaloric.r-productCaloric.r)*fresh,
+            Vec4(productCaloric.baseCv)+Vec4(airCaloric.baseCv-productCaloric.baseCv)*fresh,
+            Vec4(productCaloric.rise)+Vec4(airCaloric.rise-productCaloric.rise)*fresh};
+}
+
+template<bool variable> Vec4 gasTemperature(Columns w) {
+    if constexpr(variable) return w.p/(w.rho*caloricColumns(w.fresh).r);
+    else return w.p/(w.rho*Vec4(gasR));
+}
+
+struct WaveProperties { Vec4 speed,internal; };
+
+template<bool variable> WaveProperties waveProperties(Columns w) {
+    if constexpr(variable) {
+        const auto gas=caloricColumns(w.fresh);
+        const auto rt=w.p/w.rho;
+        const auto t=rt/gas.r;
+        return {root((Vec4(1)+gas.r/gas.cv(t))*rt),w.rho*gas.energy(t)};
+    } else {
+        return {root(Vec4(gammaGas)*w.p/w.rho),w.p*Vec4(1/(gammaGas-1))};
+    }
+}
+
+template<bool variable> Vec4 conservativePressure(Columns q,Vec4 kinetic) {
+    const auto internal=q.p-kinetic;
+    if constexpr(variable) {
+        const auto gas=caloricColumns(q.fresh/q.rho);
+        return q.rho*gas.r*gas.temperature(internal/q.rho);
+    } else {
+        return internal*Vec4(gammaGas-1);
+    }
+}
+
+template<bool variable> Vec4 cflRate(Columns q,Vec4 kinetic,Vec4 speed,Vec4 drag,Vec4 transfer,double dx) {
+    Vec4 c=0.0,cv=cvGas;
+    if constexpr(variable) {
+        const auto gas=caloricColumns(q.fresh/q.rho);
+        const auto t=gas.temperature((q.p-kinetic)/q.rho);
+        cv=gas.cv(t);
+        c=root((Vec4(1)+gas.r/cv)*gas.r*t);
+    } else {
+        const auto p=conservativePressure<false>(q,kinetic);
+        c=root(Vec4(gammaGas)*p/q.rho);
+    }
+    const auto wave=(speed+c)*Vec4(1/dx);
+    const auto relax=drag*speed+transfer/(q.rho*cv);
+    return _mm256_max_pd(wave.value,relax.value);
+}
+
+template<bool variable> int solve(Columns l,Columns r,Gas* output) {
+    const auto left=waveProperties<variable>(l),right=waveProperties<variable>(r);
+    const auto al=left.speed,ar=right.speed;
     const auto sl0=l.u-al, sl1=r.u-ar, sr0=l.u+al, sr1=r.u+ar;
     const Vec4 sl=_mm256_min_pd(sl0.value,sl1.value), sr=_mm256_max_pd(sr0.value,sr1.value);
     const auto lm=l.rho*l.u, rm=r.rho*r.u;
-    const auto le=l.p*Vec4(1/(gammaGas-1))+Vec4(0.5)*lm*l.u;
-    const auto re=r.p*Vec4(1/(gammaGas-1))+Vec4(0.5)*rm*r.u;
+    const auto le=left.internal+Vec4(0.5)*lm*l.u;
+    const auto re=right.internal+Vec4(0.5)*rm*r.u;
     const Columns lf{lm,lm*l.u+l.p,(le+l.p)*l.u,lm*l.fresh};
     const Columns rf{rm,rm*r.u+r.p,(re+r.p)*r.u,rm*r.fresh};
     const auto ml=l.rho*(sl-l.u), mr=r.rho*(sr-r.u);
@@ -114,24 +204,38 @@ bool validColumns(Columns q, Vec4 kinetic) {
 
 } // namespace
 
-int pipePrimitiveAvx2(const Gas* state, Primitive* output, int cells) {
+template<bool variable> int pipePrimitive(const Gas* state, Primitive* output, int cells) {
     const int vectorCount = cells & ~3;
     for (int i = 0; i < vectorCount; i += 4) {
         const auto q = gather(state + i);
         const auto u = q.u / q.rho;
-        const auto p = Vec4(gammaGas - 1) * (q.p - Vec4(0.5) * q.u * u);
+        const auto p = conservativePressure<variable>(q,Vec4(0.5)*q.u*u);
         scatter(Columns{q.rho, u, p, q.fresh / q.rho}, output + i, &Primitive::rho);
     }
     return vectorCount;
 }
 
-void pipeSlopesAvx2(const Primitive* state, Primitive* slopes, int cells) {
+int pipePrimitiveAvx2(const Gas* state, Primitive* output, int cells, bool variable) {
+    return variable?pipePrimitive<true>(state,output,cells):pipePrimitive<false>(state,output,cells);
+}
+
+template<bool variable> Vec4 slopeSample(const Primitive& w) {
+    const auto state=_mm256_loadu_pd(&w.rho);
+    if constexpr(variable) {
+        const double fresh=w.rho*w.freshFraction;
+        return _mm256_blend_pd(state,_mm256_setr_pd(w.rho-fresh,0,0,fresh),9);
+    } else {
+        return state;
+    }
+}
+
+template<bool variable> void pipeSlopes(const Primitive* state, Primitive* slopes, int cells) {
     // Each vector holds the four primitive variables of one cell.
     const Vec4 zero = 0.0;
-    Vec4 before = _mm256_loadu_pd(&state[0].rho);
-    Vec4 center = _mm256_loadu_pd(&state[1].rho);
+    Vec4 before = slopeSample<variable>(state[0]);
+    Vec4 center = slopeSample<variable>(state[1]);
     for (int i = 1; i < cells - 1; ++i) {
-        const Vec4 after = _mm256_loadu_pd(&state[i + 1].rho);
+        const Vec4 after = slopeSample<variable>(state[i + 1]);
         const auto a = Vec4(1.5) * (center - before);
         const auto b = Vec4(1.5) * (after - center);
         const auto c = Vec4(0.5) * (after - before);
@@ -139,35 +243,50 @@ void pipeSlopesAvx2(const Primitive* state, Primitive* slopes, int cells) {
             _mm256_min_pd(_mm256_min_pd(a.value, b.value), c.value));
         const auto limitedNegative = _mm256_min_pd(zero.value,
             _mm256_max_pd(_mm256_max_pd(a.value, b.value), c.value));
-        _mm256_storeu_pd(&slopes[i].rho, _mm256_add_pd(limitedPositive, limitedNegative));
+        auto limited=_mm256_add_pd(limitedPositive,limitedNegative);
+        if constexpr(variable) {
+            const auto fresh=_mm256_permute4x64_pd(limited,_MM_SHUFFLE(3,3,3,3));
+            limited=_mm256_blend_pd(limited,_mm256_add_pd(limited,fresh),1);
+        }
+        _mm256_storeu_pd(&slopes[i].rho,limited);
         before = center;
         center = after;
     }
 }
 
-int pipeFluxAvx2(const Primitive* state,const Primitive* slopes,Gas* flux,int count) {
+void pipeSlopesAvx2(const Primitive* state, Primitive* slopes, int cells, bool variable) {
+    if(variable) pipeSlopes<true>(state,slopes,cells);
+    else pipeSlopes<false>(state,slopes,cells);
+}
+
+template<bool variable> int pipeFlux(const Primitive* state,const Primitive* slopes,Gas* flux,int count) {
     const int vectorCount=count&~3;
     for(int i=0;i<vectorCount;i+=4) {
         auto l=gather(state+i),r=gather(state+i+1);
         if(slopes) {
-            l=offset(l,gather(slopes+i),0.5);
-            r=offset(r,gather(slopes+i+1),-0.5);
+            l=offset<variable>(l,gather(slopes+i),0.5);
+            r=offset<variable>(r,gather(slopes+i+1),-0.5);
         }
-        const int valid=solve(l,r,flux+i);
+        const int valid=solve<variable>(l,r,flux+i);
         if(valid!=15) {
             for(int lane=0;lane<4;++lane) {
                 if(valid&(1<<lane)) continue;
                 const int face=i+lane;
-                const auto a=slopes?reconstruct(state[face],slopes[face],0.5):state[face];
-                const auto b=slopes?reconstruct(state[face+1],slopes[face+1],-0.5):state[face+1];
-                flux[face]=hllc(a,b);
+                const auto a=slopes?reconstruct(state[face],slopes[face],0.5,variable):state[face];
+                const auto b=slopes?reconstruct(state[face+1],slopes[face+1],-0.5,variable):state[face+1];
+                flux[face]=hllc(a,b,variable);
             }
         }
     }
     return vectorCount;
 }
 
-int pipeRkAvx2(const Primitive* state,const PipeCell* cells,const Gas* flux,const Gas* source,
+int pipeFluxAvx2(const Primitive* state,const Primitive* slopes,Gas* flux,int count,bool variable) {
+    return variable?pipeFlux<true>(state,slopes,flux,count):pipeFlux<false>(state,slopes,flux,count);
+}
+
+template<bool variable>
+int pipeRk(const Primitive* state,const PipeCell* cells,const Gas* flux,const Gas* source,
                const Gas* initial,Gas* output,int count,double dt,bool& valid,double& heat,
                double dx,double* nextRate) {
     const int vectorCount=count&~3;
@@ -183,7 +302,7 @@ int pipeRkAvx2(const Primitive* state,const PipeCell* cells,const Gas* flux,cons
         const auto target=field(cells+i,&PipeCell::wallTemperature);
         const auto fl=gather(flux+i),fr=gather(flux+i+1),q=gather(source+i);
         const auto force=Vec4(-1)*drag*w.rho*w.u*Vec4(_mm256_andnot_pd(_mm256_set1_pd(-0.0),w.u.value));
-        const auto wall=transfer*(target-w.p/(w.rho*Vec4(gasR)));
+        const auto wall=transfer*(target-gasTemperature<variable>(w));
         heatTotal=heatTotal+wall/iv;
         const Vec4 step=dt;
         Columns result{
@@ -203,11 +322,8 @@ int pipeRkAvx2(const Primitive* state,const PipeCell* cells,const Gas* flux,cons
         valid &= admissible;
         if (nextRate && admissible) {
             const Vec4 absolute = _mm256_andnot_pd(sign, speed.value);
-            const auto p = (result.p - kinetic) * Vec4(gammaGas - 1);
-            const Vec4 c = _mm256_sqrt_pd((Vec4(gammaGas) * p / result.rho).value);
-            const auto wave = (absolute + c) * Vec4(1 / dx);
-            const auto relaxation = drag * absolute + transfer / (result.rho * Vec4(cvGas));
-            largest = _mm256_max_pd(largest, _mm256_max_pd(wave.value, relaxation.value));
+            const auto rate=cflRate<variable>(result,kinetic,absolute,drag,transfer,dx);
+            largest = _mm256_max_pd(largest,rate.value);
         }
         scatter(result,output+i,&Gas::mass);
     }
@@ -221,7 +337,15 @@ int pipeRkAvx2(const Primitive* state,const PipeCell* cells,const Gas* flux,cons
     return vectorCount;
 }
 
-int pipeCflAvx2(const Gas* state,const PipeCell* cells,int count,double dx,double& rate) {
+int pipeRkAvx2(const Primitive* state,const PipeCell* cells,const Gas* flux,const Gas* source,
+               const Gas* initial,Gas* output,int count,double dt,bool& valid,double& heat,
+               double dx,double* nextRate,bool variable) {
+    return variable?pipeRk<true>(state,cells,flux,source,initial,output,count,dt,valid,heat,dx,nextRate)
+                   :pipeRk<false>(state,cells,flux,source,initial,output,count,dt,valid,heat,dx,nextRate);
+}
+
+template<bool variable>
+int pipeCfl(const Gas* state,const PipeCell* cells,int count,double dx,double& rate) {
     const int vectorCount=count&~3;
     const auto sign=_mm256_set1_pd(-0.0);
     auto largest=_mm256_setzero_pd();
@@ -229,16 +353,18 @@ int pipeCflAvx2(const Gas* state,const PipeCell* cells,int count,double dx,doubl
         const auto q=gather(state+i);
         const auto u=q.u/q.rho;
         const Vec4 speed=_mm256_andnot_pd(sign,u.value);
-        const auto p=(q.p-Vec4(0.5)*q.u*u)*Vec4(gammaGas-1);
-        const Vec4 c=_mm256_sqrt_pd((Vec4(gammaGas)*p/q.rho).value);
-        const auto wave=(speed+c)*Vec4(1/dx);
-        const auto relax=field(cells+i,&PipeCell::drag)*speed+field(cells+i,&PipeCell::heat)/(q.rho*Vec4(cvGas));
-        largest=_mm256_max_pd(largest,_mm256_max_pd(wave.value,relax.value));
+        const auto bound=cflRate<variable>(q,Vec4(0.5)*q.u*u,speed,
+                field(cells+i,&PipeCell::drag),field(cells+i,&PipeCell::heat),dx);
+        largest=_mm256_max_pd(largest,bound.value);
     }
     double values[4]{};
     _mm256_storeu_pd(values,largest);
     for(const double value:values) rate=upper(rate,value);
     return vectorCount;
+}
+
+int pipeCflAvx2(const Gas* state,const PipeCell* cells,int count,double dx,double& rate,bool variable) {
+    return variable?pipeCfl<true>(state,cells,count,dx,rate):pipeCfl<false>(state,cells,count,dx,rate);
 }
 
 } // namespace kinetra

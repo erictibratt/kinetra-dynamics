@@ -39,4 +39,6 @@ The mesh study runs the same full-load scenario on 20 mm and 10 mm meshes. It sa
 
 The V8 also has configurable cam phasing. `intake_cam_retard_deg` and `exhaust_cam_retard_deg` set maximum offsets in crank degrees. Positive values delay the corresponding valve events. The speed ramp, minimum pedal and actuator response are configured through the `cam_*` keys. The CLI trace records both actual phase offsets, and the renderer uses them for valve and cam-lobe motion.
 
+Set `"gas_model": 1` in a configuration to use temperature- and composition-dependent gas properties in the cylinders, junctions and pipes. CLI and desktop support this setting on CPU and CUDA. The constant-property calibration uses `"gas_model": 0`, also the default when the key is absent.
+
 See [validation](VALIDATION.md), [performance](BENCHMARKS.md), [acoustics](AUDIO_QUALITY.md) and [architecture](ARCHITECTURE.md) for measured results and model limitations.
