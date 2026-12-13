@@ -24,6 +24,12 @@ constexpr std::array fields{
     Field{"bank_angle_deg", &EngineConfig::bankAngle},
     Field{"intake_discharge", &EngineConfig::intakeDischarge},
     Field{"exhaust_discharge", &EngineConfig::exhaustDischarge},
+    Field{"intake_cam_retard_deg", &EngineConfig::intakeCamRetard},
+    Field{"exhaust_cam_retard_deg", &EngineConfig::exhaustCamRetard},
+    Field{"cam_ramp_start_rpm", &EngineConfig::camRampStartRpm},
+    Field{"cam_ramp_end_rpm", &EngineConfig::camRampEndRpm},
+    Field{"cam_min_pedal", &EngineConfig::camMinPedal},
+    Field{"cam_response_s", &EngineConfig::camResponse},
     Field{"cylinder_spacing_m", &EngineConfig::cylinderSpacing},
     Field{"crank_inertia_kg_m2", &EngineConfig::inertia},
     Field{"flywheel_inertia_kg_m2", &EngineConfig::flywheel},
@@ -195,6 +201,12 @@ void EngineConfig::validate() const {
     valveRanges(exhaust, bore);
     range(intakeDischarge,0.10,1.0,"intake valve discharge coefficient");
     range(exhaustDischarge,0.10,1.0,"exhaust valve discharge coefficient");
+    range(intakeCamRetard,-42,42,"intake cam retard (crank degrees)");
+    range(exhaustCamRetard,-42,42,"exhaust cam retard (crank degrees)");
+    range(camRampStartRpm,0,15900,"cam phasing start speed");
+    range(camRampEndRpm,camRampStartRpm+100,16000,"cam phasing full speed");
+    range(camMinPedal,0,0.95,"cam phasing minimum pedal");
+    range(camResponse,0.005,2,"cam phaser response (seconds)");
     range(inertia, 0.015, 10, "crank inertia");
     range(flywheel, 0, 10, "flywheel inertia");
     range(baseFriction, 0, 500, "friction");

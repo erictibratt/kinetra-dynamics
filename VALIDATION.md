@@ -30,19 +30,21 @@ The additional CPU tests compare a prepared adaptive CFL bound with a fresh scan
 
 Single-block CUDA tests use periodic, variable-area pipes with wall heat and drag at 53 and 128 cells. After 81 accepted steps and a rejected nonphysical boundary trial, the maximum pressure deltas against CPU were 7.28e-11 and 1.02e-10 Pa. The tests also compare accepted boundary mass flux, wall heat and CFL and check that the rejected attempt preserves the previously committed report. The coupled X-network mass and energy residuals for this path were 1.29e-17 kg and 5.00e-12 J.
 
+Compute Sanitizer 2025.3.0 ran the CUDA conservation executable under `synccheck` and `memcheck --leak-check full`. Both runs returned 11 because the WDDM debugger interface failed to initialize. The executable itself passed the numerical checks in both cases. GPU synchronization, memory accesses and leak behavior remain unverified by the sanitizer on this host. [NVIDIA Compute Sanitizer documentation](https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/).
+
 The energy ledger measures the gas domain. Shaft friction and starter work appear in the mechanical equations. The coupling uses a short explicit step and a reduced-order mixed junction without a resolved transverse momentum field. It needs comparison against real port-pressure measurements for detailed blowdown, overlap and pumping validation.
 
 ## Dynamometer
 
 Use the full-load sweep and `scripts/dyno_report.py` for binned shaft torque, shaft power, manifold pressure and exhaust temperature. Bins represent transient load-sweep averages with at least 40 measured points. Audi's publication lists 430 N·m at 4,500–6,000 RPM and 309 kW at 7,800 RPM. The engine is inspired by the early R8. Its current high-speed cylinder filling underpredicts published power. [Audi technical data](https://www.ausmotive.com/downloads/Audi/R8-tech-data.pdf).
 
-The original uncalibrated setup produced about 396 N·m at 4,500 RPM, 323 N·m at 6,000 RPM and 200 kW near 7,800 RPM. The calibration varied runner geometry and valve events. The selected candidate uses 198 mm intake runners, 340 mm exhaust primaries and the flattened valve lift profiles in `configs/v8.json`. Its 6.7 s development sweep gave 448 N·m at 4,500 RPM, 389 N·m at 6,000 RPM and 263 kW in the 7,750 RPM band. The published figures imply deviations of approximately +4%, −9% and −15%, respectively. The cam event phasing and prototype manifold dimensions remain model assumptions. [Audi service training on the related high-revving 4.2 FSI](https://doczz.net/doc/2210488/ssp377-audi-4.2-litre-v8-fsi-engine).
+The original uncalibrated setup produced about 396 N·m at 4,500 RPM, 323 N·m at 6,000 RPM and 200 kW near 7,800 RPM. The calibration varied runner geometry and valve events. The selected candidate uses 198 mm intake runners, 340 mm exhaust primaries and the flattened valve lift profiles in `configs/v8.json`. Its fixed-cam development sweep gave approximately 448 N·m at 4,500 RPM, 389 N·m at 6,000 RPM and 263 kW in the 7,750 RPM band. The prototype manifold dimensions remain model assumptions. [Audi service training on the related high-revving 4.2 FSI](https://doczz.net/doc/2210488/ssp377-audi-4.2-litre-v8-fsi-engine).
 
 At 30% pedal, the partial-load recording averaged approximately 388 N·m and 81.6 kPa manifold pressure in the 3,000 RPM band, and 321 N·m and 74.6 kPa in the 3,500 RPM band. These are transient simulator results from the virtual brake sweep.
 
 ## Loaded V8 mesh sensitivity
 
-The same configuration and full-load input were run with 20 mm and 10 mm cell sizes. Both runs integrated 7.6 s of physical time. The table uses the 6.8–7.6 s high-speed hold, with trapped charge sampled immediately before cylinder 1 ignition.
+The same fixed-cam configuration from `cbf190e` and full-load input were run with 20 mm and 10 mm cell sizes. Both runs integrated 7.6 s of physical time. The table uses the 6.8–7.6 s high-speed hold, with trapped charge sampled immediately before cylinder 1 ignition.
 
 | Quantity | 20 mm | 10 mm |
 |---|---:|---:|
@@ -55,15 +57,29 @@ The same configuration and full-load input were run with 20 mm and 10 mm cell si
 
 The nominal 7,750 RPM sweep bin increased from 263.17 to 263.88 kW. The measured changes in fresh charge and power were below 0.3% on this setup. Fresh charge in the high-speed hold was approximately 64% of the mass in one swept volume filled at the configured ambient density. Grid refinement by itself leaves almost the entire rated-power discrepancy to investigate in breathing, thermal assumptions and calibration. This two-mesh comparison measures sensitivity of this operating point. The analytical propagation and shock tests provide independent solver accuracy and convergence evidence.
 
+The same procedure with the active map gave 287.78 and 288.47 kW during the 20 mm and 10 mm holds at 8,107.87 and 8,109.76 RPM. Cylinder 1 fresh charge increased from 428.82 to 429.67 mg, and residual charge decreased from 29.64 to 29.44 mg. The 7,750 RPM sweep bin rose from 285.14 to 286.38 kW. The finer mesh again made a much smaller difference than the remaining rated-power gap. Reproduce the active-map results with `python scripts/mesh_study.py --exe out/kinetra_cli.exe --threads 4 --output captures/mesh-study-vvt`.
+
 ## Cam timing sensitivity
 
 The following trial configurations shifted the opening and closing event of one cam together. Valve lift, opening duration and the 20 mm network were held fixed. The operating protocol was the 7.6 s full-load sweep.
 
 | Static cam shift | Torque at 4,500 RPM, N·m | Torque at 6,000 RPM, N·m | Power near 7,750 RPM, kW |
 |---|---:|---:|---:|
-| Current fixed timing | 448.4 | 389.3 | 263.2 |
+| Baseline fixed timing | 448.4 | 389.3 | 263.2 |
 | Intake advanced by 12 crank degrees | 414.3 | 352.5 | 235.6 |
 | Intake retarded by 12 crank degrees | 458.7 | 407.1 | 278.0 |
+| Intake retarded by 24 crank degrees | 453.0 | 408.3 | 284.3 |
+| Intake retarded by 32 crank degrees | 441.3 | 401.9 | 283.8 |
 | Exhaust advanced by 10 crank degrees | 428.6 | 361.2 | 230.5 |
 
-Intake retard improved the high-speed result by approximately 14.9 kW in this prototype sweep and increased the existing torque bias near 4,500 RPM. This supports investigating load- and speed-dependent phasing in the gas-exchange model. [BYH camshaft adjusters](https://charm.li/Audi/2009/R8%20Quattro%20Coupe%20%28423%29%20V8-4.2L%20%28BYH%29/Repair%20and%20Diagnosis/Powertrain%20Management/Computers%20and%20Control%20Systems/Locations/).
+The 24-degree trial gave the highest power in this set of static tests. The default map therefore ramps to that intake offset between 4,500 and 6,100 RPM at full pedal. The actuator uses a 0.12 s response and the target fades back to base timing as pedal approaches 55%. The published workshop diagrams identify camshaft adjusters. The map and transient response values are model assumptions guided by these simulation sweeps. [BYH camshaft adjusters](https://charm.li/Audi/2009/R8%20Quattro%20Coupe%20%28423%29%20V8-4.2L%20%28BYH%29/Repair%20and%20Diagnosis/Powertrain%20Management/Computers%20and%20Control%20Systems/Locations/).
+
+The eight-second sweep with the active map reached 24 crank degrees of intake retard and 8,111 RPM. It completed 764,743 coupled steps without a positivity retry or first-order fallback. The full-load sweep produced the following averages in 50 RPM bins with at least 40 samples. For comparison with the static trials above, the wider 250 RPM bin near 7,750 RPM rose from 263.2 to 285.1 kW. The 30% pedal run logged zero intake and exhaust shift throughout.
+
+| Mean speed, RPM | Quantity | Simulated | Published | Difference |
+|---:|---|---:|---:|---:|
+| 4,500.0 | Shaft torque, N·m | 448.7 | 430 | +4.4% |
+| 5,999.6 | Shaft torque, N·m | 410.6 | 430 | −4.5% |
+| 7,800.3 | Shaft power, kW | 286.0 | 309 | −7.4% |
+
+Reproduce the 50 RPM bins with `python scripts/dyno_report.py captures/vvt-audio/full-load.csv --out captures/vvt-audio/full-load-dyno-50rpm --bin-rpm 50` after generating the recording matrix. The phasing regression checks config save and load, separate signed intake and exhaust response to increasing speed and pedal, and their decay to base timing when the pedal is released. The scalar, AVX2 and CUDA paths passed the actuator checks. The fixed-step serial and multiworker state comparison also passed.

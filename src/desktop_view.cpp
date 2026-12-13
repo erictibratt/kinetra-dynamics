@@ -476,6 +476,8 @@ void Renderer::Impl::buildObjects(const Snapshot& snapshot, const ViewSettings& 
                          *(snapshot.state.time-snapshot.previous.time);
     const double change=raw+cycle*std::round((expected-raw)/cycle);
     const double angle=snapshot.previous.angle+change*fraction;
+    const double intakeOffset=std::lerp(snapshot.previous.intakeCamOffset,snapshot.state.intakeCamOffset,fraction);
+    const double exhaustOffset=std::lerp(snapshot.previous.exhaustCamOffset,snapshot.state.exhaustCamOffset,fraction);
     const float shaftRadius=static_cast<float>(cfg.stroke*0.5);
     const float bore=static_cast<float>(cfg.bore);
     const float head=static_cast<float>(cfg.rod+0.5*cfg.stroke+0.037);
@@ -527,7 +529,8 @@ void Renderer::Impl::buildObjects(const Snapshot& snapshot, const ViewSettings& 
                 for (const auto& item : layout) {
                     if (item.bank!=bank) continue;
                     const auto timing=cam<0?cfg.intake:cfg.exhaust;
-                    const float phase=static_cast<float>(0.5*(angle-item.phase-(timing.open+timing.close)*0.5*degrees));
+                    const double offset=cam<0?intakeOffset:exhaustOffset;
+                    const float phase=static_cast<float>(0.5*(angle-item.phase-offset-(timing.open+timing.close)*0.5*degrees));
                     const Vec eccentric=axis*(0.006f*std::cos(phase))+side*(0.006f*std::sin(phase));
                     const auto station=static_cast<float>(item.station);
                     journal(camLine+eccentric+Vec{0,0,station-0.013f},camLine+eccentric+Vec{0,0,station+0.013f},0.012f,machined,shaft);
@@ -600,7 +603,8 @@ void Renderer::Impl::buildObjects(const Snapshot& snapshot, const ViewSettings& 
             for(int valve=0;valve<4;++valve) {
                 const bool intake=valve<2;
                 const auto& timing=intake?cfg.intake:cfg.exhaust;
-                const float displacement=static_cast<float>(valveLift(timing,local));
+                const double offsetAngle=intake?intakeOffset:exhaustOffset;
+                const float displacement=static_cast<float>(valveLift(timing,local-offsetAngle));
                 const Vec stem=base+Vec{0,0,(valve%2?1.0f:-1.0f)*bore*0.195f}
                     +axis*(head-0.010f-displacement+(exploded?0.10f:0))
                     +side*((intake?-1.0f:1.0f)*bore*0.19f);

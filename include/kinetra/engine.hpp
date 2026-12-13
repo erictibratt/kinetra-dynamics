@@ -33,6 +33,7 @@ struct Cylinder {
 struct EngineState {
     double time{}, angle{}, omega{}, indicatedTorque{}, frictionTorque{}, shaftTorque{}, brakeTorque{}, power{};
     double fuelUsed{}, pedal{}, throttle{}, intakePressure{}, exhaustPressure{}, exhaustTemperature{};
+    double intakeCamOffset{}, exhaustCamOffset{}; // Positive offsets retard valve events in crank radians.
     double exhaustFlow[2]{}, exhaustVelocity[2]{}, intakeFlow{}, intakeVelocity{};
     double mechanicalForce{}, valveSeatVelocity{};
     bool limiter{};

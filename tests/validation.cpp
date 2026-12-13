@@ -45,6 +45,8 @@ void mechanics(const std::filesystem::path& file) {
     const auto restored = loadConfig(temporary);
     std::filesystem::remove(temporary);
     check(restored.firingOrder == cfg.firingOrder && restored.displacement() == cfg.displacement(), "configuration round trip");
+    check(restored.intakeCamRetard == cfg.intakeCamRetard && restored.camRampEndRpm == cfg.camRampEndRpm,
+          "cam phasing configuration round trip");
     const auto four = loadConfig(file.parent_path() / "inline4.json");
     check(four.banks.size() == 4 && geometry(four)[2].firingAngle == pi, "inline-four configuration");
     metric("V8 displacement m3", cfg.displacement());
@@ -289,6 +291,30 @@ void workerParity(const EngineConfig& cfg) {
     }
 }
 
+void camPhasing(EngineConfig cfg,bool cuda=false) {
+    cfg.intakeCamRetard=24;
+    cfg.exhaustCamRetard=-8;
+    cfg.camRampStartRpm=160;
+    cfg.camRampEndRpm=300;
+    cfg.camMinPedal=0.5;
+    cfg.camResponse=0.035;
+    Engine engine(cfg);
+    if(cuda) engine.setCuda(true);
+    else engine.setThreadCount(3);
+    while(engine.state().time<0.28)
+        engine.step({1,0,true,true,{}});
+    const double intake=engine.state().intakeCamOffset;
+    const double exhaust=engine.state().exhaustCamOffset;
+    check(intake>14*degrees && intake<=24*degrees && exhaust<-4*degrees && exhaust>=-8*degrees,
+          "speed and load actuate independent cam offsets");
+    const double stop=engine.state().time+0.12;
+    while(engine.state().time<stop)
+        engine.step({0,0,true,false,{}});
+    check(engine.state().intakeCamOffset>=0 && engine.state().intakeCamOffset<0.05*intake &&
+          engine.state().exhaustCamOffset<=0 && std::abs(engine.state().exhaustCamOffset)<0.05*std::abs(exhaust),
+          "cam phasers return smoothly toward base timing after pedal release");
+}
+
 #ifdef KINETRA_HAS_CUDA
 void cudaShortPipe(int cells) {
     Pipe cpu(0.02*cells, cells, 0.003, {1.2,0,atmosphere,0.7});
@@ -377,6 +403,7 @@ void engineOperations(EngineConfig cfg,bool cuda) {
         balance(engine,before);
         check(engine.state().rpm()>100,"CUDA cranking");
 #ifdef KINETRA_HAS_CUDA
+        camPhasing(cfg,true);
         cudaShortPipe(53);
         cudaShortPipe(128);
         Pipe parallel(1,400,1,{1,0,1,1});
@@ -445,6 +472,7 @@ int main(int argc, char** argv) {
             expansion();
             preparedStepLimit();
             workerParity(loadConfig(argv[1]));
+            camPhasing(loadConfig(argv[1]));
         }
         std::cout << "Validation passed\n";
         return 0;

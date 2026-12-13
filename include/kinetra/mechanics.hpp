@@ -26,6 +26,8 @@ struct EngineConfig {
     ValveTiming intake{344, 574, 0.0105, 0.031};
     ValveTiming exhaust{133, 376, 0.0100, 0.027};
     double intakeDischarge = 0.72, exhaustDischarge = 0.73;
+    double intakeCamRetard = 0, exhaustCamRetard = 0;
+    double camRampStartRpm = 4500, camRampEndRpm = 6200, camMinPedal = 0.55, camResponse = 0.12;
     double inertia = 0.25, flywheel = 0.12, baseFriction = 12, viscousFriction = 0.035;
     double idleRpm = 850, limitRpm = 8250, starterTorque = 210, starterRpm = 410;
     double ignitionAdvance = 20, burnDegrees = 57, efficiency = 0.88, airFuelRatio = 13.4;

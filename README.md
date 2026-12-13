@@ -37,4 +37,6 @@ The JSON examples include a crossplane V8 and an inline four. Units appear in JS
 
 The mesh study runs the same full-load scenario on 20 mm and 10 mm meshes. It saves the source configurations, synchronized exhaust-only WAVs, engine traces, timing logs and a high-speed comparison in `captures/mesh-study`. The cylinder charge columns in a CLI trace report fresh and residual gas mass at the last scheduled ignition, before fuel injection.
 
+The V8 also has configurable cam phasing. `intake_cam_retard_deg` and `exhaust_cam_retard_deg` set maximum offsets in crank degrees. Positive values delay the corresponding valve events. The speed ramp, minimum pedal and actuator response are configured through the `cam_*` keys. The CLI trace records both actual phase offsets, and the renderer uses them for valve and cam-lobe motion.
+
 See [validation](VALIDATION.md), [performance](BENCHMARKS.md), [acoustics](AUDIO_QUALITY.md) and [architecture](ARCHITECTURE.md) for measured results and model limitations.

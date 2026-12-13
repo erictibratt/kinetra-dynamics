@@ -374,6 +374,17 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
     nextState_.throttle += (commanded - state_.throttle) * (dt / (0.025 + dt));
     nextState_.limiter = rpm > config_.limitRpm || (state_.limiter && rpm > config_.limitRpm - 180);
     const auto fuelEnabled = control.ignition && !nextState_.limiter && rpm > 110;
+    if (config_.intakeCamRetard != 0 || config_.exhaustCamRetard != 0) {
+        const double speed = std::clamp((rpm - config_.camRampStartRpm) /
+                         (config_.camRampEndRpm - config_.camRampStartRpm), 0.0, 1.0);
+        const double load = std::clamp((demand - config_.camMinPedal) / (1 - config_.camMinPedal), 0.0, 1.0);
+        const double command = control.ignition ? speed * speed * (3 - 2 * speed) * load : 0;
+        const double gain = dt / (config_.camResponse + dt);
+        nextState_.intakeCamOffset += (config_.intakeCamRetard * degrees * command - state_.intakeCamOffset) * gain;
+        nextState_.exhaustCamOffset += (config_.exhaustCamRetard * degrees * command - state_.exhaustCamOffset) * gain;
+    }
+    const double intakeOffset = 0.5 * (state_.intakeCamOffset + nextState_.intakeCamOffset);
+    const double exhaustOffset = 0.5 * (state_.exhaustCamOffset + nextState_.exhaustCamOffset);
 
     auto& airbox = pipes_[airbox_];
     nextReflection_[0]=reflectedPressure(reflection_[0],port(airbox_,true),ambient,-1,
@@ -389,8 +400,8 @@ bool Engine::stage(const Control& control, double dt, bool linear) {
         auto& cyl = nextCylinders_[i];
         const double phase = wrap(state_.angle - layout_[i].phase, cycle);
         const double middle = phase + 0.5 * delta;
-        cyl.intakeLift = valveLift(config_.intake, middle);
-        cyl.exhaustLift = valveLift(config_.exhaust, middle);
+        cyl.intakeLift = valveLift(config_.intake, middle - intakeOffset);
+        cyl.exhaustLift = valveLift(config_.exhaust, middle - exhaustOffset);
         auto& intake = pipes_[runners_[i][0]];
         auto& exhaust = pipes_[runners_[i][1]];
         intake.left = {BoundaryType::ambient, plenum};

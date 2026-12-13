@@ -53,11 +53,17 @@ With four workers the standalone CFL scan and reduction fell from 1.445 to 0.059
 
 The coupled CUDA startup case ran 29,439 steps to 0.48 simulated s. Across three alternating pairs, median wall time decreased from 4.189 to 3.647 s, moving from 0.115× to 0.132× real time. Final speed and cylinder peak pressure agreed to the printed precision. The new path launches one kernel per coupled CFD step for networks whose longest pipe has at most 128 cells. The median case reported approximately 0.39 s of upload event time, 2.34 s of compute event time, 0.13 s of download event time, 1.81 s of host synchronization wait and 1.02 s of host submission time. These intervals overlap and should be read independently. The larger-pipe graph benchmark continues to use its original multikernel path.
 
-The installed four-worker CPU build completed 59.848 simulated seconds in a 60-second full-load capture, ending at 8,033 RPM. It rendered 3,663 frames at about 62 FPS and reported zero software audio underrun blocks. Samples every three seconds recorded private memory in 191.28–191.79 MiB and working set in 134.80–135.53 MiB. Handle count moved from 405 to 407. The observations cover the desktop process during this interval. End-to-end audio latency and GPU allocation lifetime require separate instrumentation.
+The installed four-worker CPU build with fixed cam timing completed 59.848 simulated seconds in a 60-second full-load capture, ending at 8,033 RPM. It rendered 3,663 frames at about 62 FPS and reported zero software audio underrun blocks. Samples every three seconds recorded private memory in 191.28–191.79 MiB and working set in 134.80–135.53 MiB. Handle count moved from 405 to 407. The observations cover the desktop process during this interval. End-to-end audio latency and GPU allocation lifetime require separate instrumentation.
 
 The installed CUDA build ran alongside OpenGL for an eight-second startup capture. It advanced 1.117 simulated seconds, rendered at roughly 64 FPS and reported 637 software audio underrun blocks. The four-worker CPU stays the desktop default. It now sustains near-real-time simulation in this full-load capture, and the 2× headroom objective remains open.
 
-The full-load mesh study used four workers and exhaust-only audio for 7.6 simulated seconds. The 378-cell, 20 mm configuration took 19.63 s wall time with a 10.61 µs mean step. The 754-cell, 10 mm configuration took 53.34 s wall time with a 5.22 µs mean step. Both completed without a positivity retry or first-order fallback on this run. [Mesh validation](VALIDATION.md#loaded-v8-mesh-sensitivity).
+The fixed-cam full-load mesh study used four workers and exhaust-only audio for 7.6 simulated seconds. The 378-cell, 20 mm configuration took 19.63 s wall time with a 10.61 µs mean step. The 754-cell, 10 mm configuration took 53.34 s wall time with a 5.22 µs mean step. Both completed without a positivity retry or first-order fallback on this run. [Mesh validation](VALIDATION.md#loaded-v8-mesh-sensitivity).
+
+## Active V8 cam phasing
+
+The installed four-worker CPU build with the active cam map advanced 59.529 simulated seconds in the requested 60-second desktop capture. At capture it held 8,110 RPM and 24 crank degrees of intake retard. The viewport reported 61.4 FPS and the software playback path reported zero underrun blocks. The physics worker reported a throughput factor of 0.947 at capture. The integrated duration and the worker's throughput sample describe different intervals. The separate offline full-load recording with trace and WAV output advanced eight simulated seconds in 17.69 wall seconds.
+
+The active-map mesh comparison used the same four-worker exhaust-only workload as the fixed-cam study. The 20 mm run took 22.06 s with a 10.52 µs mean step. The 10 mm run took 61.18 s with a 5.18 µs mean step. Both completed 7.6 simulated seconds without a retry or first-order fallback.
 
 ## Reproduction
 

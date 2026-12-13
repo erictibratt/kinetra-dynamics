@@ -836,6 +836,7 @@ void Application::finishSmoke() {
            <<"\ncpu_ms="<<avgCpu_<<"\ngpu_ms="<<avgGpu_
            <<"\nshadow_gpu_ms="<<passes[0]<<"\nlighting_gpu_ms="<<passes[1]<<"\nresolve_gpu_ms="<<passes[2]
            <<"\nsimulated_s="<<frame.state.time<<"\nrpm="<<frame.state.rpm()
+           <<"\nintake_cam_deg="<<frame.state.intakeCamOffset/degrees<<"\nexhaust_cam_deg="<<frame.state.exhaustCamOffset/degrees
            <<"\ncfd_steps="<<frame.profile.steps<<"\ncpu_assisted_groups="<<frame.profile.cpuAssistedGroups
            <<"\nphysics_factor="<<frame.throughput
            <<"\ncfl_s="<<frame.profile.stableSeconds<<"\ncoupling_s="<<frame.profile.couplingSeconds

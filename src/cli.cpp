@@ -62,7 +62,7 @@ Control scenario(std::string_view name, const EngineState& state) {
 void traceHeader(std::ostream& out) {
     out << "time_s,rpm,crank_deg,pedal,throttle,shaft_nm,brake_nm,power_w,fuel_kg,plenum_pa,collector_pa,"
            "collector_k,cyl1_pa,cyl1_k,cyl1_m3,tail0_flow_m3_s,tail1_flow_m3_s,intake_flow_m3_s,limiter,"
-           "cyl1_charge_fresh_kg,cyl1_charge_residual_kg,indicated_nm,friction_nm\n";
+           "cyl1_charge_fresh_kg,cyl1_charge_residual_kg,indicated_nm,friction_nm,intake_cam_deg,exhaust_cam_deg\n";
 }
 
 void traceRow(std::ostream& out, const Engine& engine) {
@@ -74,7 +74,8 @@ void traceRow(std::ostream& out, const Engine& engine) {
         << s.intakePressure << ',' << s.exhaustPressure << ',' << s.exhaustTemperature << ','
         << w.p << ',' << w.temperature() << ',' << cylinder.volume << ',' << s.exhaustFlow[0] << ','
         << s.exhaustFlow[1] << ',' << s.intakeFlow << ',' << s.limiter << ',' << cylinder.chargeFresh << ','
-        << cylinder.chargeResidual << ',' << s.indicatedTorque << ',' << s.frictionTorque << '\n';
+        << cylinder.chargeResidual << ',' << s.indicatedTorque << ',' << s.frictionTorque << ','
+        << s.intakeCamOffset / degrees << ',' << s.exhaustCamOffset / degrees << '\n';
 }
 
 int run(int argc, char** argv) {
