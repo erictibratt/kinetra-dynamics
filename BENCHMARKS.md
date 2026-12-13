@@ -32,11 +32,13 @@ The calibrated configuration has 378 pipe cells at nominal 20 mm. Desktop runs u
 |---|---:|---:|---:|
 | Desktop CPU, four workers | 8.005 simulated s in 8 wall s | 58.5 | 0 |
 | Desktop CPU, four workers, full-load sweep and high-speed hold | 10.452 simulated s in 12 wall s | 62.0 | 0 |
+| Desktop CPU, five workers, full-load sweep and high-speed hold | 10.909 simulated s in 12 wall s | 60.0 | 0 |
+| Desktop CPU, six workers, full-load sweep and high-speed hold | 11.104 simulated s in 12 wall s | 57.6 | 0 |
 | Desktop CUDA | 0.852 simulated s in 8 wall s | 59.3 | 662 |
 | Headless CPU warm idle, four workers | 0.364× in an eight-second simulated run | — | Offline |
 | Headless CPU full load, four workers | 0.249× in an eight-second simulated run | — | Offline |
 
-A separate six-second warm-idle recording reached 1.35× with the same CPU worker count. The slower headless runs and faster native runs bracket the performance observed during this session. The CUDA/OpenGL run completed without a reported device or solver error. GPU rendering in the CPU-backed desktop averaged 3.31 ms per frame at idle and 3.19 ms in the full-load sweep. The loaded run reached roughly 8,038 RPM and averaged 0.871× physics throughput over the entire interval. The playback API reported zero software underruns in that capture. The CPU audio queue estimate was 57.7 ms at the end of both captures. Mean CFD steps in the two headless workloads were 16.49 µs at warm idle and 10.56 µs at full load. The 2× headroom and continuous full-load real-time objectives remain open.
+A separate six-second warm-idle recording reached 1.35× with the same CPU worker count. The slower headless runs and faster native runs bracket the performance observed during this session. The CUDA/OpenGL run completed without a reported device or solver error. GPU rendering in the CPU-backed desktop averaged 3.31 ms per frame at idle and 3.19 ms in the four-worker full-load sweep. The loaded runs reached roughly 8,038 RPM and averaged 0.871×, 0.909× and 0.925× physics throughput with four, five and six workers. The software playback API reported zero underruns in those captures. The four-worker configuration remains the desktop default and achieved 62 FPS during the loaded sweep. Mean CFD steps in the two headless workloads were 16.49 µs at warm idle and 10.56 µs at full load. The 2× headroom and continuous full-load real-time objectives remain open.
 
 ## Reproduction
 

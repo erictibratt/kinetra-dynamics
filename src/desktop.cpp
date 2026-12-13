@@ -27,6 +27,7 @@ constexpr std::array charts{L"Dyno curve",L"Cylinder pressure",L"Cylinder volume
 constexpr std::array speeds{0.001,0.01,0.05,0.10,0.25,0.50,1.0,2.0};
 constexpr std::array cells{0.001,0.002,0.005,0.010,0.015,0.020};
 constexpr std::array buffers{128,256,512,1024,2048};
+constexpr unsigned maxMenuWorkers=6;
 
 RECT rectangle(int x,int y,int w,int h) { return {x,y,x+w,y+h}; }
 std::wstring text(double value,int decimals=0) {
@@ -726,9 +727,9 @@ void Application::setupPopup(HMENU menu,Action action) {
         item(0,L"50 %"); item(1,L"75 %"); item(2,L"100 %"); item(3,L"125 %"); item(4,L"150 %");
         break;
     case Action::backend:
-        for(unsigned i=0;i<4;++i) item(i,L"CPU, "+std::to_wstring(i+1)+L" workers",!controls_.cuda&&controls_.threads==i+1);
+        for(unsigned i=0;i<maxMenuWorkers;++i) item(i,L"CPU, "+std::to_wstring(i+1)+L" workers",!controls_.cuda&&controls_.threads==i+1);
 #ifdef KINETRA_HAS_CUDA
-        item(4,L"CUDA",controls_.cuda);
+        item(maxMenuWorkers,L"CUDA",controls_.cuda);
 #endif
         break;
     default: break;
@@ -766,7 +767,7 @@ void Application::choose(Action action,unsigned index) {
     case Action::block: block_=static_cast<int>(index); outputDevice(); break;
     case Action::renderScale: renderer_->setResolution(0.5+0.25*index); break;
     case Action::backend:
-        controls_.cuda=index==4;
+        controls_.cuda=index==maxMenuWorkers;
         if(!controls_.cuda) controls_.threads=index+1;
         break;
     default: break;
