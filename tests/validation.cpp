@@ -1,6 +1,7 @@
 #include "kinetra/config.hpp"
 #include "kinetra/audio.hpp"
 #include "kinetra/pipe.hpp"
+#include "kinetra/scenario.hpp"
 #ifdef KINETRA_HAS_CUDA
 #include "kinetra/cuda_backend.hpp"
 #endif
@@ -23,6 +24,27 @@ void check(bool pass, const char* message) {
 
 void metric(const char* label, double value) {
     std::cout << label << " = " << std::setprecision(9) << value << '\n';
+}
+
+void dynoHold() {
+    constexpr double target = 3000, pedal = 0.8, dt = 0.001;
+    DynoHold hold(target, pedal);
+    EngineState state;
+    check(hold(state).starter, "dyno hold must use the starter at rest");
+    state.omega = 850 * (2 * pi / 60);
+    Control control;
+    for (int step = 1050; step < 9000; ++step) {
+        state.time = step * dt;
+        control = hold(state);
+        const double torque = 250 * control.throttle - 0.02 * state.rpm();
+        state.omega += dt * (torque - control.brake) / 0.25;
+        check(control.brake >= 0 && control.brake <= DynoHold::maximumBrake && !control.starter,
+              "dyno hold applied torque beyond the absorber range");
+    }
+    const double equilibrium = 250 * pedal - 0.02 * target;
+    metric("dyno equilibrium speed error (RPM)", state.rpm() - target);
+    check(std::abs(state.rpm() - target) < 1 && std::abs(control.brake - equilibrium) < 0.2,
+          "dyno hold failed the passive crank equilibrium");
 }
 
 void mechanics(const std::filesystem::path& file) {
@@ -663,6 +685,7 @@ int main(int argc, char** argv) {
             engineOperations(loadConfig(argv[1]),option=="--cuda");
         } else {
             mechanics(argv[1]);
+            dynoHold();
             sod();
             acoustics();
             thermalGas();

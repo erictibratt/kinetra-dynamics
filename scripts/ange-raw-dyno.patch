@@ -1,0 +1,51 @@
+diff --git a/src/engine_generator.cpp b/src/engine_generator.cpp
+index 05a8b9e..2b93526 100644
+--- a/src/engine_generator.cpp
++++ b/src/engine_generator.cpp
+@@ -6,0 +7 @@
++#include "crankshaft.h"
+@@ -39,0 +41,7 @@ struct GeneratedState {
++struct DynoSample {
++    double time;
++    double rpm;
++    double torque;
++    double crankDegrees;
++};
++
+@@ -110,0 +119,2 @@ public:
++        // Fixed attenuation before PCM quantization to preserve waveform peaks.
++        audio.volume = 0.125f;
+@@ -142 +152,2 @@ public:
+-        std::vector<double> *rpmTrace = nullptr)
++        std::vector<double> *rpmTrace = nullptr,
++        std::vector<DynoSample> *dynoTrace = nullptr)
+@@ -156,0 +168 @@ public:
++        double elapsed = 0;
+@@ -159 +171,7 @@ public:
+-            while (m_simulator.simulateStep()) { }
++            while (m_simulator.simulateStep()) {
++                if (dynoTrace != nullptr) {
++                    elapsed += m_simulator.getTimestep();
++                    dynoTrace->push_back({elapsed, m_engine->getRpm(), m_simulator.m_dyno.getTorque(),
++                        m_engine->getOutputCrankshaft()->getCycleAngle() / units::deg});
++                }
++            }
+@@ -417,0 +436 @@ int runGenerator(const GeneratorOptions &sourceOptions) {
++            std::vector<DynoSample> dynoTrace;
+@@ -419 +438 @@ int runGenerator(const GeneratorOptions &sourceOptions) {
+-                options.captureSeconds, load, true, false, true, rpm, &trace);
++                options.captureSeconds, load, true, false, true, rpm, &trace, &dynoTrace);
+@@ -424 +442,0 @@ int runGenerator(const GeneratorOptions &sourceOptions) {
+-            state.loop = buildSeamlessLoop(stable, options.sampleRate, state.measuredRpm);
+@@ -429,0 +448,11 @@ int runGenerator(const GeneratorOptions &sourceOptions) {
++            fs::path rawPath = options.output / "raw" / fs::path(state.relativePath);
++            fs::create_directories(rawPath.parent_path());
++            wav_io::writeMono16(rawPath, options.sampleRate, stable);
++            std::ofstream telemetry(rawPath.replace_extension(".csv"));
++            telemetry << "time_s,rpm,brake_nm,crank_deg\n" << std::setprecision(12);
++            for (const auto &sample : dynoTrace) {
++                telemetry << sample.time << ',' << sample.rpm << ',' << sample.torque << ','
++                          << sample.crankDegrees << '\n';
++            }
++            if (!telemetry) throw std::runtime_error("Failed to write raw dyno trace");
++            state.loop = buildSeamlessLoop(stable, options.sampleRate, state.measuredRpm);

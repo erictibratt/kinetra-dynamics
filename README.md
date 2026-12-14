@@ -32,6 +32,8 @@ python scripts/mesh_study.py --exe out/kinetra_cli.exe --threads 4
 python scripts/intake_study.py --exe out/kinetra_cli.exe --threads 4
 ```
 
+For a held-speed exhaust recording, use `out/kinetra_cli.exe --threads 4 --scenario dyno-hold --target-rpm 2500 --pedal 0.18 --seconds 8 --layer exhaust --wav captures/hold.wav --trace captures/hold.csv`. The passive brake regulates speed after startup. Select a settled window and use its recorded `rpm` and `brake_nm` to match another recording. The workflow and Engine Simulator commands are in [Audio quality](AUDIO_QUALITY.md#held-load-comparison-with-engine-simulator).
+
 For a reproducible desktop run, use `kinetra.exe --capture captures/view.bmp --log captures/desktop.txt --seconds 8 --threads 4`. Add `--scenario full-load` for the dyno sweep or `--backend cuda` to exercise CUDA alongside OpenGL. The log records rendered frames, engine simulation time, diagnostics and the estimated audio queue latency. The standalone benchmark isolates pipe throughput and checks CPU/CUDA agreement.
 
 The JSON examples include a crossplane V8 and an inline four. Units appear in JSON keys. A valve array gives crank degrees for opening and closing, lift in meters, valve head diameter in meters, and an optional dimensionless nose-shape coefficient. Crank angle zero corresponds to firing TDC for the relevant cylinder. The default `crank_phase_deg` value of `-1` derives a throw phase from the firing order. The `exhaust_crossover` values are `0` for separate banks, `1` for an H branch, and `2` for a shared X junction.

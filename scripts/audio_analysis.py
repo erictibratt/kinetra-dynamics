@@ -104,9 +104,12 @@ def sample_at(values, position):
 
 def engine_orders(trace, mono, rate, begin, end, samples_per_turn=128):
     times, angles = [], []
-    with trace.open(newline="") as file:
+    with trace.open(newline="", encoding="utf-8-sig") as file:
+        rows = csv.DictReader(file)
+        if "crank_deg" not in (rows.fieldnames or []):
+            return None
         prior, unwrapped = None, 0
-        for row in csv.DictReader(file):
+        for row in rows:
             angle = float(row["crank_deg"])
             if prior is not None:
                 delta = (angle - prior + 360) % 720 - 360
@@ -133,9 +136,11 @@ def engine_orders(trace, mono, rate, begin, end, samples_per_turn=128):
     cycle_length = 2 * samples_per_turn
     cycle_levels = [rms(order_samples[i:i + cycle_length])
                     for i in range(0, len(order_samples), cycle_length)]
-    cycles = [spectrum(order_samples[i:i + cycle_length])
+    # Each window spans exactly 720 crank degrees. A Hann taper here would spread
+    # a pure firing harmonic into the neighboring half orders at about -6 dB.
+    cycles = [fft(order_samples[i:i + cycle_length])
               for i in range(0, len(order_samples), cycle_length)]
-    levels = {str(i / 2): db(math.sqrt(statistics.fmean(cycle[i] ** 2 for cycle in cycles)))
+    levels = {str(i / 2): db(2 / cycle_length * math.sqrt(statistics.fmean(abs(cycle[i]) ** 2 for cycle in cycles)))
               for i in range(1, 49)}
     return {"cycles": count, "cycle_rms_cv": statistics.pstdev(cycle_levels) / max(1e-8, statistics.fmean(cycle_levels)),
             "harmonic_order_dbfs": levels}
@@ -220,6 +225,7 @@ def analyze(path, begin, end, trace, svg=None):
         "frames": len(mono),
         "duration_s": len(mono) / rate,
         "stereo_rms_dbfs": db(combined_rms),
+        "mono_rms_dbfs": db(rms(mono)),
         "peak_dbfs": db(peak),
         "crest_db": db(peak) - db(combined_rms),
         "clipped_frames": sum(abs(a) >= 32767/32768 or abs(b) >= 32767/32768 for a,b in zip(left,right)),
@@ -229,10 +235,79 @@ def analyze(path, begin, end, trace, svg=None):
         "band_levels_dbfs": bands(average, rate),
     }
     if trace:
-        report["orders"] = engine_orders(trace, mono, rate, begin, begin + len(mono) / rate)
+        start = round(rate * begin) / rate
+        orders = engine_orders(trace, mono, rate, start, start + len(mono) / rate)
+        if orders is not None:
+            report["orders"] = orders
     if svg:
         svg_report(svg, path.stem, mono, rate, columns, average)
     return report
+
+
+def dyno_window(trace, begin, end):
+    fields = ("rpm", "brake_nm")
+    with trace.open(newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        if not {"time_s", *fields}.issubset(reader.fieldnames or []):
+            raise ValueError(f"{trace} requires time_s, rpm and brake_nm columns")
+        rows = [(float(row["time_s"]), *(float(row[key]) for key in fields))
+                for row in reader]
+    times = [row[0] for row in rows]
+    if not times or not times[0] <= begin < end <= times[-1]:
+        raise ValueError(f"telemetry in {trace} does not cover the audio window")
+    if (any(not math.isfinite(value) for row in rows for value in row)
+            or any(a >= b for a, b in zip(times, times[1:]))):
+        raise ValueError(f"invalid telemetry in {trace}")
+
+    def at(time):
+        i = bisect.bisect_left(times, time)
+        if times[i] == time:
+            return rows[i]
+        before, after = rows[i-1], rows[i]
+        fraction = (time - before[0]) / (after[0] - before[0])
+        return (time, *(a + fraction * (b - a) for a, b in zip(before[1:], after[1:])))
+
+    window = [at(begin), *rows[bisect.bisect_right(times, begin):bisect.bisect_left(times, end)], at(end)]
+    stats = {"begin_s": begin, "end_s": end}
+    for column, key in enumerate(fields, 1):
+        values = [row[column] for row in window]
+        mean = math.fsum((a[column] + b[column]) * (b[0] - a[0]) / 2
+                         for a, b in zip(window, window[1:])) / (end - begin)
+        stats[key] = {"mean": mean, "minimum": min(values), "maximum": max(values)}
+    return stats
+
+
+def write_matched_audio(directory, candidates):
+    originals = {path.resolve() for _, path, _, _ in candidates}
+    if any((directory / name).resolve() in originals for name, _, _, _ in candidates):
+        raise ValueError("listening output would overwrite a source recording")
+    clips = []
+    for name, path, begin, end in candidates:
+        rate, left, right = read_wav(path, begin, end)
+        mono = [(a + b) * 0.5 for a, b in zip(left, right)]
+        fade = min(round(rate * 0.01), len(mono) // 2)
+        for i in range(fade):
+            taper = 0.5 - 0.5 * math.cos(math.pi * i / fade)
+            mono[i] *= taper
+            mono[-1-i] *= taper
+        level = rms(mono)
+        if level < 1 / 32768:
+            raise ValueError(f"insufficient signal for level matching in {path}")
+        clips.append((name, rate, mono, level, max(map(abs, mono))))
+    # Attenuate only and keep every exported peak at or below -1 dBFS.
+    target = min(min(level, level * 10**(-1/20) / peak) for _, _, _, level, peak in clips)
+    directory.mkdir(parents=True, exist_ok=True)
+    gains = {}
+    for name, rate, mono, level, _ in clips:
+        gain = target / level
+        samples = array.array("h", (round(value * gain * 32768) for value in mono))
+        if sys.byteorder != "little":
+            samples.byteswap()
+        with wave.open(str(directory / name), "wb") as output:
+            output.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            output.writeframes(samples.tobytes())
+        gains[name] = db(gain)
+    return {"target_mono_rms_dbfs": db(target), "gain_db": gains}
 
 
 def transfer_report(source, output, begin, end):
@@ -296,20 +371,53 @@ def main():
     parser.add_argument("--end", type=float)
     parser.add_argument("--json", type=pathlib.Path)
     parser.add_argument("--svg", type=pathlib.Path)
-    parser.add_argument("--reference", type=pathlib.Path, help="Comparable recording, using the same time range")
+    parser.add_argument("--reference", type=pathlib.Path, help="Comparable PCM recording")
+    parser.add_argument("--reference-begin", type=float, help="Reference window start; defaults to --begin")
+    parser.add_argument("--reference-end", type=float, help="Reference window end; defaults to --end")
+    parser.add_argument("--reference-trace", type=pathlib.Path,
+                        help="CSV with time_s, rpm, brake_nm and optional crank_deg")
+    parser.add_argument("--matched-audio", type=pathlib.Path, help="Directory for the mono listening pair")
     parser.add_argument("--oversampled", type=pathlib.Path, help="Same scenario recorded at twice the sample rate")
     parser.add_argument("--transfer-input", type=pathlib.Path, help="Synchronized excitation WAV")
     args = parser.parse_args()
+    if args.reference is None and any(value is not None for value in (
+            args.reference_begin, args.reference_end, args.reference_trace, args.matched_audio)):
+        parser.error("comparison options require --reference")
+    if args.reference_trace and not args.trace:
+        parser.error("--reference-trace requires --trace for the primary recording")
     result = analyze(args.wav, args.begin, args.end, args.trace, args.svg)
     if args.reference:
-        reference = analyze(args.reference, args.begin, args.end, None)
-        gain = result["stereo_rms_dbfs"] - reference["stereo_rms_dbfs"]
-        result["comparison"] = {
+        ref_begin = args.begin if args.reference_begin is None else args.reference_begin
+        ref_end = args.end if args.reference_end is None else args.reference_end
+        reference = analyze(args.reference, ref_begin, ref_end, args.reference_trace)
+        gain = result["mono_rms_dbfs"] - reference["mono_rms_dbfs"]
+        comparison = {
             "reference_gain_to_match_db": gain,
             "rms_matched_band_delta_db": {key: value-reference["band_levels_dbfs"][key]-gain
                                          for key, value in result["band_levels_dbfs"].items()},
             "reference": reference,
         }
+        result["comparison"] = comparison
+        primary_orders = result.get("orders", {}).get("harmonic_order_dbfs", {})
+        reference_orders = reference.get("orders", {}).get("harmonic_order_dbfs", {})
+        if primary_orders and reference_orders:
+            comparison["rms_matched_order_delta_db"] = {
+                key: value - reference_orders[key] - gain for key, value in primary_orders.items()}
+        if args.reference_trace:
+            def window(report, begin):
+                start = round(report["sample_rate_hz"] * begin) / report["sample_rate_hz"]
+                return start, start + report["duration_s"]
+
+            primary_dyno = dyno_window(args.trace, *window(result, args.begin))
+            reference_dyno = dyno_window(args.reference_trace, *window(reference, ref_begin))
+            comparison["dyno"] = {"primary": primary_dyno, "reference": reference_dyno,
+                                  "mean_delta": {key: primary_dyno[key]["mean"] - reference_dyno[key]["mean"]
+                                                 for key in ("rpm", "brake_nm")}}
+        if args.matched_audio:
+            comparison["matched_audio"] = write_matched_audio(args.matched_audio, (
+                ("primary.wav", args.wav, args.begin, args.end),
+                ("reference.wav", args.reference, ref_begin, ref_end),
+            ))
     if args.oversampled:
         result["oversampled_comparison"] = compare_alias(args.wav,args.oversampled,args.begin,args.end)
     if args.transfer_input:

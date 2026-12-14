@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -19,7 +20,7 @@ using namespace kinetra;
 using Clock = std::chrono::steady_clock;
 
 constexpr std::array scenarios{"start", "cold-idle", "warm-idle", "steady", "slow-sweep", "rapid-rev",
-                               "full-load", "partial-load", "release", "braking", "limiter", "shutdown"};
+                               "full-load", "partial-load", "release", "braking", "limiter", "shutdown", "dyno-hold"};
 
 bool validScenario(std::string_view name) {
     return std::find(scenarios.begin(), scenarios.end(), name) != scenarios.end();
@@ -91,6 +92,7 @@ int run(int argc, char** argv) {
     int rate = 48000;
     unsigned threads = 1;
     bool acoustics = false, cuda = false;
+    std::optional<double> targetRpm, pedal;
     AudioMix mix;
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
@@ -98,6 +100,7 @@ int run(int argc, char** argv) {
             std::cout << "kinetra_cli [--config FILE] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
+                         "            [--target-rpm RPM --pedal FRACTION] (dyno-hold)\n"
                          "Scenarios:";
             for (const auto option : scenarios) std::cout << ' ' << option;
             std::cout << '\n';
@@ -110,6 +113,8 @@ int run(int argc, char** argv) {
         else if (key == "--wav") { wavFile = value; acoustics = true; }
         else if (key == "--trace") traceFile = value;
         else if (key == "--scenario") name = value;
+        else if (key == "--target-rpm") targetRpm = number(value);
+        else if (key == "--pedal") pedal = number(value);
         else if (key == "--seconds") seconds = number(value);
         else if (key == "--fixed-dt") fixed = number(value);
         else if (key == "--listener-distance") listener = number(value);
@@ -137,6 +142,16 @@ int run(int argc, char** argv) {
     if (!validScenario(name) || !(seconds > 0 && seconds < 600) || fixed < 0)
         throw std::invalid_argument("invalid scenario, duration or fixed timestep");
     auto cfg = loadConfig(configFile.empty() ? defaultConfigPath(argv[0]) : configFile);
+    std::optional<DynoHold> dyno;
+    if (name == "dyno-hold") {
+        if (!targetRpm || !pedal || *targetRpm <= cfg.idleRpm || *targetRpm >= cfg.limitRpm - 180 ||
+            *pedal <= 0 || *pedal > 1 || seconds <= 1.35)
+            throw std::invalid_argument("dyno-hold requires RPM above idle and below the limiter band, "
+                                        "pedal in (0, 1] and more than 1.35 seconds");
+        dyno.emplace(*targetRpm, *pedal);
+    } else if (targetRpm || pedal) {
+        throw std::invalid_argument("--target-rpm and --pedal require dyno-hold");
+    }
     if (name == "cold-idle") cfg.wallTemperature = roomTemperature;
     Engine engine(cfg);
     engine.setThreadCount(threads);
@@ -158,7 +173,7 @@ int run(int argc, char** argv) {
     double nextTrace{}, peakRpm{}, peakPressure{}, audioSeconds{}, audioPeak{}, squares{};
     std::uint64_t audioFrames{}, clips{}, limiterSteps{};
     while (engine.state().time < seconds - 1e-12) {
-        auto input = scenario(name, engine.state());
+        auto input = dyno ? (*dyno)(engine.state()) : scenario(name, engine.state());
         const double remaining = seconds - engine.state().time;
         if (fixed > 0 && fixed <= remaining) input.fixedStep = fixed;
         engine.step(input, std::min(1.0 / 30000, remaining));
