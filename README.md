@@ -29,6 +29,7 @@ python scripts/record_scenarios.py --exe out/kinetra_cli.exe --output captures/a
 python scripts/audio_analysis.py captures/full-load.wav --trace captures/full-load.csv --json captures/full-load.json --svg captures/full-load.svg
 python scripts/dyno_report.py captures/full-load.csv --out captures/dyno
 python scripts/mesh_study.py --exe out/kinetra_cli.exe --threads 4
+python scripts/intake_study.py --exe out/kinetra_cli.exe --threads 4
 ```
 
 For a reproducible desktop run, use `kinetra.exe --capture captures/view.bmp --log captures/desktop.txt --seconds 8 --threads 4`. Add `--scenario full-load` for the dyno sweep or `--backend cuda` to exercise CUDA alongside OpenGL. The log records rendered frames, engine simulation time, diagnostics and the estimated audio queue latency. The standalone benchmark isolates pipe throughput and checks CPU/CUDA agreement.
@@ -38,6 +39,8 @@ The JSON examples include a crossplane V8 and an inline four. Units appear in JS
 The mesh study runs the same full-load scenario on 20 mm and 10 mm meshes. It saves the source configurations, synchronized exhaust-only WAVs, engine traces, timing logs and a high-speed comparison in `captures/mesh-study`. The cylinder charge columns in a CLI trace report fresh and residual gas mass at the last scheduled ignition, before fuel injection.
 
 The V8 also has configurable cam phasing. `intake_cam_retard_deg` and `exhaust_cam_retard_deg` set maximum offsets in crank degrees. Positive values delay the corresponding valve events. The speed ramp, minimum pedal and actuator response are configured through the `cam_*` keys. The CLI trace records both actual phase offsets, and the renderer uses them for valve and cam-lobe motion.
+
+The reference `configs/v8.json` uses twin inlets and throttles feeding a shared plenum. Use `configs/v8-single-intake.json` for the earlier calibration. `intake_layout` selects one duct with a common plenum (`0`), two ducts with a common plenum (`1`), or two ducts with one plenum per bank (`2`). In twin mode, inlet diameter, length, filter loss and throttle diameter describe each branch. `plenum_m3` is the total volume. `intake_flap_loss_coefficient` controls the additional loss at full flap closure, and the flap opens as speed or pedal approaches the configured `intake_flap_open_*` values. Zero loss disables the flap model. The trace reports both inlet flows, plenum pressures and flap closure.
 
 Set `"gas_model": 1` in a configuration to use temperature- and composition-dependent gas properties in the cylinders, junctions and pipes. CLI and desktop support this setting on CPU and CUDA. The constant-property calibration uses `"gas_model": 0`, also the default when the key is absent.
 

@@ -412,7 +412,7 @@ std::wstring Application::pipeName(int index) const {
     switch(location.role) {
     case PipeRole::intake: return L"Intake runner "+n;
     case PipeRole::exhaust: return L"Exhaust runner "+n;
-    case PipeRole::airbox: return L"Airbox inlet";
+    case PipeRole::airbox: return config_.intakeBranches()==2 ? L"Airbox inlet "+n : L"Airbox inlet";
     case PipeRole::tailpipe: return L"Tailpipe bank "+n;
     case PipeRole::resonator: return L"Resonator bank "+n;
     case PipeRole::crossover: return L"Exhaust crossover "+n;
@@ -482,11 +482,15 @@ void Application::paint() {
         const int ty=sy+296;
         p.line(sx+15,ty-4,sx+sw-15,ty-4,border);
         const auto& state=output_.frame.state;
+        const bool splitIntake=config_.intakePlenums()==2;
+        const auto intakePressure=splitIntake
+            ? text(state.plenumPressure[0]/1000,1)+L" / "+text(state.plenumPressure[1]/1000,1)+L" kPa"
+            : text(state.intakePressure/1000,1)+L" kPa";
         const std::array items{
             std::pair{L"Shaft torque",text(output_.frame.torque,1)+L" N·m"},
             std::pair{L"Shaft power",text(output_.frame.power/1000,1)+L" kW"},
             std::pair{L"Fuel flow",text(output_.frame.fuelRate*3600,2)+L" kg/h"},
-            std::pair{L"Intake plenum",text(state.intakePressure/1000,1)+L" kPa"},
+            std::pair{splitIntake?L"Intake plenums":L"Intake plenum",intakePressure},
             std::pair{L"Exhaust collector",text(state.exhaustPressure/1000,1)+L" kPa"},
             std::pair{L"Exhaust gas",text(state.exhaustTemperature)+L" K"}
         };
@@ -833,6 +837,7 @@ void Application::finishSmoke() {
         out<<"renderer="<<renderer_->driver()<<"\nframes="<<totalFrames_<<"\nfps="<<fps_
            <<"\nphysics_backend="<<(output_.cuda?"CUDA":"CPU")
            <<"\ngas_model="<<(config_.gasModel==1?"thermal":"constant")
+           <<"\nintake_layout="<<config_.intakeLayout<<"\nintake_flap_closure="<<frame.state.intakeFlapClosure
            <<"\nphysics_workers="<<output_.threads
            <<"\ncpu_ms="<<avgCpu_<<"\ngpu_ms="<<avgGpu_
            <<"\nshadow_gpu_ms="<<passes[0]<<"\nlighting_gpu_ms="<<passes[1]<<"\nresolve_gpu_ms="<<passes[2]

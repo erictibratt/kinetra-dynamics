@@ -36,6 +36,8 @@ struct EngineState {
     double fuelUsed{}, pedal{}, throttle{}, intakePressure{}, exhaustPressure{}, exhaustTemperature{};
     double intakeCamOffset{}, exhaustCamOffset{}; // Positive offsets retard valve events in crank radians.
     double exhaustFlow[2]{}, exhaustVelocity[2]{}, intakeFlow{}, intakeVelocity{};
+    std::array<double,2> inletFlow{}, inletVelocity{}, plenumPressure{}; // Mouth flow is positive outwards.
+    double intakeFlapClosure{};
     double mechanicalForce{}, valveSeatVelocity{};
     bool limiter{};
     [[nodiscard]] double rpm() const { return omega * 60 / (2 * pi); }
@@ -102,14 +104,16 @@ private:
     std::vector<std::array<int, 2>> runners_;
     std::array<int, 2> tails_{-1, -1}, resonators_{-1, -1};
     std::array<int, 2> crossover_{-1,-1};
-    int airbox_{};
-    Tank plenum_, nextPlenum_, merge_{}, nextMerge_{};
+    std::array<int,2> airboxes_{};
+    std::array<Tank,2> plenums_{}, nextPlenums_{};
+    Tank merge_{}, nextMerge_{};
     std::array<Tank, 2> collectors_, nextCollectors_;
     EngineState state_, nextState_;
     EngineProfile profile_;
     Balance balance_, nextBalance_;
+    double idleThrottleScale_{1};
     double idleIntegral_{}, nextIdleIntegral_{};
-    std::array<double,3> reflection_{}, nextReflection_{};
+    std::array<double,4> reflection_{}, nextReflection_{};
     bool detailedProfiling_{};
     class Dispatch;
     std::unique_ptr<Dispatch> dispatch_;

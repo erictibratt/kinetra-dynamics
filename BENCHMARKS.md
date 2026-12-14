@@ -26,7 +26,7 @@ A repeat showed substantial session-to-session throughput variation. The 100,000
 
 ## Coupled engine and viewport
 
-The calibrated configuration has 378 pipe cells at nominal 20 mm. Desktop runs used an eight-second wall-time capture, the startup/idle control sequence, 48 kHz stereo output and 256-frame device buffers.
+The earlier single-intake configuration has 378 pipe cells at nominal 20 mm. Desktop runs used an eight-second wall-time capture, the startup/idle control sequence, 48 kHz stereo output and 256-frame device buffers.
 
 | Run | Simulation throughput | FPS | Audio underrun blocks |
 |---|---:|---:|---:|
@@ -80,6 +80,21 @@ The four-worker CPU ran the same 378-cell thermal V8 during four requested 12-se
 The two thermal AVX2 captures averaged 1.75× the integrated duration of the scalar builds. The best thermal result was 0.76 simulated seconds per requested wall second, and average CFD cost was 9.1–10.3 µs per step compared with 21.7–22.6 µs in the scalar runs. The constant-property control used the same AVX2 executable and completed 0.97 simulated seconds per requested wall second. Current measurements apply to the requested 12-second window, which includes startup and the climb to full load.
 
 The eight-second CUDA thermal startup capture advanced 0.666 simulated seconds, rendered at 61.4 FPS, and reported 660 software audio underrun blocks. The renderer and GPU solver both completed the capture without a reported device or solver error.
+
+## Twin-inlet reference V8
+
+The installed release alternated the preserved 378-cell single intake and the 400-cell twin intake for 12 wall seconds each. All four CPU runs used four workers, constant gas properties and the same full-load scenario.
+
+| Layout | Simulated seconds | Viewport FPS | Software audio underrun blocks |
+|---|---:|---:|---:|
+| Single A | 11.655 | 57.7 | 0 |
+| Twin A | 11.103 | 63.2 | 0 |
+| Twin B | 11.327 | 61.7 | 0 |
+| Single B | 11.773 | 64.2 | 0 |
+
+The twin intake advanced 0.93–0.94 simulated seconds per requested wall second. The 8-second CUDA startup with twin inlets advanced 1.056 simulated seconds at 61.6 FPS, with 647 software audio underrun blocks. These runs verified concurrent OpenGL rendering and the twin-inlet topology on both backends. Full real-time physics and system-level audio latency remain open. Logs and viewport captures are in `captures/intake-layout/release`.
+
+The four-worker headless intake-only eight-second sweeps achieved 1.022× real time for the single inlet, 0.958× for the twin reference with constant properties and 0.725× for the same twin setup with temperature-dependent properties. All three used the CLI trace and WAV export at 48 kHz.
 
 ## Reproduction
 

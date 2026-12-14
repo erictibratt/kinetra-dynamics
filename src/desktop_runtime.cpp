@@ -109,7 +109,10 @@ Published Bench::read() const {
 void Bench::run(std::stop_token stop,EngineConfig config) {
     try {
         auto engine=std::make_unique<Engine>(std::move(config));
-        auto mixer=std::make_unique<Acoustics>();
+        const auto makeMixer = [&] {
+            return std::make_unique<Acoustics>(deviceRate,1.65,0,engine->config().intakeBranches()==2);
+        };
+        auto mixer=makeMixer();
         std::unique_ptr<WavWriter> recording;
         std::array<AudioFrame,512> waveform{};
         std::array<Probe,512> probes{};
@@ -141,7 +144,7 @@ void Bench::run(std::stop_token stop,EngineConfig config) {
                 if(recording) { recording->finish(); recording.reset(); }
                 engine=std::make_unique<Engine>(std::move(*pending));
                 engine->enableProfiling(true);
-                mixer=std::make_unique<Acoustics>();
+                mixer=makeMixer();
                 average={};
                 lastSteps=0;
                 simSince=target=0;
@@ -222,9 +225,11 @@ void Bench::run(std::stop_token stop,EngineConfig config) {
                         const auto i=std::clamp(controls.cylinder,0,static_cast<int>(engine->cylinders().size()-1));
                         const auto p=std::clamp(controls.pipe,0,static_cast<int>(engine->pipes().size()-1));
                         const auto& cyl=engine->cylinders()[i];
+                        const auto& cylinder=engine->layout()[i];
                         const auto w=engine->pipeProbe(p,controls.cellFraction);
-                        probes[probeIndex++&(probes.size()-1)]={static_cast<float>(wrap(state.angle-engine->layout()[i].phase,cycle)/degrees),
-                             static_cast<float>(cyl.state().p),static_cast<float>(cyl.volume),static_cast<float>(state.intakePressure),
+                        probes[probeIndex++&(probes.size()-1)]={static_cast<float>(wrap(state.angle-cylinder.phase,cycle)/degrees),
+                             static_cast<float>(cyl.state().p),static_cast<float>(cyl.volume),
+                             static_cast<float>(state.plenumPressure[cylinder.bank]),
                              static_cast<float>(state.exhaustPressure),static_cast<float>(w.temperature(engine->config().gasModel==1)),
                              static_cast<float>(w.u)};
                         nextProbe+=0.00025;

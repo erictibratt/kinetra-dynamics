@@ -43,6 +43,7 @@ target_link_libraries(kinetra_bench PRIVATE kinetra_core)
 install(TARGETS kinetra_cli kinetra_bench RUNTIME DESTINATION .)
 install(DIRECTORY configs DESTINATION .)
 configure_file(configs/v8.json configs/v8.json COPYONLY)
+configure_file(configs/v8-single-intake.json configs/v8-single-intake.json COPYONLY)
 configure_file(configs/inline4.json configs/inline4.json COPYONLY)
 
 if(KINETRA_DESKTOP)

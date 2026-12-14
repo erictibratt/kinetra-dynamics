@@ -63,7 +63,8 @@ void traceHeader(std::ostream& out) {
     out << "time_s,rpm,crank_deg,pedal,throttle,shaft_nm,brake_nm,power_w,fuel_kg,plenum_pa,collector_pa,"
            "collector_k,cyl1_pa,cyl1_k,cyl1_m3,tail0_flow_m3_s,tail1_flow_m3_s,intake_flow_m3_s,limiter,"
            "cyl1_charge_fresh_kg,cyl1_charge_residual_kg,indicated_nm,friction_nm,intake_cam_deg,exhaust_cam_deg,"
-           "cyl1_fresh_kg,cyl1_residual_kg,cyl1_fuel_kg,cyl1_internal_energy_j,cyl1_intake_lift_m,cyl1_exhaust_lift_m\n";
+           "cyl1_fresh_kg,cyl1_residual_kg,cyl1_fuel_kg,cyl1_internal_energy_j,cyl1_intake_lift_m,cyl1_exhaust_lift_m,"
+           "inlet0_flow_m3_s,inlet1_flow_m3_s,plenum0_pa,plenum1_pa,intake_flap_closure\n";
 }
 
 void traceRow(std::ostream& out, const Engine& engine) {
@@ -78,7 +79,9 @@ void traceRow(std::ostream& out, const Engine& engine) {
         << cylinder.chargeResidual << ',' << s.indicatedTorque << ',' << s.frictionTorque << ','
         << s.intakeCamOffset / degrees << ',' << s.exhaustCamOffset / degrees << ','
         << cylinder.gas.fresh << ',' << cylinder.residualMass() << ',' << cylinder.fuel << ',' << cylinder.gas.energy << ','
-        << cylinder.intakeLift << ',' << cylinder.exhaustLift << '\n';
+        << cylinder.intakeLift << ',' << cylinder.exhaustLift << ','
+        << s.inletFlow[0] << ',' << s.inletFlow[1] << ',' << s.plenumPressure[0] << ',' << s.plenumPressure[1]
+        << ',' << s.intakeFlapClosure << '\n';
 }
 
 int run(int argc, char** argv) {
@@ -142,7 +145,7 @@ int run(int argc, char** argv) {
     std::unique_ptr<Acoustics> mixer;
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
-    if (acoustics) mixer = std::make_unique<Acoustics>(rate, listener);
+    if (acoustics) mixer = std::make_unique<Acoustics>(rate,listener,0,cfg.intakeBranches()==2);
     if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate);
     if (!traceFile.empty()) {
         trace.open(traceFile);
@@ -198,6 +201,7 @@ int run(int argc, char** argv) {
     std::cout << std::setprecision(10)
               << "scenario=" << name << " cells=" << engine.cellCount() << " backend=" << (cuda?"cuda":"cpu")
               << " gas_model=" << (engine.config().gasModel==1?"thermal":"constant")
+              << " intake_layout=" << engine.config().intakeLayout
               << " threads=" << threads << " steps=" << profile.steps
               << " retries=" << profile.retries << " first_order_steps=" << profile.firstOrder
               << " cpu_assisted_groups=" << profile.cpuAssistedGroups << '\n'

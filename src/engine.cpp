@@ -212,22 +212,29 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     config_.validate();
     const bool variable = config_.gasModel == 1;
     layout_ = geometry(config_);
+    if (config_.intakeBranches()==2) {
+        const double diameterRatio = EngineConfig::referenceThrottleDiameter/config_.throttleDiameter;
+        idleThrottleScale_ = 0.5*diameterRatio*diameterRatio;
+    }
     cylinders_.resize(layout_.size());
     nextCylinders_.resize(layout_.size());
     runners_.resize(layout_.size());
-    plenum_ = {conservative(ambient, variable) * config_.plenumVolume, config_.plenumVolume};
+    const double plenumVolume = config_.plenumVolume / config_.intakePlenums();
+    for (int i=0; i<config_.intakePlenums(); ++i)
+        plenums_[i] = {conservative(ambient,variable)*plenumVolume,plenumVolume};
     const double exhaustR = variable ? caloricGas(0).r : gasR;
     const Primitive exhaustInitial{atmosphere / (exhaustR * roomTemperature), 0, atmosphere, 0};
     for (auto& tank : collectors_)
         tank = {conservative(exhaustInitial, variable) * config_.collectorVolume, config_.collectorVolume};
-    airbox_ = addPipe(PipeRole::airbox, 0, config_.airboxLength,
-                      config_.airboxDiameter, ambient);
-    auto& airbox = pipes_[airbox_];
-    airbox.left.type = BoundaryType::radiation;
-    const std::vector<double> inlet(airbox.size() + 1, airbox.area(0));
-    std::vector<double> filter(airbox.size());
-    filter[airbox.size() / 4] = config_.airFilterLoss;
-    airbox.setGeometry(inlet, 0.015, 8, roomTemperature, filter);
+    for (int i=0; i<config_.intakeBranches(); ++i) {
+        airboxes_[i] = addPipe(PipeRole::airbox,i,config_.airboxLength,config_.airboxDiameter,ambient);
+        auto& airbox = pipes_[airboxes_[i]];
+        airbox.left.type = BoundaryType::radiation;
+        const std::vector<double> inlet(airbox.size()+1,airbox.area(0));
+        std::vector<double> filter(airbox.size());
+        filter[airbox.size()/4] = config_.airFilterLoss;
+        airbox.setGeometry(inlet,0.015,8,roomTemperature,filter);
+    }
 
     for (std::size_t i = 0; i < cylinders_.size(); ++i) {
         auto& cylinder = cylinders_[i];
@@ -376,7 +383,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     const auto start = detailedProfiling_ ? Clock::now() : Clock::time_point{};
     nextState_ = state_;
     nextBalance_ = balance_;
-    nextPlenum_ = plenum_;
+    nextPlenums_ = plenums_;
     nextCollectors_ = collectors_;
     nextMerge_=merge_;
     nextCylinders_ = cylinders_;
@@ -398,7 +405,8 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     // The intake throat uses the unoccluded projected area of a butterfly plate.
     // Pedal angle and the idle controller's bypass flow area are separate inputs.
     const double pedalArea=demand<1?1-std::cos(demand*pi*0.5):1;
-    const double commanded=std::max(pedalArea,idle);
+    // Keep the idle bypass area comparable to the single reference throttle.
+    const double commanded=std::max(pedalArea,std::min(1.0,idle*idleThrottleScale_));
     nextState_.pedal=demand;
     nextState_.throttle += (commanded - state_.throttle) * (dt / (0.025 + dt));
     nextState_.limiter = rpm > config_.limitRpm || (state_.limiter && rpm > config_.limitRpm - 180);
@@ -415,15 +423,35 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     const double intakeOffset = 0.5 * (state_.intakeCamOffset + nextState_.intakeCamOffset);
     const double exhaustOffset = 0.5 * (state_.exhaustCamOffset + nextState_.exhaustCamOffset);
 
-    auto& airbox = pipes_[airbox_];
-    nextReflection_[0]=reflectedPressure(reflection_[0],port(airbox_,true),ambient,-1,
-                                         config_.airboxDiameter*0.5,dt,variable);
-    airbox.left.incomingPressure=0.5*(reflection_[0]+nextReflection_[0]);
-    const auto inlet = port(airbox_,false);
-    const auto plenum = plenum_.state(variable);
-    airbox.right = {BoundaryType::prescribed, {}, restriction<variable>(inlet, plenum,
-                    0.82 * area(config_.throttleDiameter) * nextState_.throttle,
-                    airbox.area(airbox.size()), inlet, false)};
+    double flapLoss = 0;
+    if (config_.intakeFlapLoss > 0) {
+        const auto ramp = [](double fraction) {
+            const double x=std::clamp(fraction,0.0,1.0);
+            return x*x*(3-2*x);
+        };
+        const double open = std::max(ramp(4*rpm/config_.intakeFlapOpenRpm-3),
+                                     ramp(3*demand/config_.intakeFlapOpenPedal-2));
+        const double target = control.ignition ? 1-open : 0;
+        nextState_.intakeFlapClosure += (target-state_.intakeFlapClosure)*dt/(config_.intakeFlapResponse+dt);
+        const double closure = 0.5*(state_.intakeFlapClosure+nextState_.intakeFlapClosure);
+        flapLoss = config_.intakeFlapLoss*closure*closure;
+    }
+
+    const int inletCount = config_.intakeBranches();
+    const int plenumCount = config_.intakePlenums();
+    std::array<Primitive,2> plenum{};
+    for (int i=0; i<plenumCount; ++i) plenum[i] = plenums_[i].state(variable);
+    const double throttleArea = 0.82*area(config_.throttleDiameter)*nextState_.throttle;
+    for (int i=0; i<inletCount; ++i) {
+        const int duct = airboxes_[i];
+        auto& airbox = pipes_[duct];
+        nextReflection_[i] = reflectedPressure(reflection_[i],port(duct,true),ambient,-1,
+                                                config_.airboxDiameter*0.5,dt,variable);
+        airbox.left.incomingPressure = 0.5*(reflection_[i]+nextReflection_[i]);
+        const auto inlet = port(duct,false);
+        airbox.right = {BoundaryType::prescribed,{},restriction<variable>(inlet,plenum[plenumCount==2?i:0],
+                         throttleArea,airbox.area(airbox.size()),inlet,false)};
+    }
 
     for (std::size_t i = 0; i < cylinders_.size(); ++i) {
         auto& cyl = nextCylinders_[i];
@@ -433,13 +461,19 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         cyl.exhaustLift = valveLift(config_.exhaust, middle - exhaustOffset);
         auto& intake = pipes_[runners_[i][0]];
         auto& exhaust = pipes_[runners_[i][1]];
-        intake.left = {BoundaryType::ambient, plenum};
+        intake.left = {BoundaryType::ambient, plenum[plenumCount==2?layout_[i].bank:0]};
         exhaust.right = {BoundaryType::ambient, collectors_[layout_[i].bank].state(variable)};
         const auto cylinder = cyl.state();
         const auto inletEnd = port(runners_[i][0],false);
         const auto exhaustEnd = port(runners_[i][1],true);
-        intake.right = {BoundaryType::prescribed, {}, restriction<variable>(inletEnd, cylinder,
-                    config_.intakeDischarge*valveArea(config_.intake,cyl.intakeLift), intake.area(intake.size()), inletEnd, false)};
+        const double runnerArea = intake.area(intake.size());
+        double valveThroat = config_.intakeDischarge*valveArea(config_.intake,cyl.intakeLift);
+        if (flapLoss>0 && valveThroat>0) {
+            const double ratio = valveThroat/runnerArea;
+            valveThroat /= std::sqrt(1+flapLoss*ratio*ratio);
+        }
+        intake.right = {BoundaryType::prescribed, {}, restriction<variable>(inletEnd,cylinder,
+                         valveThroat,runnerArea,inletEnd,false)};
         exhaust.left = {BoundaryType::prescribed, {}, restriction<variable>(cylinder, exhaustEnd,
                     config_.exhaustDischarge*valveArea(config_.exhaust,cyl.exhaustLift), exhaust.area(0), exhaustEnd, true)};
     }
@@ -448,9 +482,9 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         auto& tail=pipes_[tails_[bank]];
         const auto collector=collectors_[bank].state(variable);
         tail.left = {BoundaryType::ambient, collector};
-        nextReflection_[bank+1]=reflectedPressure(reflection_[bank+1],port(tails_[bank],false),ambient,1,
+        nextReflection_[bank+2]=reflectedPressure(reflection_[bank+2],port(tails_[bank],false),ambient,1,
                                                  config_.tailDiameter*0.5,dt,variable);
-        tail.right.incomingPressure=0.5*(reflection_[bank+1]+nextReflection_[bank+1]);
+        tail.right.incomingPressure=0.5*(reflection_[bank+2]+nextReflection_[bank+2]);
         pipes_[resonators_[bank]].left = {BoundaryType::ambient, collector};
         if(crossover_[bank]>=0) {
             auto& duct=pipes_[crossover_[bank]];
@@ -487,12 +521,17 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     if (detailedProfiling_) profile_.pipeSeconds += elapsed(pipeStart);
     const auto thermoStart = detailedProfiling_ ? Clock::now() : Clock::time_point{};
 
-    const auto intakeFlux=flux(airbox_,true);
-    const auto throughThrottle = flux(airbox_,false) * (dt * airbox.area(airbox.size()));
-    nextPlenum_.gas += throughThrottle;
-    nextBalance_.ambient += intakeFlux * (dt * airbox.area(0));
-    nextState_.intakeFlow = -intakeFlux.mass * airbox.area(0) / ambient.rho;
-    nextState_.intakeVelocity = nextState_.intakeFlow / airbox.area(0);
+    for (int i=0; i<inletCount; ++i) {
+        const int duct = airboxes_[i];
+        const auto& airbox = pipes_[duct];
+        const auto inletFlux = flux(duct,true);
+        nextPlenums_[plenumCount==2?i:0].gas += flux(duct,false)*(dt*airbox.area(airbox.size()));
+        nextBalance_.ambient += inletFlux*(dt*airbox.area(0));
+        nextState_.inletFlow[i] = -inletFlux.mass*airbox.area(0)/ambient.rho;
+        nextState_.inletVelocity[i] = nextState_.inletFlow[i]/airbox.area(0);
+    }
+    nextState_.intakeFlow = nextState_.inletFlow[0]+nextState_.inletFlow[1];
+    nextState_.intakeVelocity = (nextState_.inletVelocity[0]+nextState_.inletVelocity[1])/inletCount;
     nextState_.indicatedTorque = 0;
     nextState_.mechanicalForce = 0;
     nextState_.valveSeatVelocity = 0;
@@ -501,7 +540,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         auto& cyl = nextCylinders_[i];
         const auto& intake = pipes_[runners_[i][0]];
         const auto& exhaust = pipes_[runners_[i][1]];
-        nextPlenum_.gas += flux(runners_[i][0],true) * (-dt * intake.area(0));
+        nextPlenums_[plenumCount==2?layout_[i].bank:0].gas += flux(runners_[i][0],true)*(-dt*intake.area(0));
         nextCollectors_[layout_[i].bank].gas += flux(runners_[i][1],false) * (dt * exhaust.area(exhaust.size()));
         auto incoming = flux(runners_[i][0],false) * (dt * intake.area(intake.size()));
         auto outgoing = flux(runners_[i][1],true) * (dt * exhaust.area(0));
@@ -615,9 +654,14 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     }
     nextState_.exhaustPressure /= activeBanks;
     nextState_.exhaustTemperature /= activeBanks;
-    nextPlenum_.gas.momentum = 0;
-    if (!physical(nextPlenum_.gas)) return false;
-    nextState_.intakePressure = nextPlenum_.state(variable).p;
+    for (int i=0; i<plenumCount; ++i) {
+        auto& tank = nextPlenums_[i];
+        tank.gas.momentum = 0;
+        if (!physical(tank.gas)) return false;
+        nextState_.plenumPressure[i] = tank.state(variable).p;
+    }
+    if (plenumCount==1) nextState_.plenumPressure[1]=nextState_.plenumPressure[0];
+    nextState_.intakePressure = 0.5*(nextState_.plenumPressure[0]+nextState_.plenumPressure[1]);
     nextState_.frictionTorque = friction;
     nextState_.shaftTorque = nextState_.indicatedTorque - friction;
     nextState_.brakeTorque = brake;
@@ -636,7 +680,7 @@ void Engine::commit() {
 #endif
     for (auto& pipe : pipes_) pipe.commit();
     std::swap(cylinders_, nextCylinders_);
-    plenum_ = nextPlenum_;
+    plenums_ = nextPlenums_;
     collectors_ = nextCollectors_;
     merge_=nextMerge_;
     reflection_=nextReflection_;
@@ -647,7 +691,7 @@ void Engine::commit() {
 }
 
 Gas Engine::inventory() const {
-    auto total = plenum_.gas;
+    auto total = plenums_[0].gas + plenums_[1].gas;
     if(config_.crossover==2) total+=merge_.gas;
     for (int bank = 0; bank < 2; ++bank) {
         if (tails_[bank] >= 0) total += collectors_[bank].gas;

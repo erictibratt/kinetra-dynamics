@@ -106,6 +106,8 @@ struct Duct {
     GLuint field{};
     PipeLocation place{};
     std::vector<float> data;
+    Vec flapCenter{}, flapDirection{};
+    float flapRadius{};
 };
 
 std::vector<Vertex> roundedBox() {
@@ -158,6 +160,11 @@ std::vector<Vertex> lathe(const std::vector<std::array<float, 2>>& rings, int si
 Vec bezier(Vec a, Vec b, Vec c, Vec d, float t) {
     const float s = 1 - t;
     return a*(s*s*s)+b*(3*s*s*t)+c*(3*s*t*t)+d*(t*t*t);
+}
+
+float throttleX(const EngineConfig& cfg, int branch) {
+    if (cfg.intakeBranches()==1) return 0;
+    return (branch==0?-1.0f:1.0f)*static_cast<float>(std::max(0.055,cfg.throttleDiameter*0.68));
 }
 
 std::vector<Vertex> tube(const Pipe& pipe, Vec a, Vec b, Vec c, Vec d) {
@@ -621,16 +628,28 @@ void Renderer::Impl::buildObjects(const Snapshot& snapshot, const ViewSettings& 
         const float y=exterior?head+0.083f:head+0.026f;
         const float baseY=y+(exploded?0.14f:0);
         const float plenumScale=static_cast<float>(std::cbrt(cfg.plenumVolume/0.004));
-        cuboid({0,baseY,centerZ},{0.098f*plenumScale,0.082f*plenumScale,blockLength*0.86f},coated);
-        cuboid({0,baseY+0.040f*plenumScale,centerZ},{0.077f*plenumScale,0.016f,blockLength*0.78f},graphite);
-        for(int i=-3;i<=3;++i)
-            cuboid({i*0.010f,baseY+0.049f*plenumScale,centerZ},{0.0035f,0.004f,blockLength*0.71f},alloy);
+        const auto plenum = [&](float x,float width) {
+            cuboid({x,baseY,centerZ},{width*plenumScale,0.082f*plenumScale,blockLength*0.86f},coated);
+            cuboid({x,baseY+0.040f*plenumScale,centerZ},{0.79f*width*plenumScale,0.016f,blockLength*0.78f},graphite);
+            for(int i=-3;i<=3;++i)
+                cuboid({x+i*width*0.102f,baseY+0.049f*plenumScale,centerZ},{0.0035f,0.004f,blockLength*0.71f},alloy);
+        };
+        if (cfg.intakePlenums()==2) {
+            for (int branch=0; branch<2; ++branch) plenum(throttleX(cfg,branch),0.065f);
+        } else {
+            const float width=cfg.intakeBranches()==2 ? 2*throttleX(cfg,1)+0.068f : 0.098f;
+            plenum(0,width);
+        }
         const float thr=static_cast<float>(cfg.throttleDiameter)*0.5f;
-        journal({0,baseY,endZ+0.005f},{0,baseY,endZ+0.076f},thr+0.006f,alloy,liner);
-        const float rotation=static_cast<float>(std::acos(1-std::clamp(snapshot.state.throttle,0.0,1.0)));
-        put(shaft,transform({0,baseY,endZ+0.041f},{thr,0,0},
-                          {0,0.006f*std::sin(rotation),0.006f*std::cos(rotation)},
-                          {0,-thr*std::cos(rotation),thr*std::sin(rotation)}),bronze);
+        const float rotation=static_cast<float>(std::acos(1-std::clamp(
+            std::lerp(snapshot.previous.throttle,snapshot.state.throttle,fraction),0.0,1.0)));
+        for (int branch=0; branch<cfg.intakeBranches(); ++branch) {
+            const float x=throttleX(cfg,branch);
+            journal({x,baseY,endZ+0.005f},{x,baseY,endZ+0.076f},thr+0.006f,alloy,liner);
+            put(shaft,transform({x,baseY,endZ+0.041f},{thr,0,0},
+                             {0,0.006f*std::sin(rotation),0.006f*std::cos(rotation)},
+                             {0,-thr*std::cos(rotation),thr*std::sin(rotation)}),bronze);
+        }
     }
     for (std::size_t i=0;i<ducts.size();++i) {
         auto& duct=ducts[i];
@@ -647,6 +666,15 @@ void Renderer::Impl::buildObjects(const Snapshot& snapshot, const ViewSettings& 
         const float shift=exploded?(intake?0.12f:-0.065f):0;
         put(duct.mesh,scaleBox({0,shift,0},{1,1,1}),static_cast<int>(i)==view.pipe&&!showing?selection:mat,1,
             showing?1:0,duct.field);
+        if (duct.flapRadius>0 && !exterior && !showing) {
+            const Vec hinge=unit(cross(duct.flapDirection,{0,1,0}));
+            const Vec across=cross(hinge,duct.flapDirection);
+            const float angle=static_cast<float>(0.5*pi*std::lerp(snapshot.previous.intakeFlapClosure,
+                                                                  snapshot.state.intakeFlapClosure,fraction));
+            const Vec blade=duct.flapDirection*std::cos(angle)+across*std::sin(angle);
+            put(shaft,transform(duct.flapCenter+Vec{0,shift,0},hinge*duct.flapRadius,
+                               cross(hinge,blade)*0.003f,blade*duct.flapRadius),bronze);
+        }
     }
 }
 
@@ -746,7 +774,8 @@ void Renderer::rebuild(const Engine& engine) {
             const auto item=r.layout[role.number];
             const Vec axis{static_cast<float>(std::sin(item.bankAngle)),static_cast<float>(std::cos(item.bankAngle)),0};
             const float z=static_cast<float>(item.station);
-            a={sign*0.041f,height+0.043f,z};
+            const float inletX=r.cfg.intakePlenums()==2?throttleX(r.cfg,bank):sign*0.041f;
+            a={inletX,height+0.043f,z};
             d=axis*height+Vec{-sign*0.014f,0.012f,z};
             b=a+Vec{sign*l*0.32f,l*0.16f,0.014f};
             c=d+Vec{-sign*l*0.12f,l*0.18f,-0.007f};
@@ -762,12 +791,14 @@ void Renderer::rebuild(const Engine& engine) {
             c=d+Vec{sign*l*0.17f,-0.064f,0.018f+0.29f*(front-z)};
             break;
         }
-        case PipeRole::airbox:
-            a={0.29f,height+0.074f,front+0.055f+l*0.46f};
-            d={0,height+0.038f,front+0.073f};
-            b=a+Vec{0.018f,0,-l*0.32f};
-            c=d+Vec{0.008f,0,l*0.35f};
+        case PipeRole::airbox: {
+            const float side=r.cfg.intakeBranches()==2?sign:1.0f;
+            a={side*0.29f,height+0.074f,front+0.055f+l*0.46f};
+            d={throttleX(r.cfg,bank),height+0.038f,front+0.073f};
+            b=a+Vec{side*0.018f,0,-l*0.32f};
+            c=d+Vec{side*0.008f,0,l*0.35f};
             break;
+        }
         case PipeRole::tailpipe:
             a={sign*0.242f,-0.024f,rear-0.038f};
             b=a+Vec{sign*0.04f,-0.04f,-l*0.17f};
@@ -789,6 +820,11 @@ void Renderer::rebuild(const Engine& engine) {
         }
         Duct duct;
         duct.place=role;
+        if (role.role==PipeRole::intake && r.cfg.intakeFlapLoss>0) {
+            duct.flapCenter=bezier(a,b,c,d,0.92f);
+            duct.flapDirection=unit(bezier(a,b,c,d,0.94f)-bezier(a,b,c,d,0.90f));
+            duct.flapRadius=static_cast<float>(r.cfg.intakeDiameter*0.46);
+        }
         duct.mesh=r.mesh(tube(pipe,a,b,c,d));
         duct.data.resize(pipe.size());
         glGenTextures(1,&duct.field);

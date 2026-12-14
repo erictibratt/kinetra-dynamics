@@ -54,6 +54,11 @@ constexpr std::array fields{
     Field{"plenum_m3", &EngineConfig::plenumVolume},
     Field{"collector_m3", &EngineConfig::collectorVolume},
     Field{"throttle_diameter_m", &EngineConfig::throttleDiameter},
+    Field{"intake_layout", &EngineConfig::intakeLayout},
+    Field{"intake_flap_loss_coefficient", &EngineConfig::intakeFlapLoss},
+    Field{"intake_flap_open_rpm", &EngineConfig::intakeFlapOpenRpm},
+    Field{"intake_flap_open_pedal", &EngineConfig::intakeFlapOpenPedal},
+    Field{"intake_flap_response_s", &EngineConfig::intakeFlapResponse},
     Field{"tail_length_m", &EngineConfig::tailLength},
     Field{"tail_diameter_m", &EngineConfig::tailDiameter},
     Field{"airbox_length_m", &EngineConfig::airboxLength},
@@ -236,10 +241,19 @@ void EngineConfig::validate() const {
     range(airFilterLoss, 0, 15, "air filter loss");
     range(plenumVolume, 0.0002, 0.1, "plenum volume");
     range(collectorVolume, 0.0001, 0.1, "collector volume");
+    const bool twoBanks = std::find(banks.begin(),banks.end(),0)!=banks.end()
+                       && std::find(banks.begin(),banks.end(),1)!=banks.end();
+    if (intakeLayout!=0 && intakeLayout!=1 && intakeLayout!=2)
+        throw std::invalid_argument("intake layout must be 0 (single), 1 (dual shared), or 2 (dual split)");
+    if (intakePlenums()==2 && !twoBanks)
+        throw std::invalid_argument("split intake plenums require both cylinder banks");
+    range(intakeFlapLoss, 0, 20, "intake flap loss coefficient");
+    range(intakeFlapOpenRpm, 600, 16000, "intake flap fully open speed");
+    range(intakeFlapOpenPedal, 0.1, 1, "intake flap fully open pedal");
+    range(intakeFlapResponse, 0.005, 2, "intake flap response");
     if(crossover!=0&&crossover!=1&&crossover!=2)
         throw std::invalid_argument("exhaust crossover must be 0 (dual), 1 (H), or 2 (X)");
-    if(crossover!=0 && (std::find(banks.begin(),banks.end(),0)==banks.end()
-                     || std::find(banks.begin(),banks.end(),1)==banks.end()))
+    if(crossover!=0 && !twoBanks)
         throw std::invalid_argument("an exhaust crossover requires both cylinder banks");
     range(crossoverLength, 4*dx, 3, "crossover length");
     range(crossoverDiameter, 0.008, 0.15, "crossover diameter");

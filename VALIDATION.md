@@ -83,7 +83,7 @@ The nominal 7,750 RPM sweep bin increased from 263.17 to 263.88 kW. The measured
 
 The same procedure with the active map gave 287.78 and 288.47 kW during the 20 mm and 10 mm holds at 8,107.87 and 8,109.76 RPM. Cylinder 1 fresh charge increased from 428.82 to 429.67 mg, and residual charge decreased from 29.64 to 29.44 mg. The 7,750 RPM sweep bin rose from 285.14 to 286.38 kW. The finer mesh again made a much smaller difference than the remaining rated-power gap. Reproduce the active-map results with `python scripts/mesh_study.py --exe out/kinetra_cli.exe --threads 4 --output captures/mesh-study-vvt`.
 
-## Cam timing sensitivity
+## Cam timing sensitivity with the single-inlet calibration
 
 The following trial configurations shifted the opening and closing event of one cam together. Valve lift, opening duration and the 20 mm network were held fixed. The operating protocol was the 7.6 s full-load sweep.
 
@@ -107,3 +107,23 @@ The eight-second sweep with the active map reached 24 crank degrees of intake re
 | 7,800.3 | Shaft power, kW | 286.0 | 309 | −7.4% |
 
 Reproduce the 50 RPM bins with `python scripts/dyno_report.py captures/vvt-audio/full-load.csv --out captures/vvt-audio/full-load-dyno-50rpm --bin-rpm 50` after generating the recording matrix. The phasing regression checks config save and load, separate signed intake and exhaust response to increasing speed and pedal, and their decay to base timing when the pedal is released. The scalar, AVX2 and CUDA paths passed the actuator checks. The fixed-step serial and multiworker state comparison also passed.
+
+## Intake topology and charge-motion flaps
+
+`python scripts/intake_study.py --exe out/kinetra_cli.exe --threads 4 --output captures/intake-layout/release/constant` reproduces the constant-property comparison. Add `--thermal` and use a separate output directory for the temperature-dependent option. The eight-second sweeps use nominal 20 mm cells and identical runner, exhaust, cam and combustion settings. The equal-area experiments divide both original diameters by √2 to preserve combined throat and duct areas. The 69 mm branches use 75 mm ducts and the low-load flap map. The flap reaches its open position at rated load.
+
+| Constant-property layout | Torque at 4,500 RPM, N·m | Torque at 6,000 RPM, N·m | Power near 7,800 RPM, kW | Hold power, kW | Hold fresh charge, mg |
+|---|---:|---:|---:|---:|---:|
+| Single reference | 448.4 | 410.4 | 285.84 | 287.76 | 428.8 |
+| Twin shared, equal area | 451.2 | 407.4 | 286.76 | 287.64 | 428.7 |
+| Twin split, equal area | 439.7 | 401.3 | 274.58 | 277.55 | 393.2 |
+| Twin shared, 69 mm | 449.6 | 409.6 | 289.24 | 292.75 | 434.4 |
+| Twin split, 69 mm | 438.7 | 405.5 | 285.44 | 286.78 | 418.9 |
+
+Torque and rated power columns use transient 50 RPM bins. The final two columns average 6.8–7.6 s, where the single and shared 69 mm runs held 8,108 and 8,123 RPM. The new shared layout gained 3.40 kW around rated speed and 4.99 kW during the hold. Expanding the rated bin to 100 and 200 RPM changed the gain to 2.81 and 5.21 kW, respectively. Rated output in the shared preset remains 6.4% below Audi's 309 kW. An exploratory sweep before bypass-area normalization gave 294.54 kW in the 50 RPM bin. The final bypass model normalizes low-load area to the 79 mm single-throttle reference, and the final values above use that release. [Audi rated output](https://www.ausmotive.com/downloads/Audi/R8-tech-data.pdf).
+
+The split 69 mm layout produced 8.03 kPa RMS pressure difference across the banks during the constant-property hold. Its inlet-flow correlation was −0.992. Equal-area splitting raised the pressure difference to 12.36 kPa RMS. The shared model has one pressure state and symmetric inlet flows. These runs show sensitivity to the unresolved acoustic connection inside the reference assembly. With temperature-dependent gas properties, rated-bin power went from 208.49 kW for the single layout to 213.00 kW for the shared 69 mm layout and 207.78 kW for the split 69 mm layout. The thermally perfect option still needs separate calibration. A 0.6 s compatibility check against the previous release gave identical single-inlet PCM and matching numeric values in all 2,401 shared trace rows.
+
+The new reference preset averaged 825 RPM in the automated warm-idle test. At 30% pedal the 3,000 ± 50 RPM transient window averaged 0.824 flap closure, 486 mg of trapped fresh charge in cylinder 1 and 461 N·m. The same setup with the flap open reached 490 mg and 467 N·m in that window. Both spent the final part of the sweep near 3,750 RPM and 387 N·m with the flap effectively open. These simulator results measure the effect of the port restriction at the specified pedal, with operating point controlled by the virtual dynamometer.
+
+Tests check dual-layout and flap configuration round trips, committed plenum routing at each runner, net inflow at both mouths, actuator closure and reopening, and stereo symmetry. In the split cranking check, peak bank pressure differences were 4.13 kPa on the CPU and 4.12 kPa on CUDA. The shared check produced equal pressure in both branches. The 0.23 s constant-property shared and thermally perfect split tests closed the mass and energy ledgers within 1.2e-16 kg and 4.1e-11 J in the CUDA-enabled build.

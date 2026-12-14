@@ -50,7 +50,8 @@ struct AudioFrames {
 
 class Acoustics {
 public:
-    explicit Acoustics(int sampleRate = 48000, double listenerDistance = 1.65, double listenerOffset = 0);
+    explicit Acoustics(int sampleRate = 48000, double listenerDistance = 1.65, double listenerOffset = 0,
+                       bool twinIntake = false);
     // Sample intervals must not exceed 1 / 30000 s.
     AudioFrames update(const EngineState& state, AudioMix layers = {});
     [[nodiscard]] int rate() const { return sampleRate_; }
@@ -63,19 +64,20 @@ private:
     struct Path { double delay{}, gain{}; };
     static constexpr int firLength = 47;
     static constexpr int delayLength = 4096;
-    AudioFrame sample(const std::array<double, 4>& values, const std::array<double, 3>& speed, AudioMix layers);
+    AudioFrame sample(const std::array<double, 5>& values, const std::array<double, 4>& speed, AudioMix layers);
     int sampleRate_{}, oversampleRate_{};
+    bool twinIntake_{};
     std::uint64_t tick_{};
     std::uint32_t noiseSeed_{0x4bad7159};
     int writeDelay_{}, writeFir_{};
     double previousTime_{}, seatImpulse_{}, previousForce_{}, mechanicalDc_{}, fade_{};
-    std::array<double, 3> previousFlow_{}, radiation_{}, turbulence_{}, previousSpeed_{};
-    std::array<double, 4> previousSignal_{};
+    std::array<double, 4> previousFlow_{}, radiation_{}, turbulence_{}, previousSpeed_{};
+    std::array<double, 5> previousSignal_{};
     std::array<double, 2> dc_{};
     std::array<double, 4> gain_{};
     std::array<Mode, 5> modes_{};
-    std::array<std::array<Path, 4>, 2> direct_{}, ground_{};
-    std::array<std::array<float, delayLength>, 4> delays_{};
+    std::array<std::array<Path, 5>, 2> direct_{}, ground_{};
+    std::array<std::array<float, delayLength>, 5> delays_{};
     std::array<AudioFrame, firLength> fir_{};
     std::array<double, firLength> taps_{};
 };

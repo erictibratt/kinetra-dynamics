@@ -55,6 +55,15 @@ void mechanics(const std::filesystem::path& file) {
     try { (void)parseConfig("{\"gas_model\":0.5}"); }
     catch (const std::invalid_argument&) { invalidGas = true; }
     check(invalidGas, "invalid gas model rejected");
+    thermal.intakeLayout = 2;
+    thermal.intakeFlapLoss = 3;
+    const auto dual = parseConfig(configJson(thermal));
+    check(dual.intakeBranches()==2 && dual.intakePlenums()==2 && dual.intakeFlapLoss==3,
+          "intake network configuration round trip");
+    bool invalidLayout = false;
+    try { (void)parseConfig("{\"intake_layout\":1.5}"); }
+    catch (const std::invalid_argument&) { invalidLayout = true; }
+    check(invalidLayout && parseConfig("{}").intakeBranches()==1,"legacy and invalid intake layouts");
     const auto four = loadConfig(file.parent_path() / "inline4.json");
     check(four.banks.size() == 4 && geometry(four)[2].firingAngle == pi, "inline-four configuration");
     metric("V8 displacement m3", cfg.displacement());
@@ -486,6 +495,70 @@ void thermalEngine(EngineConfig cfg,bool cuda) {
           "thermal coupled runner reconstruction at nearly pure gas states");
 }
 
+void dualIntake(EngineConfig cfg, bool split, bool cuda) {
+    cfg.intakeLayout = split ? 2 : 1;
+    cfg.intakeFlapLoss = 4;
+    cfg.intakeFlapResponse = 0.015;
+    cfg.throttleDiameter = 0.068;
+    Engine engine(cfg);
+    if (cuda) engine.setCuda(true);
+    else engine.setThreadCount(3);
+    const auto initial = engine.inventory();
+    int mouths = 0;
+    for (const auto& loc : engine.locations())
+        if (loc.role==PipeRole::airbox) ++mouths;
+    check(mouths==2,"two separate intake ducts");
+    double difference = 0, inflow[2]{};
+    while (engine.state().time<0.14) {
+        const auto previous = engine.state().plenumPressure;
+        const double dt = engine.step({0.04,0,true,true,{}});
+        const auto& state = engine.state();
+        difference = std::max(difference,std::abs(state.plenumPressure[0]-state.plenumPressure[1]));
+        for (int i=0; i<2; ++i) inflow[i]-=dt*state.inletFlow[i];
+        check(state.intakeFlow==state.inletFlow[0]+state.inletFlow[1],"summed intake volume velocity");
+        if (previous[0]>0) {
+            for (std::size_t p=0; p<engine.pipes().size(); ++p) {
+                const auto& location=engine.locations()[p];
+                if (location.role!=PipeRole::intake) continue;
+                const auto bank=engine.layout()[location.number].bank;
+                check(engine.pipes()[p].left.reservoir.p==previous[split?bank:0],"runner uses its committed plenum");
+            }
+        }
+    }
+    check(split?difference>50:difference==0,"split pressure pulses and shared plenum pressure");
+    check(engine.state().intakeFlapClosure>0.97,"charge-motion flap closes at low load");
+    while (engine.state().time<0.23) {
+        const double dt = engine.step({1,0,true,true,{}});
+        for (int i=0; i<2; ++i) inflow[i]-=dt*engine.state().inletFlow[i];
+    }
+    check(inflow[0]>0 && inflow[1]>0,"both intake mouths draw net air through startup and throttle opening");
+    check(engine.state().intakeFlapClosure<0.01,"charge-motion flap opens at high pedal");
+    engine.refreshFields();
+    balance(engine,initial);
+    metric(split?"split intake peak bank pressure delta Pa":"shared intake peak bank pressure delta Pa",difference);
+}
+
+void stereoIntake() {
+    auto left=std::make_unique<Acoustics>(48000,1.65,0,true);
+    auto right=std::make_unique<Acoustics>(48000,1.65,0,true);
+    const AudioMix intakeOnly{false,true,false,false};
+    EngineState a,b;
+    double peak=0,stereo=0;
+    for (int i=1; i<=1800; ++i) {
+        a.time=b.time=i/60000.0;
+        a.inletFlow[0]=b.inletFlow[1]=0.005*std::sin(2*pi*470*a.time);
+        const auto l=left->update(a,intakeOnly), r=right->update(b,intakeOnly);
+        check(l.count==r.count,"dual inlet sample clock");
+        for (int j=0; j<l.count; ++j) {
+            const auto x=l.values[j], y=r.values[j];
+            check(std::abs(x.left-y.right)<1e-7 && std::abs(x.right-y.left)<1e-7,"intake stereo mirror");
+            peak=std::max(peak,double(std::abs(x.left)));
+            stereo=std::max(stereo,double(std::abs(x.left-x.right)));
+        }
+    }
+    check(peak>0.001 && stereo>0.0001,"audible independent intake radiation and path delay");
+}
+
 void engineOperations(EngineConfig cfg,bool cuda) {
     cfg.crossover=cuda?2:0;
     Engine engine(cfg);
@@ -493,7 +566,7 @@ void engineOperations(EngineConfig cfg,bool cuda) {
     else engine.setThreadCount(3);
     const auto before=engine.inventory();
     double peakPressure=0;
-    auto acoustics=std::make_unique<Acoustics>();
+    auto acoustics=std::make_unique<Acoustics>(48000,1.65,0,cfg.intakeBranches()==2);
     std::uint64_t outputFrames{};
     double audioPeak=0;
     auto run=[&](double duration,Control input) {
@@ -524,6 +597,8 @@ void engineOperations(EngineConfig cfg,bool cuda) {
         cudaPipe(53,true);
         cudaPipe(149,true);
         thermalEngine(cfg,true);
+        cfg.gasModel=1;
+        dualIntake(cfg,true,true);
         Pipe parallel(1,400,1,{1,0,1,1});
         for(int i=200;i<400;++i) parallel.set(i,{0.125,0,0.1,0});
         CudaNetwork device({&parallel,1});
@@ -572,6 +647,9 @@ void engineOperations(EngineConfig cfg,bool cuda) {
         crossover.step({0.2,0,true,true,{}},std::min(duration-crossover.state().time,1.0/30000));
     balance(crossover,inventory);
     thermalEngine(cfg,false);
+    dualIntake(cfg,false,false);
+    cfg.gasModel=1;
+    dualIntake(cfg,true,false);
 }
 
 } // namespace
@@ -588,6 +666,7 @@ int main(int argc, char** argv) {
             sod();
             acoustics();
             thermalGas();
+            stereoIntake();
             geometryFlow();
             expansion();
             preparedStepLimit();

@@ -18,6 +18,7 @@ struct ValveTiming {
 };
 
 struct EngineConfig {
+    static constexpr double referenceThrottleDiameter = 0.079;
     double bore = 0.0845, stroke = 0.0928, rod = 0.154, compression = 12.5;
     double bankAngle = 90, cylinderSpacing = 0.092;
     std::vector<int> firingOrder{1, 5, 4, 8, 6, 3, 7, 2};
@@ -35,7 +36,9 @@ struct EngineConfig {
     double gasModel = 0;
     double dx = 0.020, intakeRunner = 0.31, intakeDiameter = 0.043;
     double exhaustRunner = 0.48, exhaustDiameter = 0.039;
-    double plenumVolume = 0.0040, collectorVolume = 0.0011, throttleDiameter = 0.079;
+    double plenumVolume = 0.0040, collectorVolume = 0.0011, throttleDiameter = referenceThrottleDiameter;
+    double intakeLayout = 0;
+    double intakeFlapLoss = 0, intakeFlapOpenRpm = 3300, intakeFlapOpenPedal = 0.42, intakeFlapResponse = 0.09;
     double tailLength = 1.24, tailDiameter = 0.062, airboxLength = 0.44, airboxDiameter = 0.083;
     double mufflerLength = 0.26, mufflerDiameter = 0.108, exhaustFriction = 0.024;
     double catalyticLoss = 0.30, resonatorLength = 0.14, resonatorDiameter = 0.024;
@@ -44,6 +47,8 @@ struct EngineConfig {
 
     [[nodiscard]] double pistonArea() const;
     [[nodiscard]] double displacement() const;
+    [[nodiscard]] int intakeBranches() const { return intakeLayout == 0 ? 1 : 2; }
+    [[nodiscard]] int intakePlenums() const { return intakeLayout == 2 ? 2 : 1; }
     void validate() const;
 };
 
