@@ -96,6 +96,25 @@ The twin intake advanced 0.93–0.94 simulated seconds per requested wall second
 
 The four-worker headless intake-only eight-second sweeps achieved 1.022× real time for the single inlet, 0.958× for the twin reference with constant properties and 0.725× for the same twin setup with temperature-dependent properties. All three used the CLI trace and WAV export at 48 kHz.
 
+## Twin-inlet real-time check and long-duration runs
+
+These runs used the installed CUDA-enabled release (MSVC 19.44, AVX2, constant gas properties, four CPU workers) with the final shared playback module. The shell wall time includes process startup and the single 256-frame default audio block uses six prepared buffers (32 ms device queue). Headless 8-second CLI runs were repeated three times each without trace or WAV output to show session variance; the desktop captures are single runs.
+
+| Run | Simulated seconds | Wall seconds | Throughput | Last reported FPS | Starved audio blocks |
+|---|---:|---:|---:|---:|---:|
+| Headless CLI full load, twin 400 cells, 3 runs | 8.000 | 8.85 / 8.99 / 8.85 | 0.904 / 0.890 / 0.904× | — | Offline |
+| Headless CLI full load, single 378 cells, 3 runs | 8.000 | 8.32 / 8.43 / 8.22 | 0.961 / 0.949 / 0.973× | — | Offline |
+| Headless CLI full load, twin with WAV only | 8.000 | 8.33 | 0.961× | — | Offline |
+| Headless CLI full load, twin with WAV + CSV trace | 8.000 | 9.52 | 0.840× | — | Offline |
+| Desktop full load, 30 s | 26.337 | 31.29 | 0.842× | 60.4 | 1,957 |
+| Desktop full load, 60 s | 52.606 | 60.35 | 0.872× | 56.2 | 4,065 |
+| Desktop full load, 120 s | 105.376 | 120.71 | 0.873× | 64.2 | 7,913 |
+| Desktop warm start/idle, 30 s | 30.021 | 31.27 | 0.960× | 61.9 | 0 |
+
+The idle run reached 854 RPM with a full ring after startup and no starved blocks. The full-load runs reached about 8,124 RPM and starved the playback ring as soon as the simulation fell below the 48 kHz device clock; the device queue itself never drained. The three twin runs executed about 766,000 steps each with a 10.44 µs mean step, zero retries and zero first-order fallbacks; the three single runs executed about 765,000 steps each with a 10.46 µs mean step. The extra 22 intake cells in twin mode account for roughly 5–6% of wall time, and repeat variance is of the same order; the earlier single-pair 0.840×/0.976× difference was amplified by trace output and session noise. Single runs with WAV only measured 8.20 s (0.976×). The desktop 60- and 120-second profiles measured 38.74/10.998/5.29 s and 77.36/22.61/10.35 s in CFD/coupling/thermodynamics, about 92% of wall time inside the engine worker. Rendering FPS remained around 60 while physics ran at 0.87–0.90×, illustrating why render rate is not a simulation-throughput measure.
+
+Process memory was sampled every 3 s. Over the 60-second run, private bytes held 136.4–136.6 MiB, working set 73.7–74.0 MiB and handles 402–404. Over the 120-second run, working set held 74.5–77.9 MiB and handles 410–442; private bytes stayed at 137.4 MiB until about 27 s, stepped once to about 425 MiB, and returned to 390 MiB at 102 s without further growth. The earlier standalone-pipe sanity run at 1,000 cells and 96 steps measured 30.36 M CPU cell updates/s, within session-to-session variation of the stored sweep. [Audio throughput measurements](AUDIO_QUALITY.md#throughput-and-software-underruns).
+
 ## Reproduction
 
 `scripts/benchmark.ps1 -Cuda` records the standalone pipe matrix, warm-idle and full-load headless runs, and desktop CPU/CUDA runs. The audio latency display reports queued frames divided by 48 kHz. Actual acoustic latency through the system driver and output hardware requires a loopback measurement. GPU timings use elapsed OpenGL queries. CPU render submission and frame rate are separate metrics.

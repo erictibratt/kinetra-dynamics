@@ -1,7 +1,7 @@
 #pragma once
 
 #include "desktop_view.hpp"
-#include "kinetra/audio.hpp"
+#include "win_audio.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -9,8 +9,6 @@
 #include <thread>
 
 namespace kinetra::desktop {
-
-using AudioQueue = AudioRing<16384>;
 
 enum class Script { none, start, fullLoad };
 
@@ -65,22 +63,6 @@ private:
     Published published_;
     std::condition_variable cv_;
     std::jthread worker_;
-};
-
-struct AudioDevice { unsigned id; std::wstring name; };
-
-[[nodiscard]] std::vector<AudioDevice> audioDevices();
-
-class WavePlayer {
-public:
-    WavePlayer(AudioQueue& source, unsigned device, int blockFrames);
-    ~WavePlayer();
-    [[nodiscard]] std::uint64_t underruns() const;
-    [[nodiscard]] double latencyMs() const;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace kinetra::desktop

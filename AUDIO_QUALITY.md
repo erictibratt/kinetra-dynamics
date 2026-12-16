@@ -32,9 +32,36 @@ Ange Yaghi's reference uses delay, filtering, convolution and externally supplie
 
 The Procedural Engine Sounds Dataset provides labelled speed and torque tracks for testing analysis tools on resynthesized audio. A separate public garage dataset contains measured idle and light-acceleration audio across vehicles. Physical validation still needs recordings of the stock 4.2-litre R8 with comparable speed, torque and microphone geometry. [Procedural Engine Sounds Dataset](https://rdoerfler.github.io/procedural-engine-sounds-page/), [measured garage recordings](https://zenodo.org/records/18777405).
 
-The four-worker CPU reported zero software underruns during a 60-second full-load desktop capture with the active cam map. The corresponding queue estimate was 56.5 ms at capture. Measuring acoustic latency through the Windows mixer, device and speakers requires loopback instrumentation. The coupled CUDA path still underruns on this small engine.
+The four-worker CPU reported zero software underruns during the earlier 60-second single-inlet full-load desktop capture with the active cam map. The corresponding queue estimate was 56.5 ms at capture. The current twin-inlet reference runs below the real-time output rate under the same scenario and does report starved blocks; see [throughput and software underruns](AUDIO_QUALITY.md#throughput-and-software-underruns). The coupled CUDA path still underruns on this small engine.
 
 Remaining acoustic work includes measured structural modes and impulse responses, outlet directivity beyond a compact radiator, a tighter source-domain aliasing validation and human listening to the matched pairs. At low simulation speeds playback is muted while recording retains the engine's physical timebase. Recording playback remains independent of workbench frame rates.
+
+## Playback latency
+
+`kinetra_latency` sends quiet 36 ms chirps through the same PCM ring and WaveOut player used by the desktop. It timestamps each marker at queue insertion using the Windows performance counter. The capture code identifies the exact render endpoint from the WaveOut device ID and reads the native WASAPI mix format. It matches each chirp at the capture sample rate and computes latency from the first matching sample's packet timestamp plus its offset in that packet. The search covers 0–600 ms after each marker and requires a normalized correlation of at least 0.70. Unreliable timestamps and discontinuous packets split the search into separate spans. The report retains individual marker delays, correlation, ring depth and capture and playback error counters. [Endpoint ID mapping](https://learn.microsoft.com/en-us/windows/win32/coreaudio/endpoint-id-strings), [WASAPI loopback](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording), [capture clock](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer).
+
+```powershell
+./out/kinetra_latency.exe --devices
+./out/kinetra_latency.exe --block 512 --queue 1920 --trials 12
+```
+
+The default test measures from Kinetra's playback ring to the Windows render loopback point. On a virtual endpoint the measured path can end before a downstream mixer or transducer. For a wired measurement, connect the selected output to a line input, identify both device numbers with `--devices`, and pass `--device` and `--input`. This mode uses the timestamped input stream, including its capture delay. Measuring the acoustic route requires a microphone placed at a known distance and the same explicit input option. The command retains the signal in memory during the measurement and saves no recording. The device test measures playback transport using injected chirps. Engine integration, acoustic rendering and the simulated source-to-listener propagation run upstream of the measurement point.
+
+Measured on the target host through the default output (WaveOut device 0) and its WASAPI render loopback at 96 kHz, eight channels, with 48 kHz stereo playback. Each row used 12 trials. Latency runs from ring insertion to the loopback point and therefore includes the ring frames ahead of the marker as well as the device queue. `buffers` is `playbackBufferCount(block)`. The ring is kept topped up by a 1 ms helper thread, not by the engine, so the shallow-ring row isolates buffer starvation.
+
+| Block frames | Buffers | Target ring frames | Detected | Median ms (min–max) | Starved blocks | Device queue drains |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 6 | 1,920 | 12/12 | 62.0 (53.3–67.2) | 0 | 0 |
+| 512 | 3 | 960 | 11/12 | 38.9 (31.2–54.5) | 300 | 0 |
+| 512 | 3 | 1,920 | 12/12 | 63.2 (56.7–77.6) | 0 | 0 |
+| 512 | 3 | 2,880 | 12/12 | 85.8 (75.4–95.9) | 0 | 0 |
+| 1,024 | 3 | 1,920 | 12/12 | 88.7 (80.5–106.8) | 0 | 0 |
+
+A 32 ms device queue (three 512-frame buffers) plus a 40 ms ring measured about 63 ms median in this configuration; the 960-frame ring lost frames because its refill thread cannot keep a 32 ms device queue fed, and the 1,024-frame block buys a 64 ms device queue at a cost of about 25 ms. Matching correlation was 1.000 for most trials; the starved 960-frame ring produced lower correlations and one missed marker. The 60 ms median agrees with the desktop queue estimate (about 56 ms with a full 40 ms ring), and the difference is the pre-roll and loopback timestamp path.
+
+### Throughput and software underruns
+
+The player reports starved blocks separately from device-queue drains. At constant properties the earlier single-inlet reference advanced 8 simulated seconds in 8.20 wall seconds in the headless CLI (0.976×) and reported zero underruns in the 60-second single-inlet desktop capture at 0.997×. On the current build, three headless 8-second twin-inlet runs took 8.85, 8.99 and 8.85 wall seconds (0.890–0.904×), while three single-inlet runs took 8.32, 8.43 and 8.22 seconds (0.949–0.973×); adding WAV or CSV output shifts individual runs by several percent. Desktop full-load captures with the twin-inlet reference advanced 52.606 simulated seconds in 60.35 wall seconds (0.872×) and 105.376 in 120.71 (0.873×). Those two desktop runs reported 4,065 and 7,913 starved blocks of 256 frames, with zero device-queue drains. A 30-second warm-idle capture advanced 30.02 simulated seconds in 31.3 wall seconds including startup and reported zero starved blocks. The zero-underrun acceptance condition therefore holds only while steady-state simulated time keeps pace with the 48 kHz output clock; the twin-inlet full-load operating point currently does not. The playback path correctly exposes the deficit instead of hiding it, and the performance gap remains an M6/M9 open item.
 
 ## Held-load comparison with Engine Simulator
 

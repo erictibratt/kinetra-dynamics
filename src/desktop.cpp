@@ -849,6 +849,7 @@ void Application::finishSmoke() {
            <<"\nthermodynamics_s="<<frame.profile.cylinderSeconds<<"\ncfd_s="<<frame.profile.pipeSeconds
            <<"\naudio_latency_ms="<<(player_?player_->latencyMs():-1)
            <<"\naudio_underrun_blocks="<<(player_?player_->underruns():0)
+           <<"\naudio_device_queue_drains="<<(player_?player_->queueDrains():0)
            <<"\nerror="<<output_.error<<"\naudio_error="<<std::filesystem::path(error_).string()<<'\n';
         if(output_.cuda) out<<"cuda_upload_s="<<frame.profile.cudaUploadSeconds
                             <<"\ncuda_compute_s="<<frame.profile.cudaComputeSeconds

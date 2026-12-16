@@ -29,7 +29,7 @@ if ($ToolchainRoot) {
     $sdkBin = Join-Path $kit "bin/$version/x64"
     $cmakeTools = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake'
     $env:Path = "$native/bin/Hostx64/x64;$sdkBin;$cmakeTools/CMake/bin;$cmakeTools/Ninja;$env:Path"
-    $env:INCLUDE = "$native/include;$kit/Include/$version/ucrt;$kit/Include/$version/shared;$kit/Include/$version/um"
+    $env:INCLUDE = "$native/include;$kit/Include/$version/ucrt;$kit/Include/$version/shared;$kit/Include/$version/um;$kit/Include/$version/winrt"
     $env:LIB = "$native/lib/x64;$kit/Lib/$version/ucrt/x64;$kit/Lib/$version/um/x64"
     $env:VCToolsInstallDir = "$native/"
     $env:VSCMD_VER = '17.14.0'

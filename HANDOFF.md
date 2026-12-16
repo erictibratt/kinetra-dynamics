@@ -1,0 +1,127 @@
+# Handoff
+
+Last updated: 2026-12-16 (continuation session after Codex ran out of credits on 2026-12-14).
+Read `AGENTS.md`, `PROJECT_PLAN.md`, `PROGRESS.md`, `NEXT_STEPS.md` and the relevant reports before changing a subsystem. This file records the state at handoff, not a second source of truth for physics results.
+
+## Current state
+
+The project is a working native Windows engine test bench at the M9 review stage. The last committed checkpoint is the `Add Windows playback latency probe and long-run audio diagnostics` commit on top of `c3a62a9`, which contains all of the items below. The earlier session's work was left uncommitted at `c3a62a9`; this session verified it, re-ran the measurements with the final build, documented the results, added this file and committed the checkpoint.
+
+The items carried over from the earlier session are:
+
+- `src/win_audio.hpp`, `src/win_audio.cpp`: WaveOut playback moved out of `desktop_runtime.cpp` into a static library shared with the new command. Device queue is sized by `playbackBufferCount` to hold at least 32 ms (6 buffers at 256 frames, 3 at 512 and 1024). Adds a separate `queueDrains()` counter for intervals where the whole device queue ran dry. Starved frame blocks remain reported by `underruns()`.
+- `include/kinetra/audio_probe.hpp`: analytic chirp plus normalized cross-correlation search, used by the unit test and the Windows tool.
+- `src/win_audio_latency.cpp`: `kinetra_latency` command. Maps a WaveOut device ID to its Windows endpoint with `DRV_QUERYFUNCTIONINSTANCEID(SIZE)`, captures the endpoint mix format through timestamped WASAPI render loopback (or an explicit `--input` endpoint), inserts chirps into the same `AudioRing`/`WavePlayer` path as the desktop, and reports per-trial latency, correlation, ring depth, capture discontinuities, timestamp errors, starved blocks and device queue drains.
+- `tests/validation.cpp`: `playbackLatencyProbe` resamples a 48 kHz marker to 44.1 kHz, inverts and attenuates it, mixes it into interference and checks exact recovery, correlation > 0.97, rejection of interference alone and rejection of out-of-window searches.
+- `CMakeLists.txt`, `scripts/build.ps1` (adds the Windows SDK `winrt` include directory used by the C++/WinRT headers pulled in by the WASAPI tool), `README.md`, `ARCHITECTURE.md`, `AUDIO_QUALITY.md`, `VALIDATION.md`.
+
+This session additionally changed:
+
+- `src/win_audio_latency.cpp`: `--devices` now prints UTF-8 instead of using `std::wcout`, so non-ASCII device names survive piping/redirection.
+- `AUDIO_QUALITY.md`: measured latency matrix, throughput/underrun section.
+- `BENCHMARKS.md`: twin-inlet real-time check and 30/60/120 s runs, memory samples.
+- `VALIDATION.md`: playback latency test results; moved the intake-topology flap paragraphs back above `Held-speed acoustics` where they belong.
+- `PROGRESS.md`, `NEXT_STEPS.md`: updated findings and priorities.
+
+## Build and test status (verified this session)
+
+Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on the default `PATH`.
+
+```powershell
+./scripts/build.ps1 -Test -Install -ToolchainRoot '../Fluid Sim 3D/.tools'
+./scripts/build.ps1 -Cuda -Test -Install -ToolchainRoot '../Fluid Sim 3D/.tools'
+```
+
+- CPU build: 2/2 tests pass (`validation` 0.47 s, `engine_operations` 7.54 s).
+- CUDA build (arch 86): 4/4 tests pass (`validation` 0.50 s, `engine_operations` 7.33 s, `cuda_parity` 0.22 s, `cuda_engine_conservation` 10.43 s).
+- `out/` currently contains the CUDA-enabled release installed by the second command.
+- Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
+
+No solver, config, mechanics, audio DSP or rendering code was changed this session. The existing physics and audio regression results in `VALIDATION.md`/`AUDIO_QUALITY.md` remain the reference.
+
+## Measured playback latency (target host, final build)
+
+Command: `out/kinetra_latency.exe --block N --queue Q --trials 12`. Default output was WaveOut device 0 (`SteelSeries Sonar - Gaming`), WASAPI render loopback at 96 kHz, 8 channels; playback 48 kHz stereo. Latency runs from ring insertion to the loopback point and includes ring frames ahead of the marker plus device buffers. Raw logs are in ignored `captures/audio-latency/final/`.
+
+| Block | Buffers | Ring | Detected | Median ms (min–max) | Starved blocks | Queue drains |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 6 | 1,920 | 12/12 | 62.0 (53.3–67.2) | 0 | 0 |
+| 512 | 3 | 960 | 11/12 | 38.9 (31.2–54.5) | 300 | 0 |
+| 512 | 3 | 1,920 | 12/12 | 63.2 (56.7–77.6) | 0 | 0 |
+| 512 | 3 | 2,880 | 12/12 | 85.8 (75.4–95.9) | 0 | 0 |
+| 1024 | 3 | 1,920 | 12/12 | 88.7 (80.5–106.8) | 0 | 0 |
+
+The tool reproduces the earlier captures (512/1920 was 58.9 ms median on 12/14). Correlation was 1.000 on most trials; only the starved 960-frame ring had lower correlations and one missed marker. `--input` (wired/acoustic loopback) has **not** been exercised with a real loopback; only the render-loopback path is verified.
+
+## Throughput finding (important)
+
+Audio frames follow simulated time (`Acoustics::update` and `Bench::run`), while the WaveOut device consumes at 48 kHz real time. Therefore `Bench::run` starves the playback ring whenever steady-state simulated throughput is below 1.0×. This was previously masked in the reported 60 s capture (single-inlet preset, 59.85 simulated s in 60 s, zero software underruns).
+
+With the installed CUDA-enabled release, constant gas properties and four CPU workers:
+
+| Workload | Result |
+|---|---|
+| Headless CLI full load, twin-inlet reference (400 cells), 8 s, no trace/WAV | 3 runs: 8.85 / 8.99 / 8.85 s wall = 0.890–0.904×; ~10.44 µs mean step; 0 retries / 0 first-order |
+| Headless CLI full load, single-inlet preset (378 cells), 8 s, no trace/WAV | 3 runs: 8.32 / 8.43 / 8.22 s wall = 0.949–0.973×; ~10.46 µs mean step |
+| Headless CLI full load, twin, WAV only | 8.33 s = 0.961× |
+| Headless CLI full load, twin, WAV + CSV trace | 9.52 s = 0.840× |
+| Desktop full load, 4 workers, 30 s | 26.337 simulated s, 1,957 starved blocks of 256 frames |
+| Desktop full load, 4 workers, 60 s | 52.606 simulated s in 60.35 s = 0.872×; 4,065 starved blocks; 0 device queue drains |
+| Desktop full load, 4 workers, 120 s | 105.376 simulated s in 120.71 s = 0.873×; 7,913 starved blocks; 0 device queue drains |
+| Desktop warm start/idle, 30 s | 30.021 simulated s in 31.27 s = 0.960× including startup; 0 starved blocks; 854 RPM |
+
+Rendering stayed around 56–64 FPS in every desktop run, which is why FPS must not be used as a throughput metric. The desktop profile for the 120 s run shows 77.36 s CFD, 22.61 s coupling and 10.35 s thermodynamics, about 92% of wall time inside the engine worker. Session variance in the 8 s CLI runs is several percent (WAV/trace output and background load move individual runs), so use the 60/120 s steady desktop numbers as the reliable figure: ~0.87×. The twin-inlet topology costs roughly 5–6% over the single-inlet preset, mostly the extra 22 cells; there is no evidence of a twin-specific computational bug.
+
+Memory sampling every 3 s (PowerShell `PrivateMemorySize64`, `WorkingSet64`, `HandleCount`):
+
+- 60 s run: private 136.4–136.6 MiB, working set 73.7–74.0 MiB, handles 402–404.
+- 120 s run: working set 74.5–77.9 MiB, handles 410–442, private stayed 137.4 MiB until ~27 s, stepped once to ~425 MiB, then 390 MiB at 102 s with no further growth. The previous session's 120 s capture (`captures/audio-latency/cpu-long-memory.csv`, older binary) was flat near 202 MiB. Cause of the one-time step is unknown; repeat with heap/ETW tooling if it matters.
+
+Sanity check: `out/kinetra_bench.exe --cells 1000 --steps 96` measured 30.36 M CPU cell updates/s (0.546× real-time factor on that isolated fixed-18µs workload), versus 24.38 M in the stored 256-step sweep; treat as normal session variance.
+
+## Known issues and open work
+
+1. **M9 performance target not met.** Twin-inlet full-load throughput is about 0.87× on the desktop and the 2× headroom target is far away. Highest-value next step: identify a reproducible steady-hold microbenchmark, then optimise the CFD loop (about 65% of wall) and coupling (about 20%). SoA storage, reducing per-pipe boundary overhead on short pipes, or conservative multi-rate coupling are candidates. Preserve scalar parity and validated tolerances.
+2. **Audio underruns at full load.** Consequence of (1). Do not hide it with time-stretching or by dropping physics; either get throughput above 1.0× or explicitly document any fallback.
+3. **CUDA coupled path too slow** for real-time audio at this engine size (small networks pay per-step WDDM sync). Isolated graph-batched pipe benchmark is fast and matches CPU. Compute Sanitizer fails to initialise the WDDM debugger interface on this host, so GPU sync/leak verification remains open.
+4. **M6 acceptance still missing:** physical Audi 4.2 recording with synchronized RPM/torque and documented microphone geometry, human listening evaluation of the matched Engine Simulator pairs, and a real wired/acoustic loopback measurement. `kinetra_latency --input` is untested.
+5. **M7 calibration:** constant-property reference produces ~289 kW vs Audi's 309 kW at rated speed (about −6%); the temperature-dependent option produces ~213 kW and needs separate calibration. Twin-shared vs split intake results are documented; inter-bank acoustic communication in the real intake is unverified.
+6. **Renderer portability:** desktop is Win32/WGL only (OpenGL 4.6, MSAA, PBR, shadow map). Non-Windows builds are core/CLI only.
+7. **Non-obvious code paths to know before editing:**
+   - `Bench::run` (`src/desktop_runtime.cpp`) drives simulation target time from wall time (`target=min(engine.time+0.046,target+wall+lead)`), caps the ring at 2000 frames while producing, and fills `idleRingFrames` (40 ms) of silence/tone when not producing. Changing `playbackBufferCount` or the ring cap changes measured latency and starvation behaviour.
+   - `src/win_audio_latency.cpp` resolves endpoint IDs with `DRV_QUERYFUNCTIONINSTANCEID` on the WaveOut ID and requires `winrt` SDK headers (hence the `scripts/build.ps1` INCLUDE change). `endpointId` is used for both render and input endpoints.
+   - `docs` and code comments are the authority for tolerances; `captures/` and `out/` are git-ignored and not committed.
+
+## Remaining task order (suggested)
+
+1. Commit the verified latency work and this handoff if the working tree is still dirty.
+2. Investigate and reduce twin-inlet full-load cost; target ≥1.0× first, then 2× headroom. Re-run `scripts/benchmark.ps1 -Cuda`, `scripts/mesh_study.py`, and the 60/120 s desktop captures to confirm no numerical regression.
+3. Add a physical loopback run for `kinetra_latency --input` and record the result in `AUDIO_QUALITY.md`.
+4. Wired/acoustic latency, long-session heap check, CUDA sanitizer when a working debugger interface is available.
+5. Calibration work (M7): high-speed breathing, combustion and heat transfer; thermal-property calibration across idle/part/full load; measured R8 data if obtainable.
+6. Final M9 review and reports.
+
+## Useful commands
+
+```powershell
+# Build and test (toolchain not on PATH here)
+./scripts/build.ps1 -Cuda -Test -Install -ToolchainRoot '../Fluid Sim 3D/.tools'
+
+# Latency matrix (needs an audio output endpoint)
+./out/kinetra_latency.exe --devices
+./out/kinetra_latency.exe --block 512 --queue 1920 --trials 12
+
+# Headless throughput comparison
+./out/kinetra_cli.exe --scenario full-load --threads 4 --seconds 8
+./out/kinetra_cli.exe --config configs/v8-single-intake.json --scenario full-load --threads 4 --seconds 8
+
+# Desktop capture (replace 120 with duration; --threads 4 default is 4 but pass explicitly)
+./out/kinetra.exe --capture captures/x.bmp --log captures/x.txt --seconds 120 --threads 4 --scenario full-load
+
+# Existing benchmark/audio scripts
+./scripts/benchmark.ps1 -Cuda
+python scripts/record_scenarios.py --exe out/kinetra_cli.exe --threads 4 --output captures/audio
+python scripts/mesh_study.py --exe out/kinetra_cli.exe --threads 4
+```
+
+Persistent docs to update when continuing: `PROGRESS.md`, `NEXT_STEPS.md`, `ARCHITECTURE.md`, `BENCHMARKS.md`, `VALIDATION.md`, `AUDIO_QUALITY.md`, this file. Commit stable checkpoints; keep `build/`, `out/`, `captures/` out of git.

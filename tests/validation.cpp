@@ -1,5 +1,6 @@
 #include "kinetra/config.hpp"
 #include "kinetra/audio.hpp"
+#include "kinetra/audio_probe.hpp"
 #include "kinetra/pipe.hpp"
 #include "kinetra/scenario.hpp"
 #ifdef KINETRA_HAS_CUDA
@@ -24,6 +25,27 @@ void check(bool pass, const char* message) {
 
 void metric(const char* label, double value) {
     std::cout << label << " = " << std::setprecision(9) << value << '\n';
+}
+
+void playbackLatencyProbe() {
+    constexpr int sourceRate = 48000, captureRate = 44100;
+    const auto source = playbackProbe(sourceRate);
+    const auto reference = playbackProbe(captureRate);
+    constexpr std::size_t offset = 1837;
+    std::vector<float> capture(offset + reference.size() + 1200);
+    for (std::size_t i = 0; i < capture.size(); ++i)
+        capture[i] = static_cast<float>(0.0007 * std::sin(i * 0.19));
+    check(!findPlaybackProbe(capture, reference, 0, capture.size(), 5), "accepted an unrelated tone as a latency probe");
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        const double pos = static_cast<double>(i) * sourceRate / captureRate;
+        const auto first = static_cast<std::size_t>(pos);
+        const auto next = std::min(first + 1, source.size() - 1);
+        capture[offset + i] -= 0.23f * static_cast<float>(std::lerp(source[first], source[next], pos - first));
+    }
+    const auto result = findPlaybackProbe(capture, reference, 0, capture.size(), 5);
+    check(result && result->sample == offset && result->correlation > 0.97,
+          "failed to recover a delayed and resampled playback probe");
+    check(!findPlaybackProbe(capture, reference, 0, 100, 5), "latency search returned a marker outside its window");
 }
 
 void dynoHold() {
@@ -686,6 +708,7 @@ int main(int argc, char** argv) {
         } else {
             mechanics(argv[1]);
             dynoHold();
+            playbackLatencyProbe();
             sod();
             acoustics();
             thermalGas();
