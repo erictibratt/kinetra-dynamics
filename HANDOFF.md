@@ -1,11 +1,11 @@
 # Handoff
 
-Last updated: 2026-12-16 (continuation session after Codex ran out of credits on 2026-12-14).
+Last updated: 2026-12-17.
 Read `AGENTS.md`, `PROJECT_PLAN.md`, `PROGRESS.md`, `NEXT_STEPS.md` and the relevant reports before changing a subsystem. This file records the state at handoff, not a second source of truth for physics results.
 
 ## Current state
 
-The project is a working native Windows engine test bench at the M9 review stage. The last committed checkpoint is the `Add Windows playback latency probe and long-run audio diagnostics` commit on top of `c3a62a9`, which contains all of the items below. The earlier session's work was left uncommitted at `c3a62a9`; this session verified it, re-ran the measurements with the final build, documented the results, added this file and committed the checkpoint.
+The project is a working native Windows engine test bench at the M9 review stage. The previous committed checkpoints are `Add Windows playback latency probe and long-run audio diagnostics` on top of `c3a62a9` and `Keep validated CFD optimizations and hybrid-core worker defaults` (`65d9885`). On top of `65d9885`, this session replaced the exhaust acoustic chain while preserving physics parity; see "Exhaust acoustic chain upgrade (2026-12-17)" below.
 
 The items carried over from the earlier session are:
 
@@ -37,7 +37,29 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - `out/` currently contains the CUDA-enabled release installed by the second command.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
-No solver, config, mechanics, audio DSP or rendering code was changed this session. The existing physics and audio regression results in `VALIDATION.md`/`AUDIO_QUALITY.md` remain the reference.
+## Exhaust acoustic chain upgrade (2026-12-17)
+
+Changed files on top of `65d9885`: `include/kinetra/audio.hpp`, `include/kinetra/engine.hpp`, `include/kinetra/pipe.hpp`, `src/audio.cpp`, `src/cli.cpp`, `src/desktop.cpp`, `src/desktop_runtime.cpp`, `src/desktop_runtime.hpp`, `src/engine.cpp`, `tests/validation.cpp`, plus documentation. Physics code changes are limited to publishing per-cylinder runner acoustic state (`exhaustRunnerPressure`, `exhaustRunnerDynamic`, `cylinderBank`, `cylinderCount`, runner/tail lengths) from the accepted staged CFD port and exposing `Pipe::stagedAt`; the CLI trace against the saved opt1 baseline is byte-identical.
+
+What changed acoustically:
+
+- `EngineState`/`Engine::stage` expose per-cylinder exhaust runner gauge pressure and dynamic pressure from the staged CFD state. `stagedPort` supports the CPU staged pipe and CUDA staged report.
+- Exhaust default source is now per-cylinder runner pressure/dynamic using the Engine Simulator form `attenuation^3 * 1600 * ((p - p_atm) + 0.1 * dynamic)`, scaled by `1 / (cylinderCount * (runnerLength + tailLength)^2)`. Tailpipe boundary-flow differentiation remains available with `--source tailpipe`.
+- Exhaust conditioning: 47-tap 2x anti-alias FIR/decimation (existing signal path), 1900 Hz fourth-order Butterworth input low-pass, 10-sample jitter filter (10 kHz fourth-order noise filter, scale 0.6), 10 Hz DC blocker, 1% derivative / 99% air-noise mix with 2000 Hz fourth-order multiplicative noise, zero-latency partitioned FFT convolver (block 128 at 48 kHz, 256 at 96 kHz), calibrated deterministic 0.18 s procedural modal IR (23 damped modes 88-11,500 Hz plus early burst), runtime WAV IR loader with resampling/trimming/validation/normalization, post-leveler order-tracking notches at 0.5 and 1.0 shaft orders (complex 2 Hz baseband low-pass), bank path asymmetry 0.45 ms / 0.86 gain, 0.45x-rate fourth-order output low-pass, peak leveler (target 0.30, clamp 1e-9..8), soft limiter.
+- Added `--ir FILE.wav` and `--source runner|tailpipe` to CLI and desktop; `Bench` accepts IR path and exhaust source. Runtime IR assets remain external and out of Git.
+- Added `audioChain` validation test covering partitioned convolution against direct convolution (1.49e-7 relative max error), procedural determinism, IR load/restore/rejection (including 44.1 kHz resampling), 48/96 kHz output, and runner/tailpipe source selection.
+
+Measured results on this host:
+
+- CPU build 2/2 tests pass (`validation` ~0.6-0.7 s, `engine_operations` ~7.5-9.5 s). CUDA build (arch 86) 4/4 tests pass (`cuda_parity` 0.24 s, `cuda_engine_conservation` 11.85 s).
+- CLI trace parity versus the saved opt1 baseline: byte-identical `3,305,464`-byte CSV for `--scenario start --seconds 2 --threads 4`.
+- New default procedural IR at 4,000 RPM (`--pedal 0.55`, window 5.75-7.75 s) against GM LS reference raw capture: mean RPM +0.14, mean brake +2.48 N m; level-matched bands: 80-250 Hz -2.0 dB, 250-1,000 Hz +0.2 dB, 1-4 kHz -1.3 dB, 4-10 kHz +0.6 dB, 10-20 kHz +1.0 dB (20-80 Hz metric +5.9 dB is contaminated by finite-window leakage from the strong 100 Hz 1.5-order line; 0.5/1.0 order lines are -9.5/+2.2 dB relative to reference); crest 7.16 dB vs 6.75 dB; cycle CV 0.0073 vs 0.0068; no clipped frames.
+- At 2,500 RPM (`--pedal 0.18`, window 5.75-7.75 s): mean RPM +0.08, mean brake +1.41 N m; bands 80-250 -0.4, 250-1,000 +0.2, 1-4 kHz +6.3, 4-10 kHz -0.6, 10-20 +0.2 dB; 6.5 order -5.8 dB below reference and 8.0 order +8.8 dB. The 1-4 kHz low-RPM brightness is the main known tonal residual.
+- Audio CPU cost at held 4,000/2,500 RPM is about 0.066 s per simulated second (`audio_s` 0.53 s for 8 simulated s), with no per-update heap allocations; new order notches and FIR/convolution add only a small share of the engine load.
+
+Known open audio items: no human listening evaluation yet; 2,500 RPM 1-4 kHz brightness and weak 6.5 order; the 12-scenario PCM/48-96 kHz residual matrices in `AUDIO_QUALITY.md` predate the new chain and still need regeneration; physical Audi 4.2 recording/IR calibration and wired loopback remain unavailable. External Engine Simulator IR files under ignored `build/` are only for local A/B testing and must not be committed.
+
+The existing numerical physics, CUDA parity, throughput and latency results in `VALIDATION.md`, `BENCHMARKS.md` and `AUDIO_QUALITY.md` remain applicable unless a section says it was measured on the previous acoustic chain.
 
 ## Measured playback latency (target host, final build)
 

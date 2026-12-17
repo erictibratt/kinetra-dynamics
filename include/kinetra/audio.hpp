@@ -3,14 +3,41 @@
 #include "kinetra/engine.hpp"
 
 #include <atomic>
+#include <cmath>
+#include <complex>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <vector>
 
 namespace kinetra {
 
 struct AudioFrame { float left{}, right{}; };
 struct AudioMix { bool exhaust{true}, intake{true}, mechanical{true}, turbulence{true}; };
+
+enum class ExhaustSource { runner, tailpipe };
+
+// Zero-latency partitioned FFT convolution. The first block of the impulse
+// response is applied directly sample by sample; later partitions are
+// accumulated in the frequency domain for future output blocks.
+class PartitionedConvolver {
+public:
+    void configure(std::vector<float> impulse, int blockSize);
+    void reset();
+    [[nodiscard]] float process(float input);
+    [[nodiscard]] int blockSize() const { return block_; }
+    [[nodiscard]] bool configured() const { return block_ > 0 && fftSize_ > 0; }
+
+private:
+    void fft(std::vector<std::complex<float>>& data, bool inverse) const;
+    int block_{}, fftSize_{}, partitions_{}, slots_{}, blockIndex_{}, sampleIndex_{};
+    int historyPos_{};
+    bool needsTail_{};
+    std::vector<float> direct_, previousBlock_, currentBlock_, history_, tailBlock_;
+    std::vector<int> bitReverse_;
+    std::vector<std::complex<float>> twiddle_, spectra_, accumulators_, work_;
+};
 
 template <std::size_t Capacity>
 class AudioRing {
@@ -55,6 +82,13 @@ public:
     // Sample intervals must not exceed 1 / 30000 s.
     AudioFrames update(const EngineState& state, AudioMix layers = {});
     [[nodiscard]] int rate() const { return sampleRate_; }
+    void setExhaustSource(ExhaustSource source) { exhaustSource_ = source; }
+    [[nodiscard]] ExhaustSource exhaustSource() const { return exhaustSource_; }
+    // Loads a mono or stereo PCM/float WAV impulse response, resamples it to
+    // the output rate, trims trailing silence and peak-normalizes it.
+    void loadImpulseResponse(const std::filesystem::path& path);
+    // Restores the deterministic procedural exhaust/cabin impulse response.
+    void useProceduralImpulseResponse();
 
 private:
     struct Mode {
@@ -62,15 +96,47 @@ private:
         double update(double forcing);
     };
     struct Path { double delay{}, gain{}; };
+    struct Butterworth4 {
+        double a1{}, a2{}, a3{}, a4{}, gain{};
+        double x1{}, x2{}, x3{}, x4{}, y1{}, y2{}, y3{}, y4{};
+        void setCutoff(double cutoff, double rate);
+        double process(double x);
+    };
+    struct OrderNotch {
+        double re{}, im{}, alpha{};
+        void setBandwidth(double bandwidth, double rate) {
+            alpha = 1.0 - std::exp(-2.0 * pi * bandwidth / rate);
+        }
+        double process(double x, double carrier, double carrierSin) {
+            re += (x * carrier - re) * alpha;
+            im += (-x * carrierSin - im) * alpha;
+            return x - 2.0 * (re * carrier - im * carrierSin);
+        }
+    };
+    struct ExhaustChannel {
+        std::array<float, 4096> staticDelay{};
+        std::array<float, 4096> spatialDelay{};
+        std::array<float, 10> jitterHistory{};
+        std::array<float, 47> fir{};
+        PartitionedConvolver convolver;
+        Butterworth4 inputLowpass{}, jitterNoiseFilter{}, airNoiseFilter{};
+        int staticWrite{}, spatialWrite{}, jitterWrite{};
+        double dc{}, previousInput{}, airNoise{}, jitterNoise{};
+        std::uint32_t seed{};
+    };
     static constexpr int firLength = 47;
     static constexpr int delayLength = 4096;
+    static constexpr int outputDelayLength = 4096;
     AudioFrame sample(const std::array<double, 5>& values, const std::array<double, 4>& speed, AudioMix layers);
+    void applyImpulseResponse(std::vector<float> impulse);
+    void buildProceduralImpulseResponse();
     int sampleRate_{}, oversampleRate_{};
     bool twinIntake_{};
+    ExhaustSource exhaustSource_{ExhaustSource::runner};
     std::uint64_t tick_{};
     std::uint32_t noiseSeed_{0x4bad7159};
     int writeDelay_{}, writeFir_{};
-    double previousTime_{}, seatImpulse_{}, previousForce_{}, mechanicalDc_{}, fade_{};
+    double previousTime_{}, previousAngle_{}, seatImpulse_{}, previousForce_{}, mechanicalDc_{}, fade_{};
     std::array<double, 4> previousFlow_{}, radiation_{}, turbulence_{}, previousSpeed_{};
     std::array<double, 5> previousSignal_{};
     std::array<double, 2> dc_{};
@@ -80,6 +146,14 @@ private:
     std::array<std::array<float, delayLength>, 5> delays_{};
     std::array<AudioFrame, firLength> fir_{};
     std::array<double, firLength> taps_{};
+    std::array<ExhaustChannel, 2> exhaust_{};
+    std::array<std::array<Path, 2>, 2> exhaustDirect_{}, exhaustGround_{};
+    std::array<double, 2> bankDelaySeconds_{0.0, 0.00045}, bankGain_{1.0, 0.86};
+    std::array<double, 2> previousBankRaw_{}, bankRaw_{}, previousBankFlow_{}, tailpipeRadiation_{};
+    std::array<double, 2> exhaustDelaySamples_{};
+    std::array<std::array<OrderNotch, 2>, 2> exhaustNotch_{};
+    double exhaustLevelPeak_{}, exhaustLevelGain_{};
+    std::array<Butterworth4, 2> outputLowpass_{};
 };
 
 [[nodiscard]] std::int16_t pcm16(float sample);

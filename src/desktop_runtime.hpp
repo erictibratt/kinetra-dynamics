@@ -44,7 +44,8 @@ struct Published {
 
 class Bench {
 public:
-    Bench(EngineConfig cfg, AudioQueue& queue);
+    Bench(EngineConfig cfg, AudioQueue& queue, std::filesystem::path impulseResponse = {},
+          ExhaustSource exhaustSource = ExhaustSource::runner);
     ~Bench();
     void submit(RuntimeControl controls);
     void reset(EngineConfig cfg);
@@ -55,6 +56,8 @@ public:
 private:
     void run(std::stop_token stop, EngineConfig config);
     AudioQueue& audio_;
+    std::filesystem::path impulseResponse_;
+    ExhaustSource exhaustSource_;
     mutable std::mutex mutex_;
     RuntimeControl control_;
     std::optional<EngineConfig> configuration_;

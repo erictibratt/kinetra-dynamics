@@ -603,6 +603,159 @@ void stereoIntake() {
     check(peak>0.001 && stereo>0.0001,"audible independent intake radiation and path delay");
 }
 
+void audioChain() {
+    {
+        constexpr int block = 32, impulseLength = 300, inputLength = 600;
+        std::vector<float> impulse(impulseLength), input(inputLength);
+        for (int i = 0; i < impulseLength; ++i)
+            impulse[i] = static_cast<float>(std::sin(0.31 * i) * std::exp(-i / 95.0)
+                                           + 0.4 * std::cos(0.83 * i) * std::exp(-i / 40.0));
+        for (int i = 0; i < inputLength; ++i)
+            input[i] = static_cast<float>(std::sin(0.07 * i) + 0.5 * std::cos(0.23 * i));
+        PartitionedConvolver convolver;
+        convolver.configure(impulse, block);
+        double error = 0, reference = 1e-12;
+        for (int n = 0; n < inputLength; ++n) {
+            const float got = convolver.process(input[n]);
+            double expected = 0;
+            for (int j = 0; j <= n && j < impulseLength; ++j)
+                expected += static_cast<double>(impulse[j]) * input[n - j];
+            error = std::max(error, std::abs(got - expected));
+            reference = std::max(reference, std::abs(expected));
+        }
+        metric("partitioned convolver maximum relative error", error / reference);
+        check(error / reference < 2e-4, "partitioned convolution matches direct convolution");
+    }
+    auto run = [](Acoustics& acoustics) {
+        std::vector<AudioFrame> frames;
+        EngineState state;
+        state.cylinderCount = 8;
+        state.exhaustRunnerLength = 0.34;
+        state.exhaustTailLength = 1.24;
+        for (int i = 0; i < 8; ++i) state.cylinderBank[i] = i < 4 ? 0 : 1;
+        const AudioMix exhaustOnly{true, false, false, false};
+        constexpr double rate = 60000, omega = 4000 * 2 * pi / 60;
+        for (int step = 1; step <= 2400; ++step) {
+            state.time = step / rate;
+            state.omega = omega;
+            state.angle = std::fmod(step * omega / rate, cycle);
+            for (int i = 0; i < 8; ++i) {
+                double local = std::fmod(state.angle - i * pi / 2 + cycle, cycle);
+                const double pulse = local < 0.8 ? std::sin(pi * local / 0.8) : 0.0;
+                state.exhaustRunnerPressure[i] = 8000 * pulse - 1500;
+                state.exhaustRunnerDynamic[i] = 200 * pulse;
+            }
+            state.exhaustFlow[0] = 0.02 * std::sin(4 * state.angle) + 0.01 * std::sin(state.angle);
+            state.exhaustFlow[1] = 0.02 * std::sin(4 * state.angle + 0.7) + 0.01 * std::sin(state.angle + 0.7);
+            state.mechanicalForce = 400 * std::sin(3 * state.angle);
+            state.valveSeatVelocity = step % 120 == 0 ? 0.02 : 0;
+            const auto result = acoustics.update(state, exhaustOnly);
+            for (int i = 0; i < result.count; ++i) frames.push_back(result.values[i]);
+        }
+        return frames;
+    };
+    auto a = std::make_unique<Acoustics>(48000, 1.65, 0, false);
+    auto b = std::make_unique<Acoustics>(48000, 1.65, 0, false);
+    const auto base = run(*a);
+    const auto repeat = run(*b);
+    check(!base.empty() && base.size() == repeat.size(), "audio frame count");
+    for (std::size_t i = 0; i < base.size(); ++i)
+        check(base[i].left == repeat[i].left && base[i].right == repeat[i].right,
+              "audio procedural determinism");
+    const auto temporary = std::filesystem::current_path();
+    const auto impulsePath = temporary / "kinetra-test-impulse.wav";
+    const auto resampledPath = temporary / "kinetra-test-impulse-44k.wav";
+    const auto silentPath = temporary / "kinetra-test-silent.wav";
+    const auto invalidPath = temporary / "kinetra-test-invalid.wav";
+    try {
+        {
+            WavWriter writer(impulsePath, 48000);
+            writer.append({0.7f, -0.5f});
+            writer.append({-0.2f, 0.4f});
+            for (int i = 1; i < 120; ++i) {
+                const float value = static_cast<float>(0.3 * std::exp(-i / 30.0) * std::sin(0.2 * i));
+                writer.append({value, -value});
+            }
+            writer.finish();
+        }
+        {
+            WavWriter writer(resampledPath, 44100);
+            writer.append({0.6f, 0.6f});
+            for (int i = 1; i < 80; ++i) {
+                const float value = static_cast<float>(0.2 * std::exp(-i / 25.0) * std::cos(0.4 * i));
+                writer.append({value, value});
+            }
+            writer.finish();
+        }
+        {
+            WavWriter writer(silentPath, 48000);
+            for (int i = 0; i < 32; ++i) writer.append({0.f, 0.f});
+            writer.finish();
+        }
+        {
+            std::ofstream invalid(invalidPath, std::ios::binary);
+            invalid << "not a wave file";
+        }
+        auto loaded = std::make_unique<Acoustics>(48000, 1.65, 0, false);
+        loaded->loadImpulseResponse(impulsePath);
+        const auto transformed = run(*loaded);
+        check(transformed.size() == base.size(), "loaded impulse frame count");
+        bool differs = false, finite = true;
+        double peak = 0;
+        for (std::size_t i = 0; i < transformed.size(); ++i) {
+            differs |= transformed[i].left != base[i].left || transformed[i].right != base[i].right;
+            finite &= std::isfinite(transformed[i].left) && std::isfinite(transformed[i].right);
+            peak = std::max({peak, double(std::abs(transformed[i].left)), double(std::abs(transformed[i].right))});
+        }
+        check(differs && finite && peak > 0.01 && peak < 1.0, "loaded impulse response output");
+        auto restored = std::make_unique<Acoustics>(48000, 1.65, 0, false);
+        restored->loadImpulseResponse(resampledPath);
+        restored->useProceduralImpulseResponse();
+        const auto restoredFrames = run(*restored);
+        check(restoredFrames.size() == base.size(), "restored impulse frame count");
+        for (std::size_t i = 0; i < base.size(); ++i)
+            check(restoredFrames[i].left == base[i].left && restoredFrames[i].right == base[i].right,
+                  "procedural impulse response restoration");
+        bool silentRejected = false, invalidRejected = false;
+        try { loaded->loadImpulseResponse(silentPath); } catch (const std::runtime_error&) { silentRejected = true; }
+        try { loaded->loadImpulseResponse(invalidPath); } catch (const std::runtime_error&) { invalidRejected = true; }
+        check(silentRejected && invalidRejected, "impulse response rejection");
+    } catch (...) {
+        std::filesystem::remove(impulsePath);
+        std::filesystem::remove(resampledPath);
+        std::filesystem::remove(silentPath);
+        std::filesystem::remove(invalidPath);
+        throw;
+    }
+    std::filesystem::remove(impulsePath);
+    std::filesystem::remove(resampledPath);
+    std::filesystem::remove(silentPath);
+    std::filesystem::remove(invalidPath);
+    auto highRate = std::make_unique<Acoustics>(96000, 1.65, 0, false);
+    const auto highFrames = run(*highRate);
+    check(!highFrames.empty() && std::abs(static_cast<long long>(highFrames.size())
+                                         - 2 * static_cast<long long>(base.size())) <= 2,
+          "96 kHz audio frame count");
+    for (const auto& frame : highFrames)
+        check(std::isfinite(frame.left) && std::isfinite(frame.right)
+              && std::abs(frame.left) < 1.0f && std::abs(frame.right) < 1.0f,
+              "96 kHz audio output");
+    auto tailpipe = std::make_unique<Acoustics>(48000, 1.65, 0, false);
+    tailpipe->setExhaustSource(ExhaustSource::tailpipe);
+    check(tailpipe->exhaustSource() == ExhaustSource::tailpipe, "exhaust source selection");
+    const auto tailFrames = run(*tailpipe);
+    check(tailFrames.size() == base.size(), "tailpipe frame count");
+    bool tailDiffers = false;
+    double tailPeak = 0;
+    for (std::size_t i = 0; i < tailFrames.size(); ++i) {
+        tailDiffers |= tailFrames[i].left != base[i].left || tailFrames[i].right != base[i].right;
+        tailPeak = std::max({tailPeak, double(std::abs(tailFrames[i].left)),
+                             double(std::abs(tailFrames[i].right))});
+    }
+    metric("tailpipe source peak", tailPeak);
+    check(tailDiffers && tailPeak > 0.01, "tailpipe exhaust source output");
+}
+
 void engineOperations(EngineConfig cfg,bool cuda) {
     cfg.crossover=cuda?2:0;
     Engine engine(cfg);
@@ -713,6 +866,7 @@ int main(int argc, char** argv) {
             acoustics();
             thermalGas();
             stereoIntake();
+            audioChain();
             geometryFlow();
             expansion();
             preparedStepLimit();

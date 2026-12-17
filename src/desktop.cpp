@@ -196,11 +196,12 @@ enum class Action {
 struct Hit { RECT where; Action action; };
 
 struct Options {
-    std::filesystem::path config, capture, log;
+    std::filesystem::path config, capture, log, ir;
     double seconds{5};
     bool cuda{};
     unsigned threads{0}; // 0 selects defaultWorkerCount() during init.
     Script script{Script::start};
+    ExhaustSource source{ExhaustSource::runner};
 };
 
 class Application {
@@ -318,7 +319,7 @@ void Application::init() {
     const Engine reference(config_);
     renderer_->rebuild(reference);
     pipes_=reference.locations();
-    bench_=std::make_unique<Bench>(config_,audio_);
+    bench_=std::make_unique<Bench>(config_,audio_,options_.ir,options_.source);
     devices_=audioDevices();
     outputDevice();
     rpmCeiling_=std::ceil(config_.limitRpm/1000)*1000;
@@ -975,6 +976,13 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
             if(option==L"--config") options.config=argv[++i];
             else if(option==L"--capture") options.capture=argv[++i];
             else if(option==L"--log") options.log=argv[++i];
+            else if(option==L"--ir") options.ir=argv[++i];
+            else if(option==L"--source") {
+                const std::wstring source=argv[++i];
+                if(source==L"runner") options.source=kinetra::ExhaustSource::runner;
+                else if(source==L"tailpipe") options.source=kinetra::ExhaustSource::tailpipe;
+                else throw std::invalid_argument("expected runner or tailpipe exhaust source");
+            }
             else if(option==L"--seconds") options.seconds=std::clamp(std::stod(argv[++i]),0.5,120.0);
             else if(option==L"--backend") {
                 const std::wstring backend=argv[++i];

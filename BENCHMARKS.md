@@ -118,3 +118,14 @@ Process memory was sampled every 3 s. Over the 60-second run, private bytes held
 ## Reproduction
 
 `scripts/benchmark.ps1 -Cuda` records the standalone pipe matrix, warm-idle and full-load headless runs, and desktop CPU/CUDA runs. The audio latency display reports queued frames divided by 48 kHz. Actual acoustic latency through the system driver and output hardware requires a loopback measurement. GPU timings use elapsed OpenGL queries. CPU render submission and frame rate are separate metrics.
+
+## Exhaust acoustic chain cost (2026-12-17)
+
+The new exhaust chain (per-cylinder runner source, conditioning, partitioned FFT convolution, procedural modal IR, order-tracking notches and leveler) was measured inside the held-speed CLI runs on this host with 10 threads, 48 kHz stereo exhaust-only PCM, WAV export and CSV trace:
+
+| Operating point | Simulated s | Wall s | RTF | audio_s | audio_s per simulated s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4,000 RPM dyno hold (pedal 0.55) | 8 | 8.05 | 0.994 | 0.531 | 0.066 |
+| 2,500 RPM dyno hold (pedal 0.18) | 8 | 7.13 | 1.123 | 0.528 | 0.066 |
+
+The earlier 0.87-0.90x twin-inlet steady throughput measurements in this document were taken before the acoustic change and include session-to-session variation; the audio chain adds only about 0.07 s of CPU per simulated second and does not change physics timesteps or parity. Run performance captures sequentially with no other audio/build workload active.

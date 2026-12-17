@@ -301,6 +301,10 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     cylinders_.resize(layout_.size());
     nextCylinders_.resize(layout_.size());
     runners_.resize(layout_.size());
+    state_.cylinderCount = static_cast<int>(layout_.size());
+    state_.exhaustRunnerLength = config_.exhaustRunner;
+    state_.exhaustTailLength = config_.tailLength;
+    for (std::size_t i = 0; i < layout_.size(); ++i) state_.cylinderBank[i] = layout_[i].bank;
     const double plenumVolume = config_.plenumVolume / config_.intakePlenums();
     for (int i=0; i<config_.intakePlenums(); ++i)
         plenums_[i] = {conservative(ambient,variable)*plenumVolume,plenumVolume};
@@ -412,6 +416,17 @@ Primitive Engine::port(int pipe,bool left) const {
 #endif
     const auto& tube=pipes_[pipe];
     return tube.at(left?0:tube.size()-1);
+}
+
+Primitive Engine::stagedPort(int pipe,bool left) const {
+#ifdef KINETRA_HAS_CUDA
+    if(device_) {
+        const auto& report=device_->stagedReport(static_cast<std::size_t>(pipe));
+        return left?report.left:report.right;
+    }
+#endif
+    const auto& tube=pipes_[pipe];
+    return tube.stagedAt(left?0:tube.size()-1);
 }
 
 Gas Engine::flux(int pipe,bool left) const {
@@ -633,6 +648,20 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         auto& cyl = nextCylinders_[i];
         const auto& intake = pipes_[runners_[i][0]];
         const auto& exhaust = pipes_[runners_[i][1]];
+        const auto runner = stagedPort(runners_[i][1], true);
+        double dynamic = 0;
+        if (runner.p > 0 && runner.rho > 0 && std::isfinite(runner.u)) {
+            const double gamma = runner.gamma(variable);
+            const double sound = runner.soundSpeed(variable);
+            if (sound > 0 && std::isfinite(sound)) {
+                const double mach = runner.u / sound;
+                const double stagnation = 1 + 0.5 * (gamma - 1) * mach * mach;
+                if (stagnation > 0 && std::isfinite(stagnation))
+                    dynamic = runner.p * (std::pow(stagnation, gamma / (gamma - 1)) - 1);
+            }
+        }
+        nextState_.exhaustRunnerPressure[i] = runner.p - atmosphere;
+        nextState_.exhaustRunnerDynamic[i] = dynamic;
         nextPlenums_[plenumCount==2?layout_[i].bank:0].gas += flux(runners_[i][0],true)*(-dt*intake.area(0));
         nextCollectors_[layout_[i].bank].gas += flux(runners_[i][1],false) * (dt * exhaust.area(exhaust.size()));
         auto incoming = flux(runners_[i][0],false) * (dt * intake.area(intake.size()));

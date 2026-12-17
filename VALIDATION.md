@@ -143,3 +143,15 @@ The default V8 held 2,500.082 and 4,000.144 mean RPM over 5.75–7.75 s at 0.18 
 The platform-independent marker test resamples a 48 kHz chirp to 44.1 kHz, inverts and attenuates it, and mixes it into a low-level interfering tone at a known offset. Detection must recover the exact 44.1 kHz sample with normalized correlation above 0.97. The test also rejects the interference alone and a search window that excludes the marker. [Windows measurement procedure](AUDIO_QUALITY.md#playback-latency).
 
 Both the CPU-only and CUDA-enabled CTest suites passed this test together with the existing validation and engine-operation cases. The Windows endpoint run through the default output measured a 63.2 ms median from ring insertion to the 96 kHz render loopback with 512-frame blocks and a 1,920-frame ring; the full matrix and its caveats are in [Audio quality](AUDIO_QUALITY.md#playback-latency). The same runs recorded the twin-inlet full-load throughput deficit: 0.87× simulated time on four workers with 4,065 starved 256-frame blocks in 60 s, versus zero starved blocks at warm idle. [Benchmarks](BENCHMARKS.md#twin-inlet-real-time-check-and-long-duration-runs).
+
+## Exhaust acoustic chain upgrade
+
+The exhaust chain replaced the old tailpipe boundary-flow default with per-cylinder CFD runner pressure/dynamic sources, Engine Simulator-style conditioning, partitioned FFT convolution, a calibrated deterministic procedural modal IR, runtime WAV IR loading, bank path asymmetry, crank-order 0.5/1.0 tracking notches and post-leveler soft limiting. Intake, mechanical and turbulence paths are unchanged.
+
+Measured on the final build (toolchain `../Fluid Sim 3D/.tools`):
+
+- CPU build: 2/2 CTest cases pass (`validation` 0.68 s, `engine_operations` 8.04 s); the only compiler warning is the pre-existing C4324 padding warning in `Engine::Dispatch::Group`.
+- CUDA build (arch 86): 4/4 CTest cases pass (`validation` 0.68 s, `engine_operations` 7.50 s, `cuda_parity` 0.24 s, `cuda_engine_conservation` 11.85 s).
+- CLI physics parity: `kinetra_cli --config configs/v8.json --scenario start --seconds 2 --threads 4 --trace` produced a CSV byte-identical to the saved pre-upgrade opt1 baseline (`3,305,464` bytes, SHA-256 match; same steps, RPM, pressure, energy and mass ledgers).
+- New `audioChain` validation test: partitioned FFT convolution matched direct convolution to a maximum relative error of `1.49e-7`; default procedural output was bit-identical across two instances; a valid WAV IR loaded, changed output, stayed finite and below full scale; loading a 44.1 kHz WAV and restoring the procedural IR reproduced the default output bit-for-bit; silent and non-WAV files were rejected; 96 kHz frame counts and output values were valid; and the tailpipe source differed from the runner source with nonzero finite output.
+- Synthetic 48/96 kHz and IR tests cover the new APIs; the old 48/96 kHz scenario residual measurements and 12-scenario matrices in `AUDIO_QUALITY.md` were recorded with the previous acoustic chain and were not regenerated for this checkpoint.

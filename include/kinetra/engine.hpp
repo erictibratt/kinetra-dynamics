@@ -37,6 +37,13 @@ struct EngineState {
     double intakeCamOffset{}, exhaustCamOffset{}; // Positive offsets retard valve events in crank radians.
     double exhaustFlow[2]{}, exhaustVelocity[2]{}, intakeFlow{}, intakeVelocity{};
     std::array<double,2> inletFlow{}, inletVelocity{}, plenumPressure{}; // Mouth flow is positive outwards.
+    // Per-cylinder exhaust runner acoustics, updated from the accepted CFD state.
+    // Pressure is gauge pressure relative to atmosphere; dynamic is stagnation minus static.
+    static constexpr int maxAcousticCylinders = 16;
+    std::array<double, maxAcousticCylinders> exhaustRunnerPressure{}, exhaustRunnerDynamic{};
+    std::array<int, maxAcousticCylinders> cylinderBank{};
+    int cylinderCount{};
+    double exhaustRunnerLength{0.48}, exhaustTailLength{1.24};
     double intakeFlapClosure{};
     double mechanicalForce{}, valveSeatVelocity{};
     bool limiter{};
@@ -96,6 +103,7 @@ private:
     int addPipe(PipeRole role, int number, double length, double diameter, Primitive initial);
     void commit();
     [[nodiscard]] Primitive port(int pipe,bool left) const;
+    [[nodiscard]] Primitive stagedPort(int pipe,bool left) const;
     [[nodiscard]] Gas flux(int pipe,bool left) const;
     EngineConfig config_;
     std::vector<CylinderGeometry> layout_;

@@ -57,7 +57,8 @@ Snapshot snapshot(const Engine& engine,const EngineState& previous,const Average
 
 } // namespace
 
-Bench::Bench(EngineConfig cfg,AudioQueue& queue) : audio_(queue) {
+Bench::Bench(EngineConfig cfg,AudioQueue& queue,std::filesystem::path impulseResponse,ExhaustSource exhaustSource)
+    : audio_(queue),impulseResponse_(std::move(impulseResponse)),exhaustSource_(exhaustSource) {
     worker_=std::jthread([this,config=std::move(cfg)](std::stop_token stop){run(stop,config);});
 }
 
@@ -108,7 +109,10 @@ void Bench::run(std::stop_token stop,EngineConfig config) {
     try {
         auto engine=std::make_unique<Engine>(std::move(config));
         const auto makeMixer = [&] {
-            return std::make_unique<Acoustics>(deviceRate,1.65,0,engine->config().intakeBranches()==2);
+            auto mixer=std::make_unique<Acoustics>(deviceRate,1.65,0,engine->config().intakeBranches()==2);
+            mixer->setExhaustSource(exhaustSource_);
+            if(!impulseResponse_.empty()) mixer->loadImpulseResponse(impulseResponse_);
+            return mixer;
         };
         auto mixer=makeMixer();
         std::unique_ptr<WavWriter> recording;

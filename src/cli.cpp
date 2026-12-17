@@ -86,12 +86,13 @@ void traceRow(std::ostream& out, const Engine& engine) {
 }
 
 int run(int argc, char** argv) {
-    std::filesystem::path configFile, wavFile, traceFile;
+    std::filesystem::path configFile, wavFile, traceFile, irFile;
     std::string_view name = "start";
     double seconds = 2.4, fixed = 0, listener = 1.65;
     int rate = 48000;
     unsigned threads = 1;
     bool acoustics = false, cuda = false;
+    ExhaustSource source = ExhaustSource::runner;
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
     for (int i = 1; i < argc; ++i) {
@@ -99,6 +100,7 @@ int run(int argc, char** argv) {
         if (key == "--help") {
             std::cout << "kinetra_cli [--config FILE] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
+                         "            [--ir FILE.wav] [--source runner|tailpipe]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
                          "            [--target-rpm RPM --pedal FRACTION] (dyno-hold)\n"
                          "Scenarios:";
@@ -118,6 +120,13 @@ int run(int argc, char** argv) {
         else if (key == "--seconds") seconds = number(value);
         else if (key == "--fixed-dt") fixed = number(value);
         else if (key == "--listener-distance") listener = number(value);
+        else if (key == "--ir") irFile = value;
+        else if (key == "--source") {
+            const std::string_view requested = value;
+            if (requested == "runner") source = ExhaustSource::runner;
+            else if (requested == "tailpipe") source = ExhaustSource::tailpipe;
+            else throw std::invalid_argument("expected runner or tailpipe exhaust source");
+        }
         else if (key == "--backend") {
             const std::string_view backend=value;
             if(backend!="cpu"&&backend!="cuda") throw std::invalid_argument("expected cpu or cuda backend");
@@ -160,7 +169,11 @@ int run(int argc, char** argv) {
     std::unique_ptr<Acoustics> mixer;
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
-    if (acoustics) mixer = std::make_unique<Acoustics>(rate,listener,0,cfg.intakeBranches()==2);
+    if (acoustics) {
+        mixer = std::make_unique<Acoustics>(rate,listener,0,cfg.intakeBranches()==2);
+        mixer->setExhaustSource(source);
+        if (!irFile.empty()) mixer->loadImpulseResponse(irFile);
+    }
     if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate);
     if (!traceFile.empty()) {
         trace.open(traceFile);

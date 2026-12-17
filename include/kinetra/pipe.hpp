@@ -80,6 +80,7 @@ public:
     void advance(double dt);
     [[nodiscard]] Gas integral() const;
     [[nodiscard]] Primitive at(int i) const { return primitive(state_[static_cast<std::size_t>(i)], variableGas_); }
+    [[nodiscard]] Primitive stagedAt(int i) const { return primitive(end_[static_cast<std::size_t>(i)], variableGas_); }
     [[nodiscard]] bool variableGas() const { return variableGas_; }
     [[nodiscard]] int size() const { return static_cast<int>(state_.size()); }
     [[nodiscard]] double dx() const { return dx_; }
