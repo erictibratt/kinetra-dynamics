@@ -188,3 +188,34 @@ Validation on the final release build (toolchain `../Fluid Sim 3D/.tools`):
 - Desktop scripted autopilot 45 s capture (`--threads 10 --capture ... --log ...`): 45.06 simulated s, one completed lap with best/last lap `34.6506 s`, final track position `s=204.3 m`, lateral `-2.24 m`, not off track, physics pacing `1.00×`, 62 FPS in the HUD, audio latency `147 ms`, zero starved blocks and zero device-queue drains. The 45 s capture exercised the launch, upshifts, braking zone and both corners of the oval.
 - Interactive control smoke tests via posted Windows key messages: holding W for 7 s accelerated the car to 108.8 km/h at 4861 RPM in 3rd gear (`physics_factor=0.9966`, zero starved audio blocks); holding W plus A produced `steer=-1` and an off-track departure with the low-grip HUD state (`physics_factor=0.9998`, zero starved blocks). Startup audio priming and the 120 ms simulation lead leave no startup underruns in these captures.
 - Not yet validated: human driving feel/audio listening in drive mode, measured tire/vehicle/driveline calibration, gamepad/other input devices, long-session drive memory, CUDA drive rendering at larger cell counts, and JSON track/vehicle presets.
+
+## Complete 3D car simulator baseline
+
+The drive layer was upgraded from the provisional planar RWD model and GDI top-down app to a 14-DOF 3D vehicle with AWD driveline and an OpenGL 3D app (`CAR_SIM_PLAN.md`). All vehicle/tire/suspension/driveline/track parameters remain provisional reduced-order estimates.
+
+Physics and core validation:
+
+- `math.hpp` adds body/world vectors, quaternions and inertia conventions (ISO 8855: x forward, y left, z up).
+- `Vehicle` is now 14-DOF: 6-DOF sprung chassis with quaternion orientation and gyroscopic terms, four unsprung vertical wheel DOFs, four wheel-spin DOFs, four-corner spring/damper/bump-stop/anti-roll suspension, kinematic camber and bump steer, cambered combined-slip tires, aero drag/downforce, per-wheel drive/brake torques and local surface plane contact.
+- `Driveline::coupleWheels` adds AWD (default 0.40 front torque share), RWD/FWD layouts, centre/rear/front LSD transfer with caps, per-wheel torque and reflected-inertia distribution. `DriveSession` uses per-wheel loads/torques, all-driven-wheel traction control, and exposes wheel telemetry.
+- `Track` supports 3D centerlines `(x, y, z)`, banking, 3D arc length and a surface query returning height, normal, grip, lateral offset and banking. `DriveSession` places the car on the local surface plane and starts vehicles on elevated/banked tracks.
+
+Measured CTest and headless results on the final release build (toolchain `../Fluid Sim 3D/.tools`):
+
+- CPU build: 2/2 tests pass (`validation` 14.96 s, `engine_operations` 7.09 s). CUDA build (arch 86): 4/4 tests pass (`validation` 14.88 s, `engine_operations` 7.08 s, `cuda_parity` 0.20 s, `cuda_engine_conservation` 9.75 s).
+- CLI engine zero-load parity remains byte-identical (`3,305,464` bytes, SHA-256 match to `captures/parity-old.csv`).
+- Static 3D equilibrium: tire load sum / vehicle weight = `1.0`; suspension force sum / sprung weight = `1.0`; rest state unchanged over 200 steps; heave from +0.04 m settles to `6.0e-7 m`; elevated plane rests at 1.45 m; kinematic camber FL `+0.0057 rad` with symmetric opposite right camber.
+- Straight acceleration: `7.83 m/s` after 2 s, lateral error `0`, yaw rate `0`, pitch `-0.0078 rad`; braking from 20 m/s to `0.018 m/s` within 5 s; left steer yaw `+0.574 rad/s`, lateral acceleration `11.0 m/s^2`, roll `0.0437 rad`; tire camber thrust and validation pass.
+- AWD: default front torque share `0.400`, rear LSD transfer `200 N m` (capped), RWD front isolation, reflected inertia distribution and per-wheel torque sum violations below 1e-9.
+- 3D track: elevated closed loop length `400.04 m`, banked center height `1.0 m`, surface normal z `0.99875`, left/right banking slope match within 1e-6, off-track grip transition and banking validation pass.
+- Drive integration: idle start 1061 RPM, full-throttle launch 78.0 km/h in 2nd gear, autopilot 143.8 m advance with max lateral 3.33 m, audio callback 237,599 frames with monotonic timestamps, input reset preserves running engine, manual left steer yaw change `+0.317 rad`, manual sequential shift engages 2nd gear, and an elevated banked oval session starts at z `1.65 m` and continues finite/on-track after throttle.
+- Headless `--drive --autopilot --audio --seconds 4 --threads 10`: 369,186 steps, 0 retries/first-order, 4.0 s simulated in 3.93 s (1.017×), 191,999 audio frames, peak 0.4606, 0 clipped frames, 40 trace columns including z/roll/pitch, per-wheel loads, suspension travel and drive torques.
+
+OpenGL 3D desktop validation (`kinetra_drive.exe`, RTX 3060 Ti, driver `NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2 | OpenGL 4.6.0 NVIDIA 616.56`):
+
+- Rendering replaces the GDI top-down view: procedural oval/ground/trees/start gantry; procedural car body and interior; animated engine internals (crank, rods, pistons, camshafts, valve lift), transaxle gears, propshaft, differentials, rotating halfshafts, double-wishbone arms, coilover springs/dampers, steering links, wheels/rims/brake discs/calipers; chase, hood/cockpit, orbit and engine-cutaway cameras; 5×7 bitmap HUD; cutaway transparency; `--camera`/`--cutaway` options.
+- Game loop replaced Windows timer-driven rendering with a 16.67 ms paced PeekMessage/render/swap loop plus `timeBeginPeriod(1)`, raising measured frame rate from ~42 FPS to ~60 FPS while physics stayed at ~1.00×.
+- Final installed `out/kinetra_drive.exe` 42 s 3D autopilot capture at 10 workers: 42.13 simulated s, one completed lap with best/last `34.2706 s`, stayed on track, physics pacing `1.000×`, `61.4 FPS`, 2,502 frames, audio latency `250 ms`, 0 starved blocks, 0 device-queue drains, no error; renderer string `NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2 | OpenGL 4.6.0 NVIDIA 616.56`. An earlier 50 s run on the release build completed a `34.2106 s` lap at 61.0 FPS / 1.000× with zero starved blocks.
+- Posted-key manual smoke (no autopilot): throttle reached 108.9 km/h in 3rd gear and left steer produced `steer=-1`, off-track state; `physics_factor=0.9898`, `60.9 FPS`, 0 starved audio blocks.
+- `scripts/drive3d_smoke.ps1 -Exe out/kinetra_drive.exe -Seconds 5 -Threads 10`: chase/cockpit/orbit/engine captures all exit 0 with fps 60.8–62.6, physics 0.988–0.997×, 0 starved blocks, capture BMPs and logs produced.
+- Not hardware-tested: physical XInput gamepad (dynamic XInput polling is wired and compiles cleanly), long-session drive memory profiling, and measured calibration of provisional vehicle/tire/suspension/driveline/track parameters. No tire thermal/wear, gear-tooth contact or barrier collision model is included.

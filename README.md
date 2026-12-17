@@ -6,18 +6,22 @@ Run `out\kinetra.exe` after building for the engine test bench. Click **Start** 
 
 **Edit JSON**, **Open engine** and **Save engine** expose the entire configuration. Applying an edit rebuilds the simulation and procedural geometry. **Components** controls individual subsystem visibility. Choose an audio device, buffer size or source layer in the side panel. **Record WAV** writes the generated engine stream. **Device test tone** checks the Windows playback path.
 
-## Drive mode
+## 3D drive mode
 
-Run `out\kinetra_drive.exe --config configs/v8.json` for the playable top-down driving view. The engine starts automatically; use **W/Up** for throttle, **S/Down** for brake, **A/D** or **Left/Right** to steer, **Space** for handbrake, **E/Shift** to upshift, **Q/Ctrl** to downshift, **R** to reset the car on the start line and **Esc** to quit. Mouse wheel zooms the camera. Automatic clutch and shifting are enabled by default, and the HUD shows speed, RPM/gear, pedals, clutch, steering, lap/best/last times, off-track state, FPS, physics pacing and audio queue health. The car, driveline, tire and oval parameters are provisional estimates.
+Run `out\kinetra_drive.exe --config configs/v8.json` for the OpenGL 3D car simulator. It combines the validated V8 engine with a 14-DOF 3D vehicle (6-DOF sprung chassis, four suspension corners and four spinning wheels), AWD with centre/rear limited-slip differentials, cambered combined-slip tires, aero, ABS/TC and a 3D track surface model supporting elevation and banking. The engine starts automatically; use **W/Up** for throttle, **S/Down** for brake, **A/D** or **Left/Right** to steer, **Space** for handbrake, **E/Shift** to upshift, **Q/Ctrl** to downshift, **R** to reset the car on the start line, **C** to toggle body cutaway, **V** or **1-4** to select chase, hood, orbit and engine-cutaway cameras, and **Esc** to quit. In the orbit/engine cameras, drag with the left mouse button to orbit and use the mouse wheel to zoom. XInput gamepads are polled for steering, analog triggers/stick, handbrake and shift/reset buttons when connected.
+
+The HUD shows speed, RPM/gear, pedals, clutch, steering, lap/best/last times, track limits, body roll/pitch, four-corner tire loads and suspension travel, front/rear drive torque, camera/cutaway state, FPS, physics pacing and audio queue health. The procedural car shows animated engine internals (crank, rods, pistons, camshafts and valves driven by the real engine state), transaxle gears, propshaft, differentials, spinning halfshafts, double-wishbone suspension arms, coilover springs/dampers, steering links, wheels, rims, brake discs and calipers. The open engine/transaxle casing view is available with camera 4 or `--camera engine`. Vehicle, tire, suspension, driveline and track parameters remain provisional estimates.
 
 For scripted smoke tests and headless driving, use:
 
 ```powershell
+./scripts/drive3d_smoke.ps1 -Exe out/kinetra_drive.exe -Seconds 5 -Threads 10
 ./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 45 --threads 10 --capture captures/drive.bmp --log captures/drive.txt
+./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 4 --threads 10 --camera engine --capture captures/engine.bmp --log captures/engine.txt
 ./out/kinetra_cli.exe --config configs/v8.json --drive --autopilot --seconds 45 --threads 10 --trace captures/drive.csv --audio --wav captures/drive.wav
 ```
 
-The desktop drive app uses GDI for the top-down track/car/HUD and the shared WaveOut playback module for engine audio; `--ir FILE.wav` and `--source runner|tailpipe` select the exhaust conditioning source as in the engine bench.
+The desktop drive app uses OpenGL 3.3+ (tested on OpenGL 4.6 NVIDIA) for the 3D scene and the shared WaveOut playback module for engine audio; `--ir FILE.wav` and `--source runner|tailpipe` select the exhaust conditioning source as in the engine bench. The `CAR_SIM_PLAN.md` document records the physics-first 3D car-simulator design and phase status.
 
 ## Build on Windows
 

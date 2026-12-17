@@ -48,5 +48,18 @@ User-confirmed priorities and scope (2026-12-17):
 
 ## Current status
 
-- Phase 1-3 implemented in working tree (math, tire camber, 14-DOF vehicle, AWD/LSD driveline, 3D track, session/CLI integration, tests).
-- Phase 4-6 next.
+- Phase 0: decisions recorded above.
+- Phase 1: implemented and tested — `math.hpp`, cambered combined-slip tire, 14-DOF chassis/suspension/tires, kinematic camber/bump steer, per-wheel drive/brake API and wheel-load reporting. Static equilibrium sums both tire load and sprung suspension force to 1.0; heave settles to 6e-7 m; elevated plane, straight acceleration/symmetry, braking and cornering (roll 0.044 rad, yaw +0.57 rad/s, 11.0 m/s^2) pass.
+- Phase 2: implemented and tested — AWD default with 0.40 front torque share, open-differential power/acceleration aggregation, front/rear/centre LSD transfer with caps, RWD/FWD isolation, reflected inertia distribution and per-wheel torque handoff into `Vehicle`. `DriveSession` traction control and telemetry use the per-wheel states.
+- Phase 3: implemented and tested — 3D centerline with elevation and banking, 3D arc length, surface height/normal/grip query, elevated/banked session start and driving test, extended CLI trace with roll/pitch/height, wheel loads, suspension travel and per-wheel drive torque. Baseline engine zero-load trace remains byte-identical.
+- Phase 4: implemented — GDI top-down app replaced by an OpenGL 3D `kinetra_drive.exe`: procedural oval/ground/trees/start gantry, procedural car with interior and body, animated engine internals (crank, rods, pistons, cams, valve lift, plenum/exhaust), transaxle gears, propshaft, differentials, rotating halfshafts, double-wishbone arms, coilover springs/dampers and steering links, spinning wheels/tires/rims/brake discs/calipers, chase/hood/orbit/engine-cutaway cameras, 5×7 HUD with physics telemetry, keyboard/mouse and XInput gamepad polling, live engine audio, capture BMP and log.
+- Phase 5: implemented — game loop at 16.67 ms with precise pacing, posted-key manual throttle/steer verification, 50 s autopilot capture completing a lap, cutaway/engine view, `--camera`/`--cutaway` options, `scripts/drive3d_smoke.ps1`.
+- Phase 6: CPU 2/2 and CUDA 4/4 tests pass; engine parity byte-identical; installed `out/` binaries verified; documentation updated.
+
+Measured on the host (RTX 3060 Ti, OpenGL 4.6.0 NVIDIA 616.56, MSVC 19.44):
+
+- 42 s 3D autopilot run of the installed `out/kinetra_drive.exe` at 10 workers: 42.13 simulated s, lap completed with best/last 34.2706 s, stayed on track, physics pacing 1.000×, 61.4 FPS, audio latency ~250 ms, 0 starved blocks, 0 device-queue drains, 2,502 frames.
+- Manual posted-key smoke: W acceleration to 108.9 km/h in 3rd gear and A steering off track, 60.9 FPS, physics 0.990×, 0 starved blocks, hardware renderer string logged.
+- Four-camera smoke (`scripts/drive3d_smoke.ps1`, 5 s each): chase/cockpit/orbit/engine all exited cleanly with 60.8–62.6 FPS, physics 0.988–0.997×, 0 starved blocks.
+- Headless `--drive --autopilot --audio --seconds 4`: 4.0 s simulated in 3.93 s, 191,999 audio frames, peak 0.4606, 0 clipped frames, 40-column trace including per-wheel loads/suspension/drive torque.
+- Remaining known limitations: XInput path is wired and compiled but not tested on physical gamepad hardware; vehicle/tire/suspension/driveline parameters are provisional; no tire thermal/wear model; gear-tooth contact and barrier collision are not modeled; oval is flat by default although 3D surface/banking is supported and tested.

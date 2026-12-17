@@ -49,6 +49,8 @@ struct VehicleConfig {
     double maxSuspensionRebound{0.06};        // m droop travel before rebound stop
     double bumpStopStiffness{250000.0};       // N/m beyond compression travel
     double reboundStopStiffness{250000.0};    // N/m beyond rebound travel
+    double suspensionCamberGain{0.65};        // rad inward camber per m compression travel
+    double bumpSteerGain{0.05};               // rad toe per m compression travel
     TireConfig tire{};
 
     [[nodiscard]] double wheelbase() const { return cgToFront + cgToRear; }

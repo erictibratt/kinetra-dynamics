@@ -5,7 +5,7 @@ Read `AGENTS.md`, `PROJECT_PLAN.md`, `PROGRESS.md`, `NEXT_STEPS.md` and the rele
 
 ## Current state
 
-The project is a working native Windows engine test bench at the M9 review stage with a playable top-down drive mode. The previous committed checkpoints are `Add Windows playback latency probe and long-run audio diagnostics` on top of `c3a62a9` and `Keep validated CFD optimizations and hybrid-core worker defaults` (`65d9885`). On top of `65d9885`, the audio chain upgrade (`0b79c21`), driveline core (`e49ae82`), tire/vehicle/track cores (`cea7781`) and the drive baseline were added while preserving zero-load physics parity; see the sections below and `DRIVELINE_PLAN.md`.
+The project is a working native Windows engine test bench with a complete 3D car simulator built on top of it (`CAR_SIM_PLAN.md`). The previous committed checkpoints are `Add Windows playback latency probe and long-run audio diagnostics` on top of `c3a62a9` and `Keep validated CFD optimizations and hybrid-core worker defaults` (`65d9885`). On top of `65d9885`, the audio chain upgrade (`0b79c21`), driveline core (`e49ae82`), tire/vehicle/track cores (`cea7781`), playable drive baseline (`5b01d09`) and 14-DOF 3D vehicle/AWD/3D-track core (`5521121`) were added while preserving zero-load physics parity; see the sections below, `CAR_SIM_PLAN.md` and `DRIVELINE_PLAN.md`.
 
 The items carried over from the earlier session are:
 
@@ -34,10 +34,19 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 
 - CPU build: 2/2 tests pass (`validation` 14.80 s, `engine_operations` 7.32 s).
 - CUDA build (arch 86): 4/4 tests pass (`validation` 14.62 s, `engine_operations` 7.26 s, `cuda_parity` 0.24 s, `cuda_engine_conservation` 10.96 s).
-- `out/` contains the installed release (`kinetra.exe`, `kinetra_drive.exe`, `kinetra_cli.exe`, `kinetra_bench.exe`, `kinetra_latency.exe`, configs).
+- `out/` contains the installed CUDA-enabled release (`kinetra.exe`, 3D OpenGL `kinetra_drive.exe`, `kinetra_cli.exe`, `kinetra_bench.exe`, `kinetra_latency.exe`, configs).
+- Latest 3D desktop verification: `out/kinetra_drive.exe` 42 s autopilot lap 34.2706 s, 1.000× physics, 61.4 FPS, 0 starved audio blocks, OpenGL 4.6 NVIDIA renderer; `scripts/drive3d_smoke.ps1` all four cameras pass.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
-## Playable drive baseline (2026-12-17)
+## Complete 3D car simulator baseline (2026-12-17)
+
+- Physics core upgrade (`5521121`): `include/kinetra/math.hpp`; `TireConfig` camber thrust/grip loss; `Vehicle` rewritten as 14-DOF 3D model (6-DOF quaternion chassis, four unsprung wheel vertical DOFs, four wheel-spin DOFs, spring/damper/bump-stop/anti-roll suspension, kinematic camber/bump steer, aero, per-wheel drive/brake API and local surface plane contact); `Driveline::coupleWheels` AWD/RWD/FWD with centre/front/rear LSD and per-wheel torque/reflected inertia; `Track` 3D elevation/banking/surface queries; `DriveSession` surface-plane integration, per-wheel telemetry, 40-column CLI drive trace; tests for equilibrium, heave, camber, AWD/LSD split/transfer/caps, banked 3D surface, elevated session start and existing drive regressions.
+- OpenGL 3D app (working tree/current checkpoint): `src/drive_desktop.cpp` replaces the GDI top-down app. Uses OpenGL 3.3 core (tested OpenGL 4.6 NVIDIA RTX 3060 Ti), procedural oval/ground/trees/start gantry, procedural car body/interior, animated engine internals from real engine state (crank, rods, pistons, camshafts, valve lift), transaxle gears, propshaft, differentials, spinning halfshafts, double-wishbone suspension, coilovers, steering links, wheels/rims/brake discs/calipers, cutaway transparency, chase/hood/orbit/engine-cutaway cameras, 5×7 bitmap HUD with wheel loads/suspension/roll/pitch/drive split, keyboard/mouse and dynamic XInput gamepad support, shared `AudioQueue`/`WavePlayer` live exhaust audio with 120 ms simulation lead, `--autopilot --camera chase|cockpit|orbit|engine --cutaway --capture --log` smoke mode. Paced 16.67 ms PeekMessage/render loop (with `timeBeginPeriod(1)`) replaced timer rendering, raising FPS from ~42 to ~60.
+- Added `scripts/drive3d_smoke.ps1` to run all four camera smoke captures and validate logs.
+- Verification: CPU 2/2 tests (validation 14.96 s, engine_operations 7.09 s), CUDA 4/4 tests (validation 14.88 s, engine_operations 7.08 s, cuda_parity 0.20 s, cuda_engine_conservation 9.75 s); CLI zero-load trace byte-identical (`3,305,464` bytes); headless 4 s drive audio 191,999 frames, peak 0.461, 0 clipping, 1.017× RTF; final installed 42 s 3D autopilot capture completed a 34.2706 s lap at 1.000× physics pacing, 61.4 FPS, 0 starved audio blocks, 0 queue drains; posted-key manual throttle reached 108.9 km/h in 3rd gear and steering left the track with off-track state, physics 0.990×, 60.9 FPS, 0 starved blocks; four-camera smoke 60.8–62.6 FPS, physics 0.988–0.997×, 0 starved blocks. Screenshots in ignored `captures/drive3d-*.bmp/png` (chase, hood/cockpit, orbit, engine cutaway, lap).
+- Known gaps: provisional uncalibrated vehicle/tire/suspension/driveline/track parameters; physical XInput gamepad untested; no tire thermal/wear, gear-tooth contact, barrier collision or long-session drive memory profile; oval is flat by default though 3D elevation/banking is supported and tested.
+
+## Playable drive baseline (2026-12-17) — GDI precursor superseded by the 3D app
 
 - New/changed files: `include/kinetra/drive_session.hpp`, `src/drive_session.cpp` (Engine+Driveline+Vehicle+Track session, automatic starter/clutch/shift, TC/ABS, steering assist, reset, telemetry, lap timing, pure-pursuit autopilot); `include/kinetra/vehicle.hpp`/`src/vehicle.cpp` (per-step `surfaceGrip` for off-track grip); `src/drive_desktop.cpp` + `kinetra_drive` CMake target (top-down Win32/GDI drive app); `src/cli.cpp` (`--drive`, `--autopilot`, drive trace + audio/WAV path); `tests/validation.cpp` (`driveSession` regression); docs.
 - Defaults are provisional R8-class RWD estimates and a procedural 14 m-wide oval (45 m corner radius, ±70 m straights, ~563 m lap); the vehicle uses the open-differential rear-axle split. Automatic clutch and automatic shift are on by default; `DriveOptions::automaticShift=false` allows sequential manual shifting. Set `threads`/`cuda` through `DriveOptions`.
@@ -162,9 +171,11 @@ Sanity check: `out/kinetra_bench.exe --cells 1000 --steps 96` measured 30.36 M C
 # Desktop capture (replace 120 with duration; --threads 4 default is 4 but pass explicitly)
 ./out/kinetra.exe --capture captures/x.bmp --log captures/x.txt --seconds 120 --threads 4 --scenario full-load
 
-# Drive mode (interactive, or scripted smoke captures)
+# 3D drive mode (interactive, or scripted smoke captures)
 ./out/kinetra_drive.exe --config configs/v8.json
-./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 45 --threads 10 --capture captures/drive.bmp --log captures/drive.txt
+./scripts/drive3d_smoke.ps1 -Exe out/kinetra_drive.exe -Seconds 5 -Threads 10
+./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 42 --threads 10 --capture captures/drive.bmp --log captures/drive.txt
+./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 4 --threads 10 --camera engine --capture captures/engine.bmp --log captures/engine.txt
 ./out/kinetra_cli.exe --config configs/v8.json --drive --autopilot --seconds 45 --threads 10 --trace captures/drive.csv --audio --wav captures/drive.wav
 
 # Existing benchmark/audio scripts

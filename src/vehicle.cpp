@@ -61,6 +61,8 @@ void VehicleConfig::validate() const {
     requireFinite(maxSuspensionRebound, "suspension rebound travel");
     requireFinite(bumpStopStiffness, "bump stop stiffness");
     requireFinite(reboundStopStiffness, "rebound stop stiffness");
+    requireFinite(suspensionCamberGain, "suspension camber gain");
+    requireFinite(bumpSteerGain, "bump steer gain");
     if (!(mass > 0 && yawInertia > 0 && rollInertia > 0 && pitchInertia > 0))
         throw std::invalid_argument("vehicle mass and inertias must be positive");
     if (!(cgToFront > 0 && cgToRear > 0)) throw std::invalid_argument("CG axle distances must be positive");
@@ -86,6 +88,8 @@ void VehicleConfig::validate() const {
     if (!(maxSuspensionCompression > 0 && maxSuspensionRebound > 0
           && bumpStopStiffness >= 0 && reboundStopStiffness >= 0))
         throw std::invalid_argument("suspension travel or stop parameters out of range");
+    if (!(suspensionCamberGain >= 0 && bumpSteerGain >= 0))
+        throw std::invalid_argument("suspension kinematic gains must be nonnegative");
     tire.validate();
 }
 
@@ -281,9 +285,10 @@ void Vehicle::step(double dt, const VehicleInput& input,
         }
         normalLoad[index] = normalForce;
 
-        const Vec3 heading = i < 2
-            ? Quat::fromAxisAngle(surfaceNormal, steer).rotate(baseTangent)
-            : baseTangent;
+        const double sideSign = (i == frontLeft || i == rearLeft) ? 1.0 : -1.0;
+        const double toeAngle = -sideSign * config_.bumpSteerGain * rawCompression[index];
+        const double wheelSteer = (i < 2 ? steer : 0.0) + toeAngle;
+        const Vec3 heading = Quat::fromAxisAngle(surfaceNormal, wheelSteer).rotate(baseTangent);
         const Vec3 lateralDirection = normalized(cross(surfaceNormal, heading));
         contactPoint[index] = {mountPosition[index].x, mountPosition[index].y, groundZ};
         const Vec3 contactArm = contactPoint[index] - position;
@@ -299,7 +304,11 @@ void Vehicle::step(double dt, const VehicleInput& input,
         auto& slipAngle = state_.slipAngle[index];
         slipRatio += (targetSlipRatio - slipRatio) * factor;
         slipAngle += (targetSlipAngle - slipAngle) * factor;
-        const double camber = std::asin(std::clamp(dot(wheelUp, lateralDirection), -0.6, 0.6));
+        const double bodyCamber = std::asin(std::clamp(dot(wheelUp, lateralDirection), -0.6, 0.6));
+        // Suspension compression adds inward camber (top leans toward the car
+        // centreline on both sides), a reduced-order kinematic camber curve.
+        const double camber = std::clamp(
+            bodyCamber - sideSign * config_.suspensionCamberGain * rawCompression[index], -0.6, 0.6);
         state_.camber[index] = camber;
 
         const auto force = tireForces(config_.tire, normalForce, slipRatio, slipAngle,

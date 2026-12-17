@@ -1030,10 +1030,13 @@ void vehicle() {
         metric("straight acceleration speed m/s", state.speed());
         metric("straight acceleration lateral error m/s", std::abs(state.vy));
         metric("straight acceleration pitch rad", state.pitch);
+        metric("straight acceleration camber FL rad", state.camber[frontLeft]);
         check(state.vx > 2.0 && std::abs(state.vy) < 1e-6 && std::abs(state.yawRate) < 1e-6
               && std::abs(state.wheelOmega[rearLeft] - state.wheelOmega[rearRight]) < 1e-9
-              && std::abs(state.roll) < 1e-9 && state.z > 0.3,
-              "straight-line acceleration and symmetry");
+              && std::abs(state.roll) < 1e-9 && state.z > 0.3
+              && std::abs(state.camber[frontLeft]) > 1e-4
+              && std::abs(state.camber[frontLeft] + state.camber[frontRight]) < 1e-3,
+              "straight-line acceleration, symmetry and kinematic camber");
         const auto axle = straight.drivenAxleLoad();
         const auto loads = straight.wheelLoads();
         check(axle.inertia > 0 && axle.omega > 1 && axle.externalTorque < 0
@@ -1269,6 +1272,29 @@ void driveSession(const EngineConfig& cfg) {
     for (int i = 0; i < 60; ++i) manual.advance(request, 0.005);
     metric("manual shift gear after timer", manual.gear());
     check(manual.gear() == 2 && !manual.shifting(), "manual upshift engages after shift time");
+
+    // Elevated banked 3D oval: the session places the car on the local
+    // surface plane and keeps the 14-DOF state finite while driving.
+    TrackConfig bankedOval = defaultTrackConfig();
+    for (auto& point : bankedOval.centerline) {
+        point.z = 1.2;
+        point.banking = 0.05;
+    }
+    bankedOval.validate();
+    DriveSession elevatedSession(cfg, {}, {}, bankedOval, options);
+    const VehicleConfig vehicleDefaults;
+    metric("elevated session start z m", elevatedSession.vehicleState().z);
+    check(std::abs(elevatedSession.vehicleState().z - (1.2 + vehicleDefaults.cgHeight)) < 1e-9,
+          "drive session starts on elevated 3D track surface");
+    DriverInput startThrottle;
+    startThrottle.throttle = 0.5;
+    for (int i = 0; i < 40; ++i) elevatedSession.advance(startThrottle, 0.005);
+    const auto& elevatedState = elevatedSession.vehicleState();
+    check(std::isfinite(elevatedState.z) && elevatedState.z > 1.4 && std::isfinite(elevatedState.roll)
+          && std::isfinite(elevatedState.pitch) && std::isfinite(elevatedState.vx)
+          && elevatedState.normalLoad[frontLeft] > 0 && elevatedState.normalLoad[rearRight] > 0
+          && !elevatedSession.offTrack(),
+          "drive session runs on elevated banked 3D surface");
 }
 
 void engineOperations(EngineConfig cfg,bool cuda) {
