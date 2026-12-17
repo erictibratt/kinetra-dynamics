@@ -28,7 +28,7 @@
 
 ## Still open
 
-- Drive refinements: JSON vehicle/track/driveline presets, recorded replay files, measured calibration/tuning of provisional parameters, tire thermal/wear model, physical gamepad verification, barrier collision, optional tire/road audio and long-session memory profiling remain. See `CAR_SIM_PLAN.md` and `DRIVELINE_PLAN.md`.
+- Drive refinements: JSON vehicle/track/driveline presets, recorded replay files, measured calibration/tuning of provisional parameters, tire thermal/wear model, physical gamepad verification, optional tire/road audio and long-session memory profiling remain. See `CAR_SIM_PLAN.md` and `DRIVELINE_PLAN.md`.
 - M6 acceptance needs a metered recording of a physical Audi 4.2, human listening, a wired or acoustic loopback measurement and sustained near-1.0x playback under full load. The render-loopback latency is now measured. The twin-inlet reference runs at 0.84-0.88x on four CPU workers, so the playback ring starves during full-load captures; the earlier zero-underrun capture used the single-inlet preset at 0.997x. The small-network CUDA path remains too slow for uninterrupted playback. The new exhaust chain has not yet been evaluated by human listening, and 2,500 RPM still has excess 1-4 kHz brightness; the old 48/96 kHz scenario matrices and 12-scenario PCM captures predate this chain.
 - M7 calibration needs additional high-speed breathing and combustion data. The current model underpredicts published R8 power near rated speed.
 - M9 target throughput (2× headroom), physical system-level audio latency, extended GPU sanitizer checks, renderer portability and leak runs remain open. NVIDIA Compute Sanitizer requires a functioning WDDM debugger interface on this host before it can verify the coupled backend.

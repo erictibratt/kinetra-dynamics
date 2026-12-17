@@ -162,6 +162,41 @@ std::array<Vehicle::WheelLoad, 4> Vehicle::wheelLoads() const {
     return loads;
 }
 
+void Vehicle::applyBarrierImpulse(double inwardNormalX, double inwardNormalY, double penetration,
+                                  double restitution, double friction) {
+    requireFinite(inwardNormalX, "barrier normal x");
+    requireFinite(inwardNormalY, "barrier normal y");
+    requireFinite(penetration, "barrier penetration");
+    requireFinite(restitution, "barrier restitution");
+    requireFinite(friction, "barrier friction");
+    if (!(restitution >= 0 && restitution <= 1) || !(friction >= 0 && friction <= 1) || penetration < 0)
+        throw std::invalid_argument("invalid barrier impulse parameters");
+    const double magnitude = std::hypot(inwardNormalX, inwardNormalY);
+    if (!(magnitude > 1e-9)) throw std::invalid_argument("barrier normal must be nonzero");
+    const double nx = inwardNormalX / magnitude;
+    const double ny = inwardNormalY / magnitude;
+    state_.x += nx * penetration;
+    state_.y += ny * penetration;
+    const Vec3 worldVelocity = state_.orientation.rotate({state_.vx, state_.vy, state_.vz});
+    const double normalVelocity = worldVelocity.x * nx + worldVelocity.y * ny;
+    if (normalVelocity < 0.0) {
+        const double tx = -ny, ty = nx;
+        const double tangentVelocity = worldVelocity.x * tx + worldVelocity.y * ty;
+        const double nextNormal = -restitution * normalVelocity;
+        const double nextTangent = (1.0 - friction) * tangentVelocity;
+        const Vec3 nextWorld{
+            tx * nextTangent + nx * nextNormal,
+            ty * nextTangent + ny * nextNormal,
+            worldVelocity.z * 0.98,
+        };
+        const Vec3 bodyVelocity = state_.orientation.inverseRotate(nextWorld);
+        state_.vx = bodyVelocity.x;
+        state_.vy = bodyVelocity.y;
+        state_.vz = bodyVelocity.z;
+        state_.yawRate *= 0.92;
+    }
+}
+
 void Vehicle::step(double dt, const VehicleInput& input, double drivenAxleTorque,
                    double reflectedDrivenInertia) {
     if (!std::isfinite(drivenAxleTorque) || !std::isfinite(reflectedDrivenInertia)

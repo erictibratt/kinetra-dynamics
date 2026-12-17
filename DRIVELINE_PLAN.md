@@ -64,7 +64,7 @@ Engine interface: keep `Control::brake` for dynamometer scenarios; add signed `C
 | 2 | Four-wheel tires + planar chassis + load transfer + JSON vehicle config | Core tire/vehicle/load-transfer/brakes implemented and tested; JSON vehicle config pending |
 | 3 | Track model, projection/lap logic, headless drive CLI/replay | Track core, lap timer and `DriveSession` integration implemented and tested; headless `--drive`/`--autopilot` CLI with trace, WAV and audio implemented; track JSON config and replay files pending |
 | 4 | Desktop drive view, procedural car/track, HUD, controls, audio integration | OpenGL 3D `kinetra_drive.exe` implemented and verified: procedural oval, car, animated engine/driveline/suspension/wheels/brakes/steering, cutaway, chase/hood/orbit/engine cameras, HUD, keyboard/mouse/XInput, live audio, autopilot/capture/log smoke mode |
-| 5 | AWD/LSD, suspension/elevation/kerbs, driver aids, tire/road audio, ghost/AI | 14-DOF 3D chassis, spring/damper/bump-stop/ARB suspension, kinematic camber/bump steer, AWD with centre/front/rear LSD, 3D banked/elevated track model, TC/ABS/auto shift implemented; tire/road audio, kerbs geometry and ghost/AI pending |
+| 5 | AWD/LSD, suspension/elevation/kerbs, driver aids, tire/road audio, ghost/AI | 14-DOF 3D chassis, spring/damper/bump-stop/ARB suspension, kinematic camber/bump steer, AWD with centre/front/rear LSD, 3D banked/elevated track model with run-off barrier response, TC/ABS/auto shift implemented; tire/road audio, kerbs geometry and ghost/AI pending |
 
 ## Playable baseline (2026-12-17)
 

@@ -17,6 +17,7 @@ struct TrackConfig {
     double width{12.0};                 // total drivable width, m
     double surfaceGrip{1.0};            // tire grip multiplier on track
     double offTrackGrip{0.45};          // tire grip multiplier outside track limits
+    double barrierRunoff{12.0};         // m of run-off beyond each road edge before the barrier
 
     void validate() const;
 };
@@ -59,6 +60,8 @@ public:
     [[nodiscard]] Projection project(double x, double y) const;
     [[nodiscard]] Surface surface(double x, double y) const;
     [[nodiscard]] bool onTrack(double lateralOffset) const;
+    [[nodiscard]] bool beyondBarrier(double lateralOffset) const;
+    [[nodiscard]] double barrierLimit() const { return 0.5 * config_.width + config_.barrierRunoff; }
     [[nodiscard]] double surfaceGrip(double lateralOffset) const;
 
 private:

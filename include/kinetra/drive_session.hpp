@@ -50,7 +50,7 @@ struct DriveTelemetry {
     std::array<double, 4> wheelLateralForce{};
     std::array<double, 4> wheelDriveTorque{};
     int gear{}, targetGear{}, laps{};
-    bool shifting{}, offTrack{}, wrongWay{}, engineRunning{}, stalled{};
+    bool shifting{}, offTrack{}, wrongWay{}, barrierContact{}, engineRunning{}, stalled{};
 };
 
 [[nodiscard]] TrackConfig defaultTrackConfig();
@@ -117,6 +117,7 @@ private:
     int gear_{1}, targetGear_{1};
     bool starting_{true};
     bool wrongWay_{};
+    bool barrierContact_{};
     bool revMatchCut_{};
 };
 

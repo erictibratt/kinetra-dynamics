@@ -26,8 +26,10 @@ void TrackConfig::validate() const {
     requireFinite(width, "track width");
     requireFinite(surfaceGrip, "track surface grip");
     requireFinite(offTrackGrip, "track off-track grip");
+    requireFinite(barrierRunoff, "track barrier run-off");
     if (!(width > 0)) throw std::invalid_argument("track width must be positive");
     if (!(surfaceGrip >= 0 && offTrackGrip >= 0)) throw std::invalid_argument("track grip must be nonnegative");
+    if (!(barrierRunoff >= 0)) throw std::invalid_argument("track barrier run-off must be nonnegative");
     for (const auto& point : centerline) {
         requireFinite(point.x, "track x coordinate");
         requireFinite(point.y, "track y coordinate");
@@ -153,6 +155,10 @@ Track::Surface Track::surface(double x, double y) const {
 
 bool Track::onTrack(double lateralOffset) const {
     return std::abs(lateralOffset) <= 0.5 * config_.width;
+}
+
+bool Track::beyondBarrier(double lateralOffset) const {
+    return std::abs(lateralOffset) > barrierLimit();
 }
 
 double Track::surfaceGrip(double lateralOffset) const {

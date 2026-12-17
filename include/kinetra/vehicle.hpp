@@ -126,6 +126,10 @@ public:
     void step(double dt, const VehicleInput& input,
               const std::array<double, 4>& wheelDriveTorque,
               const std::array<double, 4>& reflectedWheelInertia);
+    // Resolve a track barrier contact: push the car inward by penetration
+    // along the unit inward normal and apply a dissipative bounce impulse.
+    void applyBarrierImpulse(double inwardNormalX, double inwardNormalY, double penetration,
+                             double restitution = 0.15, double friction = 0.20);
 
 private:
     void initializeVertical();

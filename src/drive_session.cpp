@@ -97,6 +97,7 @@ void DriveSession::reset() {
     stallTimer_ = 0;
     starting_ = engine_->state().rpm() < 600;
     wrongWay_ = false;
+    barrierContact_ = false;
     revMatchCut_ = false;
     drivelineOutput_ = {};
     drivelineWheels_ = {};
@@ -104,6 +105,17 @@ void DriveSession::reset() {
 
 void DriveSession::updateTrack() {
     projection_ = track_.project(vehicle_.state().x, vehicle_.state().y);
+    barrierContact_ = false;
+    if (track_.beyondBarrier(projection_.lateral)) {
+        const double sign = projection_.lateral >= 0 ? 1.0 : -1.0;
+        // Inward normal: -sign * left(tangent) = sign * (tangentY, -tangentX).
+        const double inwardX = sign * projection_.tangentY;
+        const double inwardY = -sign * projection_.tangentX;
+        const double penetration = projection_.distance - track_.barrierLimit();
+        vehicle_.applyBarrierImpulse(inwardX, inwardY, penetration + 0.02);
+        projection_ = track_.project(vehicle_.state().x, vehicle_.state().y);
+        barrierContact_ = true;
+    }
     const auto surface = track_.surface(vehicle_.state().x, vehicle_.state().y);
     surfaceGrip_ = surface.grip;
     surfaceHeight_ = surface.height;
@@ -332,6 +344,7 @@ DriveTelemetry DriveSession::telemetry() const {
     result.shifting = shiftTimer_ > 0;
     result.offTrack = !track_.onTrack(projection_.lateral);
     result.wrongWay = wrongWay_;
+    result.barrierContact = barrierContact_;
     result.engineRunning = engine.rpm() > 300;
     result.stalled = !starting_ && engine.rpm() < 120 && vehicle.speed() < 0.5;
     result.lapTime = lapTimer_.currentLapTime();

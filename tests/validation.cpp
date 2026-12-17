@@ -1067,6 +1067,24 @@ void vehicle() {
               && std::abs(state.roll) > 1e-4,
               "left steer produces left yaw, lateral acceleration and body roll");
     }
+    {
+        // Barrier contact pushes the car inward and dissipates outward motion.
+        VehicleState wallState;
+        wallState.vx = 5.0;
+        wallState.vy = 10.0;
+        Vehicle wallCar(config, wallState);
+        wallCar.applyBarrierImpulse(0.0, -1.0, 0.25);
+        const auto& state = wallCar.state();
+        metric("barrier lateral velocity after impact m/s", state.vy);
+        metric("barrier tangential velocity after impact m/s", state.vx);
+        check(std::abs(state.y + 0.25) < 1e-9 && state.vy < 0.0
+              && std::abs(state.vy + 1.5) < 1e-9 && std::abs(state.vx - 4.0) < 1e-9,
+              "barrier penetration correction and dissipative impulse");
+        bool invalidWall = false;
+        try { wallCar.applyBarrierImpulse(0.0, 0.0, 0.1); }
+        catch (const std::invalid_argument&) { invalidWall = true; }
+        check(invalidWall, "barrier normal validation");
+    }
 }
 
 void trackTest() {
@@ -1090,6 +1108,8 @@ void trackTest() {
           "track lateral projection");
     check(track.onTrack(inside.lateral) && !track.onTrack(outside.lateral)
           && track.surfaceGrip(outside.lateral) == circle.offTrackGrip, "track limits and grip");
+    check(!track.beyondBarrier(17.0) && track.beyondBarrier(19.0)
+          && std::abs(track.barrierLimit() - 18.0) < 1e-12, "track barrier run-off limits");
     bool invalidTrack = false, invalidTimer = false;
     try {
         TrackConfig bad;

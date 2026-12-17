@@ -92,7 +92,7 @@ void driveTraceHeader(std::ostream& out) {
            "shaft_nm,clutch_torque_nm,clutch_slip_rad_s,wheel_torque_nm,clutch_locked,"
            "z_m,roll_deg,pitch_deg,load_fl_n,load_fr_n,load_rl_n,load_rr_n,"
            "susp_fl_m,susp_fr_m,susp_rl_m,susp_rr_m,"
-           "drive_fl_nm,drive_fr_nm,drive_rl_nm,drive_rr_nm\n";
+           "drive_fl_nm,drive_fr_nm,drive_rl_nm,drive_rr_nm,barrier_contact\n";
 }
 
 void driveTraceRow(std::ostream& out, const DriveSession& session) {
@@ -114,7 +114,8 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
         << vehicle.suspensionCompression[0] << ',' << vehicle.suspensionCompression[1] << ','
         << vehicle.suspensionCompression[2] << ',' << vehicle.suspensionCompression[3] << ','
         << session.drivelineWheels().wheelTorque[0] << ',' << session.drivelineWheels().wheelTorque[1] << ','
-        << session.drivelineWheels().wheelTorque[2] << ',' << session.drivelineWheels().wheelTorque[3] << '\n';
+        << session.drivelineWheels().wheelTorque[2] << ',' << session.drivelineWheels().wheelTorque[3] << ','
+        << (telemetry.barrierContact ? 1 : 0) << '\n';
 }
 
 int runDrive(EngineConfig cfg, double seconds, unsigned threads, bool cuda, bool autopilot,
