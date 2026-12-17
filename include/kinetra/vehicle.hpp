@@ -35,9 +35,10 @@ struct VehicleConfig {
 };
 
 struct VehicleInput {
-    double steer{};     // -1..1, positive left
-    double brake{};     // 0..1 service brake
-    double handbrake{}; // 0..1
+    double steer{};       // -1..1, positive left
+    double brake{};       // 0..1 service brake
+    double handbrake{};   // 0..1
+    double surfaceGrip{1.0}; // tire grip multiplier (1 on track, lower off track)
 };
 
 enum WheelIndex : int { frontLeft = 0, frontRight = 1, rearLeft = 2, rearRight = 3 };

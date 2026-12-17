@@ -62,12 +62,18 @@ Engine interface: keep `Control::brake` for dynamometer scenarios; add signed `C
 | 0 | Interface and module boundaries; engine load port | Implemented and tested |
 | 1 | Driveline core: clutch, gearbox, final drive, brake output, reflected inertia and losses; unit tests | Implemented and tested |
 | 2 | Four-wheel tires + planar chassis + load transfer + JSON vehicle config | Core tire/vehicle/load-transfer/brakes implemented and tested; JSON vehicle config pending |
-| 3 | Track model, projection/lap logic, headless drive CLI/replay | Track core and lap timer implemented and tested; headless drive CLI/replay pending |
-| 4 | Desktop drive view, procedural car/track, HUD, controls, audio integration | Not started |
-| 5 | AWD/LSD, suspension/elevation/kerbs, driver aids, tire/road audio, ghost/AI | Not started |
+| 3 | Track model, projection/lap logic, headless drive CLI/replay | Track core, lap timer and `DriveSession` integration implemented and tested; headless `--drive`/`--autopilot` CLI with trace, WAV and audio implemented; track JSON config and replay files pending |
+| 4 | Desktop drive view, procedural car/track, HUD, controls, audio integration | Top-down `kinetra_drive.exe`: track/car/HUD, keyboard controls, live audio, autopilot and capture/log smoke mode implemented and verified; chase/cockpit cameras and gamepad pending |
+| 5 | AWD/LSD, suspension/elevation/kerbs, driver aids, tire/road audio, ghost/AI | Traction control, ABS and automatic sequential shift implemented in `DriveSession`; AWD/LSD, suspension/elevation/kerbs, tire/road audio and ghost/AI pending |
+
+## Playable baseline (2026-12-17)
+
+- `kinetra::DriveSession` combines the validated engine, `Driveline`, `Vehicle`, `Track` and `LapTimer`. It owns automatic starter, automatic clutch, automatic or sequential shifting, speed-sensitive steering assist, optional traction control/ABS, off-track grip loss, reset, deterministic 0.005 s-scale advancement and per-engine-state callbacks for audio. Defaults (R8-class mass/drag/gearing, 14 m-wide oval, semi-slick tires, RWD open differential) are provisional estimates until measured data exists.
+- Headless CLI: `kinetra_cli --config configs/v8.json --drive --autopilot --seconds 45 --threads 10 --trace captures/drive.csv --audio --wav captures/drive.wav` runs the full loop without Win32, with zero-load `--scenario start` traces remaining byte-identical to the baseline.
+- Desktop: `out\kinetra_drive.exe --config configs/v8.json` opens the top-down drive view. W/Up throttle, S/Down brake, A/D or Left/Right steer, Space handbrake, E/Shift up, Q/Ctrl down, R reset, Esc quit, mouse wheel zoom. The HUD shows speed, RPM/gear, pedals, clutch, steering, lap/best/last, track limits, FPS, physics pacing and audio queue health. `--autopilot --capture out.bmp --log out.txt --seconds N` provides a scripted smoke run; `--ir`, `--source` and `--cuda` options are carried over.
+- Measured baseline: 45 s desktop autopilot lap completed in 34.65 s with 1.00× physics pacing, 62 FPS, zero starved audio blocks and zero device-queue drains; manual W/S/A/D input via posted keys accelerated to 108.8 km/h in 3rd gear and steered off track on command with zero starved blocks.
+- Presentation scope: a single top-down camera with procedural oval, car and HUD. Detailed tuning, JSON vehicle/track/driveline loading, chase/cockpit cameras, gamepad support, AWD/LSD, suspension/kerbs, tire/road audio and ghost/AI remain follow-up work.
 
 ## Open decisions
 
-- Start RWD then add AWD, or implement R8-style AWD from Phase 1/2.
-- Automatic-clutch sequential shifting default for keyboard/gamepad vs manual-only.
-- Track layouts and visual scope (procedural low-poly first).
+- Resolved for the baseline: RWD first with open-differential approximation; automatic clutch and automatic shift enabled by default (`automaticShift = false` allows sequential manual requests); flat procedural oval first. AWD/LSD, tuned gearbox/vehicle parameters and additional tracks remain open.

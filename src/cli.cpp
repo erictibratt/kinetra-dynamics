@@ -1,5 +1,6 @@
 #include "kinetra/audio.hpp"
 #include "kinetra/config.hpp"
+#include "kinetra/drive_session.hpp"
 #include "kinetra/scenario.hpp"
 
 #include <algorithm>
@@ -85,13 +86,113 @@ void traceRow(std::ostream& out, const Engine& engine) {
         << ',' << s.intakeFlapClosure << '\n';
 }
 
+void driveTraceHeader(std::ostream& out) {
+    out << "time_s,x_m,y_m,yaw_deg,speed_m_s,speed_kmh,rpm,gear,target_gear,clutch,throttle,brake,steer,"
+           "track_s,lateral_m,laps,lap_time_s,best_lap_s,last_lap_s,off_track,"
+           "shaft_nm,clutch_torque_nm,clutch_slip_rad_s,wheel_torque_nm,clutch_locked\n";
+}
+
+void driveTraceRow(std::ostream& out, const DriveSession& session) {
+    const auto& vehicle = session.vehicleState();
+    const auto telemetry = session.telemetry();
+    out << telemetry.time << ',' << vehicle.x << ',' << vehicle.y << ',' << vehicle.yaw / degrees << ','
+        << telemetry.speed << ',' << telemetry.speedKmh << ',' << telemetry.rpm << ','
+        << telemetry.gear << ',' << telemetry.targetGear << ',' << telemetry.clutch << ','
+        << telemetry.throttle << ',' << telemetry.brake << ',' << telemetry.steer << ','
+        << session.projection().s << ',' << telemetry.lateral << ',' << telemetry.laps << ','
+        << telemetry.lapTime << ',' << telemetry.bestLapTime << ',' << telemetry.lastLapTime << ','
+        << (telemetry.offTrack ? 1 : 0) << ','
+        << session.engineState().shaftTorque << ',' << session.drivelineOutput().clutchTorque << ','
+        << session.drivelineOutput().slip << ',' << session.drivelineOutput().wheelTorque << ','
+        << (session.drivelineOutput().locked ? 1 : 0) << '\n';
+}
+
+int runDrive(EngineConfig cfg, double seconds, unsigned threads, bool cuda, bool autopilot,
+             bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
+             std::filesystem::path irFile, ExhaustSource source, AudioMix mix, int rate, double listener) {
+    DriveOptions options;
+    options.threads = threads;
+    options.cuda = cuda;
+    DriveSession session(std::move(cfg), {}, {}, defaultTrackConfig(), options);
+    std::unique_ptr<Acoustics> mixer;
+    std::unique_ptr<WavWriter> wav;
+    std::ofstream trace;
+    if (acoustics) {
+        mixer = std::make_unique<Acoustics>(rate, listener, 0, session.engine().config().intakeBranches() == 2);
+        mixer->setExhaustSource(source);
+        if (!irFile.empty()) mixer->loadImpulseResponse(irFile);
+    }
+    if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate);
+    if (!traceFile.empty()) {
+        trace.open(traceFile);
+        if (!trace) throw std::runtime_error("cannot open trace output");
+        trace << std::setprecision(10);
+        driveTraceHeader(trace);
+    }
+    const auto start = Clock::now();
+    double audioSeconds = 0, audioPeak = 0, squares = 0;
+    std::uint64_t audioFrames = 0, clips = 0;
+    double nextTrace = 0;
+    while (session.time() < seconds - 1e-12) {
+        DriverInput input = autopilot ? autopilotInput(session) : DriverInput{};
+        const double remaining = seconds - session.time();
+        const double chunk = std::min(0.005, remaining);
+        session.advance(input, chunk, [&](const EngineState& state) {
+            if (!mixer) return;
+            const auto begin = Clock::now();
+            const auto frames = mixer->update(state, mix);
+            audioSeconds += std::chrono::duration<double>(Clock::now() - begin).count();
+            for (int i = 0; i < frames.count; ++i) {
+                const auto frame = frames.values[i];
+                const double peak = std::max(std::abs(frame.left), std::abs(frame.right));
+                audioPeak = std::max(audioPeak, peak);
+                if (peak >= 1) ++clips;
+                squares += (frame.left * frame.left + frame.right * frame.right) * 0.5;
+                ++audioFrames;
+                if (wav) wav->append(frame);
+            }
+        });
+        if (trace.is_open() && session.time() >= nextTrace) {
+            driveTraceRow(trace, session);
+            nextTrace += 0.005;
+        }
+    }
+    if (wav) wav->finish();
+    if (trace.is_open()) {
+        trace.close();
+        if (!trace) throw std::runtime_error("trace write failed");
+    }
+    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    const auto telemetry = session.telemetry();
+    const auto& profile = session.engine().profile();
+    std::cout << std::setprecision(10)
+              << "scenario=drive autopilot=" << (autopilot ? 1 : 0)
+              << " cells=" << session.engine().cellCount()
+              << " backend=" << (cuda ? "cuda" : "cpu")
+              << " threads=" << threads << " steps=" << profile.steps
+              << " retries=" << profile.retries << " first_order_steps=" << profile.firstOrder << '\n'
+              << "sim_s=" << telemetry.time << " wall_s=" << wall
+              << " real_time_factor=" << telemetry.time / wall
+              << " audio_s=" << audioSeconds << '\n'
+              << "final_speed_kmh=" << telemetry.speedKmh << " final_rpm=" << telemetry.rpm
+              << " gear=" << telemetry.gear << " clutch=" << telemetry.clutch
+              << " laps=" << telemetry.laps << " best_lap_s=" << telemetry.bestLapTime
+              << " last_lap_s=" << telemetry.lastLapTime
+              << " x_m=" << session.vehicleState().x << " y_m=" << session.vehicleState().y
+              << " off_track=" << (telemetry.offTrack ? 1 : 0) << '\n';
+    if (mixer) std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
+                         << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
+                         << " clipped_frames=" << clips << '\n';
+    return 0;
+}
+
 int run(int argc, char** argv) {
     std::filesystem::path configFile, wavFile, traceFile, irFile;
     std::string_view name = "start";
     double seconds = 2.4, fixed = 0, listener = 1.65;
     int rate = 48000;
     unsigned threads = 1;
-    bool acoustics = false, cuda = false;
+    bool acoustics = false, cuda = false, drive = false, autopilot = false;
     ExhaustSource source = ExhaustSource::runner;
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
@@ -101,6 +202,7 @@ int run(int argc, char** argv) {
             std::cout << "kinetra_cli [--config FILE] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
+                         "            [--drive] [--autopilot]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
                          "            [--target-rpm RPM --pedal FRACTION] (dyno-hold)\n"
                          "Scenarios:";
@@ -109,6 +211,8 @@ int run(int argc, char** argv) {
             return 0;
         }
         if (key == "--audio") { acoustics = true; continue; }
+        if (key == "--drive") { drive = true; continue; }
+        if (key == "--autopilot") { drive = true; autopilot = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
@@ -151,6 +255,9 @@ int run(int argc, char** argv) {
     if (!validScenario(name) || !(seconds > 0 && seconds < 600) || fixed < 0)
         throw std::invalid_argument("invalid scenario, duration or fixed timestep");
     auto cfg = loadConfig(configFile.empty() ? defaultConfigPath(argv[0]) : configFile);
+    if (drive)
+        return runDrive(std::move(cfg), seconds, threads, cuda, autopilot, acoustics,
+                        wavFile, traceFile, irFile, source, mix, rate, listener);
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
         if (!targetRpm || !pedal || *targetRpm <= cfg.idleRpm || *targetRpm >= cfg.limitRpm - 180 ||

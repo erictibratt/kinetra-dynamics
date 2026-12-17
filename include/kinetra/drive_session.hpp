@@ -1,0 +1,111 @@
+#pragma once
+
+#include "kinetra/driveline.hpp"
+#include "kinetra/engine.hpp"
+#include "kinetra/track.hpp"
+#include "kinetra/vehicle.hpp"
+
+#include <functional>
+#include <memory>
+
+namespace kinetra {
+
+struct DriveOptions {
+    bool automaticClutch{true};
+    bool automaticShift{true};
+    double shiftTime{0.16};         // s with clutch cut
+    double clutchEngageTime{0.22};  // s ramp at full demand
+    double clutchReleaseTime{0.05}; // s ramp
+    double steeringSmoothing{0.08}; // s time constant
+    double steeringAssistLimit{7.0}; // m/s^2 lateral acceleration target at speed
+    unsigned threads{};             // 0 keeps engine defaults
+    bool cuda{};
+    bool tractionControl{true};
+    bool antiLockBrakes{true};
+};
+
+struct DriverInput {
+    double throttle{};
+    double brake{};
+    double steer{};      // -1..1, positive left
+    double handbrake{};
+    double clutch{};     // used when automaticClutch is false
+    bool shiftUp{};
+    bool shiftDown{};
+    bool reset{};
+    bool ignition{true};
+};
+
+struct DriveTelemetry {
+    double time{}, speed{}, rpm{}, speedKmh{};
+    double throttle{}, brake{}, steer{}, clutch{};
+    double lateral{}, trackDistance{};
+    double lapTime{}, bestLapTime{}, lastLapTime{};
+    int gear{}, targetGear{}, laps{};
+    bool shifting{}, offTrack{}, wrongWay{}, engineRunning{}, stalled{};
+};
+
+[[nodiscard]] TrackConfig defaultTrackConfig();
+
+class DriveSession {
+public:
+    DriveSession(EngineConfig engineConfig,
+                 DrivelineConfig drivelineConfig = {},
+                 VehicleConfig vehicleConfig = {},
+                 TrackConfig trackConfig = defaultTrackConfig(),
+                 DriveOptions options = {});
+
+    void reset();
+    double advance(const DriverInput& input, double maxSimulationTime,
+                   const std::function<void(const EngineState&)>& onEngineState = {});
+
+    [[nodiscard]] const Engine& engine() const { return *engine_; }
+    [[nodiscard]] const EngineState& engineState() const { return engine_->state(); }
+    [[nodiscard]] const Driveline& driveline() const { return driveline_; }
+    [[nodiscard]] const DrivelineOutput& drivelineOutput() const { return drivelineOutput_; }
+    [[nodiscard]] const Vehicle& vehicle() const { return vehicle_; }
+    [[nodiscard]] const VehicleState& vehicleState() const { return vehicle_.state(); }
+    [[nodiscard]] const Track& track() const { return track_; }
+    [[nodiscard]] const Track::Projection& projection() const { return projection_; }
+    [[nodiscard]] const LapTimer& lapTimer() const { return lapTimer_; }
+    [[nodiscard]] const DriveOptions& options() const { return options_; }
+    [[nodiscard]] DriveTelemetry telemetry() const;
+    [[nodiscard]] double time() const { return engine_->state().time; }
+    [[nodiscard]] int gear() const { return gear_; }
+    [[nodiscard]] int targetGear() const { return targetGear_; }
+    [[nodiscard]] bool shifting() const { return shiftTimer_ > 0; }
+    [[nodiscard]] double clutchEngagement() const { return clutch_; }
+    [[nodiscard]] bool offTrack() const { return !track_.onTrack(projection_.lateral); }
+
+private:
+    void updateTransmission(const DriverInput& input, bool shiftUp, bool shiftDown, double dt);
+    void updateTrack();
+
+    std::unique_ptr<Engine> engine_;
+    Driveline driveline_;
+    Vehicle vehicle_;
+    Track track_;
+    LapTimer lapTimer_;
+    DriveOptions options_;
+    Track::Projection projection_{};
+    DrivelineOutput drivelineOutput_{};
+    double surfaceGrip_{1.0};
+    double previousEngineStep_{1e-5};
+    double trackTimer_{};
+    double steeringState_{};
+    double throttleDemand_{}, brakeDemand_{}, steerDemand_{};
+    double engineThrottleCommand_{};
+    double clutch_{};
+    double shiftTimer_{};
+    double lastLapTime_{};
+    double stallTimer_{};
+    int gear_{1}, targetGear_{1};
+    bool starting_{true};
+    bool wrongWay_{};
+    bool revMatchCut_{};
+};
+
+// Simple pure-pursuit autopilot used by scripted tests and the drive demo.
+[[nodiscard]] DriverInput autopilotInput(const DriveSession& session);
+
+} // namespace kinetra

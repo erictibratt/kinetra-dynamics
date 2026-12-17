@@ -71,7 +71,8 @@ void Vehicle::step(double dt, const VehicleInput& input, double drivenAxleTorque
     if (!std::isfinite(drivenAxleTorque) || !std::isfinite(reflectedDrivenInertia)
         || reflectedDrivenInertia < 0)
         throw std::invalid_argument("invalid driven axle torque or reflected inertia");
-    if (!std::isfinite(input.steer) || !std::isfinite(input.brake) || !std::isfinite(input.handbrake))
+    if (!std::isfinite(input.steer) || !std::isfinite(input.brake) || !std::isfinite(input.handbrake)
+        || !std::isfinite(input.surfaceGrip) || !(input.surfaceGrip > 0))
         throw std::invalid_argument("invalid vehicle inputs");
 
     const double steer = std::clamp(input.steer, -1.0, 1.0) * config_.maxSteerAngle;
@@ -133,7 +134,8 @@ void Vehicle::step(double dt, const VehicleInput& input, double drivenAxleTorque
         slipRatio += (targetSlipRatio - slipRatio) * factor;
         slipAngle += (targetSlipAngle - slipAngle) * factor;
 
-        const auto force = tireForces(config_.tire, normalLoad[static_cast<std::size_t>(i)], slipRatio, slipAngle);
+        const auto force = tireForces(config_.tire, normalLoad[static_cast<std::size_t>(i)], slipRatio,
+                                      slipAngle, input.surfaceGrip);
         const double rollingResistance = tireRollingResistance(config_.tire,
             normalLoad[static_cast<std::size_t>(i)], vLong);
         const double forceLong = force.longitudinal + rollingResistance;

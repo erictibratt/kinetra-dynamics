@@ -5,7 +5,7 @@ Read `AGENTS.md`, `PROJECT_PLAN.md`, `PROGRESS.md`, `NEXT_STEPS.md` and the rele
 
 ## Current state
 
-The project is a working native Windows engine test bench at the M9 review stage. The previous committed checkpoints are `Add Windows playback latency probe and long-run audio diagnostics` on top of `c3a62a9` and `Keep validated CFD optimizations and hybrid-core worker defaults` (`65d9885`). On top of `65d9885`, this session replaced the exhaust acoustic chain while preserving physics parity; see "Exhaust acoustic chain upgrade (2026-12-17)" below.
+The project is a working native Windows engine test bench at the M9 review stage with a playable top-down drive mode. The previous committed checkpoints are `Add Windows playback latency probe and long-run audio diagnostics` on top of `c3a62a9` and `Keep validated CFD optimizations and hybrid-core worker defaults` (`65d9885`). On top of `65d9885`, the audio chain upgrade (`0b79c21`), driveline core (`e49ae82`), tire/vehicle/track cores (`cea7781`) and the drive baseline were added while preserving zero-load physics parity; see the sections below and `DRIVELINE_PLAN.md`.
 
 The items carried over from the earlier session are:
 
@@ -32,17 +32,25 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 ./scripts/build.ps1 -Cuda -Test -Install -ToolchainRoot '../Fluid Sim 3D/.tools'
 ```
 
-- CPU build: 2/2 tests pass (`validation` 0.47 s, `engine_operations` 7.54 s).
-- CUDA build (arch 86): 4/4 tests pass (`validation` 0.50 s, `engine_operations` 7.33 s, `cuda_parity` 0.22 s, `cuda_engine_conservation` 10.43 s).
-- `out/` currently contains the CUDA-enabled release installed by the second command.
+- CPU build: 2/2 tests pass (`validation` 14.80 s, `engine_operations` 7.32 s).
+- CUDA build (arch 86): 4/4 tests pass (`validation` 14.62 s, `engine_operations` 7.26 s, `cuda_parity` 0.24 s, `cuda_engine_conservation` 10.96 s).
+- `out/` contains the installed release (`kinetra.exe`, `kinetra_drive.exe`, `kinetra_cli.exe`, `kinetra_bench.exe`, `kinetra_latency.exe`, configs).
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
+
+## Playable drive baseline (2026-12-17)
+
+- New/changed files: `include/kinetra/drive_session.hpp`, `src/drive_session.cpp` (Engine+Driveline+Vehicle+Track session, automatic starter/clutch/shift, TC/ABS, steering assist, reset, telemetry, lap timing, pure-pursuit autopilot); `include/kinetra/vehicle.hpp`/`src/vehicle.cpp` (per-step `surfaceGrip` for off-track grip); `src/drive_desktop.cpp` + `kinetra_drive` CMake target (top-down Win32/GDI drive app); `src/cli.cpp` (`--drive`, `--autopilot`, drive trace + audio/WAV path); `tests/validation.cpp` (`driveSession` regression); docs.
+- Defaults are provisional R8-class RWD estimates and a procedural 14 m-wide oval (45 m corner radius, ±70 m straights, ~563 m lap); the vehicle uses the open-differential rear-axle split. Automatic clutch and automatic shift are on by default; `DriveOptions::automaticShift=false` allows sequential manual shifting. Set `threads`/`cuda` through `DriveOptions`.
+- Controls in `kinetra_drive.exe`: W/Up throttle, S/Down brake, A/D or Left/Right steer, Space handbrake, E/Shift up, Q/Ctrl down, R reset, Esc quit, mouse wheel zoom. HUD: speed, RPM/gear/shift, throttle/brake/clutch/steer bars, lap/best/last, track-limit/wrong-way/stalled/engine-running notices, FPS, physics pacing and audio queue/starved count. `--autopilot --capture file.bmp --log file.txt --seconds N`, `--threads N`, `--ir FILE.wav`, `--source runner|tailpipe`, `--cuda` are supported.
+- Desktop worker runs `DriveSession::advance` in <=6 ms chunks against wall time + 120 ms simulation lead, pushes generated frames into the 16,384-frame `AudioQueue` feeding the 256-frame/6-buffer `WavePlayer`, and publishes snapshots at ~80 Hz. The window primes the ring before opening the WaveOut device; this removed the initial ~30-block startup starvation seen with the earlier unprimed start.
+- Verified: CPU 2/2 and CUDA 4/4 tests pass; zero-load `start` trace byte-identical (`3,305,464` bytes, SHA-256 `29BC1ACB...D9940F2`); headless 3 s `--drive --autopilot --audio` produced 143,999 frames, peak 0.461, 0 clipping, 1.055× RTF; 45 s desktop autopilot completed one lap in `34.6506 s` at 1.00× physics pacing, 62 FPS, zero starved blocks/drains; posted-key manual throttle reached 108.8 km/h in 3rd gear and manual steering left the track with the low-grip state, both with zero starved audio blocks. See `VALIDATION.md#playable-drive-baseline` for details.
+- Remaining drive work: human feel/listening evaluation, JSON vehicle/track/driveline presets, recorded replay files, measured parameter calibration, AWD/LSD, chase/cockpit cameras, gamepad support, suspension/elevation/kerbs, tire/road audio and ghost/AI. The engine full-load throughput deficit (about 0.87× on four workers) still can starve audio in heavier driving conditions; the drive baseline measured 1.00× on 10 threads during the autopilot lap and manual smoke runs, but this is not a guarantee across machines.
 
 ## Driveline Phases 1-3 core (2026-12-17)
 
 - Phase 1 (`e49ae82`): `Driveline` clutch/gearbox/final-drive/energy core and engine crank load port; unit and engine-port tests; CLI zero-load trace parity.
-- Phase 2 core (working tree): `include/kinetra/tire.hpp`/`src/tire.cpp` combined-slip tire with load sensitivity and rolling resistance; `include/kinetra/vehicle.hpp`/`src/vehicle.cpp` planar 3-DOF four-wheel chassis, quasi-static weight transfer, aero, four-wheel brakes/static hold and RWD axle load API. Tests: tire peak fraction 1.000, straight acceleration 7.34 m/s after 2 s with zero lateral drift, braking final speed 0.28 m/s after 5 s, left steer yaw rate +0.59 rad/s and lateral acceleration 10.3 m/s^2.
-- Phase 3 core (working tree): `include/kinetra/track.hpp`/`src/track.cpp` closed centerline arc-length sampling, projection/lateral distance, grip limits and `LapTimer` start/finish/wrong-way logic, tested with a 100 m-radius synthetic circle.
-- Remaining: JSON vehicle/track configs, Engine+Driveline+Vehicle+Track headless loop/CLI, multi-rate integration, desktop drive view/HUD/controls, AWD/differential refinement, shift timing/driver aids, elevation/suspension and optional audio layers.
+- Phase 2 (`cea7781`): `include/kinetra/tire.hpp`/`src/tire.cpp` combined-slip tire with load sensitivity and rolling resistance; `include/kinetra/vehicle.hpp`/`src/vehicle.cpp` planar 3-DOF four-wheel chassis, quasi-static weight transfer, aero, four-wheel brakes/static hold and RWD axle load API. Tests: tire peak fraction 1.000, straight acceleration 7.34 m/s after 2 s with zero lateral drift, braking final speed 0.28 m/s after 5 s, left steer yaw rate +0.59 rad/s and lateral acceleration 10.3 m/s^2.
+- Phase 3 core (`cea7781`): `include/kinetra/track.hpp`/`src/track.cpp` closed centerline arc-length sampling, projection/lateral distance, grip limits and `LapTimer` start/finish/wrong-way logic, tested with a 100 m-radius synthetic circle; Phase 3 integration completed in the playable drive baseline above.
 
 ## Driveline Phase 1 (2026-12-17)
 
@@ -130,7 +138,7 @@ Sanity check: `out/kinetra_bench.exe --cells 1000 --steps 96` measured 30.36 M C
 
 ## Remaining task order (suggested)
 
-1. Commit the verified latency work and this handoff if the working tree is still dirty.
+1. Drive refinements: add JSON vehicle/track/driveline presets, recorded replay files, calibration/tuning of the provisional RWD parameters, AWD/LSD, chase/cockpit cameras, gamepad support and optional tire/road audio. Re-run `kinetra_drive.exe --autopilot --seconds 45 --log ... --capture ...` after changes.
 2. Investigate and reduce twin-inlet full-load cost; target ≥1.0× first, then 2× headroom. Re-run `scripts/benchmark.ps1 -Cuda`, `scripts/mesh_study.py`, and the 60/120 s desktop captures to confirm no numerical regression.
 3. Add a physical loopback run for `kinetra_latency --input` and record the result in `AUDIO_QUALITY.md`.
 4. Wired/acoustic latency, long-session heap check, CUDA sanitizer when a working debugger interface is available.
@@ -153,6 +161,11 @@ Sanity check: `out/kinetra_bench.exe --cells 1000 --steps 96` measured 30.36 M C
 
 # Desktop capture (replace 120 with duration; --threads 4 default is 4 but pass explicitly)
 ./out/kinetra.exe --capture captures/x.bmp --log captures/x.txt --seconds 120 --threads 4 --scenario full-load
+
+# Drive mode (interactive, or scripted smoke captures)
+./out/kinetra_drive.exe --config configs/v8.json
+./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 45 --threads 10 --capture captures/drive.bmp --log captures/drive.txt
+./out/kinetra_cli.exe --config configs/v8.json --drive --autopilot --seconds 45 --threads 10 --trace captures/drive.csv --audio --wav captures/drive.wav
 
 # Existing benchmark/audio scripts
 ./scripts/benchmark.ps1 -Cuda

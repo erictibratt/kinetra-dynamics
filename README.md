@@ -2,9 +2,22 @@
 
 Kinetra is a native Windows engine test bench for an Audi-inspired 4.2 L crossplane V8. It combines independent cylinder thermodynamics, bidirectional compressible intake and exhaust flow, a torque-driven crankshaft, an interactive OpenGL viewport and physically sourced stereo audio.
 
-Run `out\kinetra.exe` after building. Click **Start** to crank the engine. Adjust **Throttle** and **Dyno brake** to change the operating point. **Torque load** switches between manual brake torque and a speed-holding brake controller. The viewport toolbar selects the cutaway, exploded and gas field modes. Drag to orbit, right-drag to pan and scroll to zoom. Space pauses, Enter engages the starter, and Home resets the camera. **Step** advances one physics step while paused.
+Run `out\kinetra.exe` after building for the engine test bench. Click **Start** to crank the engine. Adjust **Throttle** and **Dyno brake** to change the operating point. **Torque load** switches between manual brake torque and a speed-holding brake controller. The viewport toolbar selects the cutaway, exploded and gas field modes. Drag to orbit, right-drag to pan and scroll to zoom. Space pauses, Enter engages the starter, and Home resets the camera. **Step** advances one physics step while paused.
 
 **Edit JSON**, **Open engine** and **Save engine** expose the entire configuration. Applying an edit rebuilds the simulation and procedural geometry. **Components** controls individual subsystem visibility. Choose an audio device, buffer size or source layer in the side panel. **Record WAV** writes the generated engine stream. **Device test tone** checks the Windows playback path.
+
+## Drive mode
+
+Run `out\kinetra_drive.exe --config configs/v8.json` for the playable top-down driving view. The engine starts automatically; use **W/Up** for throttle, **S/Down** for brake, **A/D** or **Left/Right** to steer, **Space** for handbrake, **E/Shift** to upshift, **Q/Ctrl** to downshift, **R** to reset the car on the start line and **Esc** to quit. Mouse wheel zooms the camera. Automatic clutch and shifting are enabled by default, and the HUD shows speed, RPM/gear, pedals, clutch, steering, lap/best/last times, off-track state, FPS, physics pacing and audio queue health. The car, driveline, tire and oval parameters are provisional estimates.
+
+For scripted smoke tests and headless driving, use:
+
+```powershell
+./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 45 --threads 10 --capture captures/drive.bmp --log captures/drive.txt
+./out/kinetra_cli.exe --config configs/v8.json --drive --autopilot --seconds 45 --threads 10 --trace captures/drive.csv --audio --wav captures/drive.wav
+```
+
+The desktop drive app uses GDI for the top-down track/car/HUD and the shared WaveOut playback module for engine audio; `--ir FILE.wav` and `--source runner|tailpipe` select the exhaust conditioning source as in the engine bench.
 
 ## Build on Windows
 

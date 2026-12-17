@@ -2,6 +2,7 @@
 #include "kinetra/audio.hpp"
 #include "kinetra/audio_probe.hpp"
 #include "kinetra/driveline.hpp"
+#include "kinetra/drive_session.hpp"
 #include "kinetra/pipe.hpp"
 #include "kinetra/scenario.hpp"
 #include "kinetra/tire.hpp"
@@ -1001,6 +1002,123 @@ void trackTest() {
     check(wrongWay.wrongWay, "lap timer wrong-way detection");
 }
 
+void driveSession(const EngineConfig& cfg) {
+    DriveOptions options;
+    options.threads = defaultWorkerCount();
+    DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+    check(session.gear() == 1 && session.targetGear() == 1 && session.telemetry().laps == 0,
+          "drive session initial state");
+    check(!session.offTrack() && std::abs(session.vehicleState().speed()) < 1e-12,
+          "drive session starts at rest on the line");
+
+    std::size_t callbacks = 0;
+    double previousStamp = 0;
+    bool monotonic = true;
+    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2);
+    std::uint64_t audioFrames = 0;
+    double audioPeak = 0;
+    bool audioFinite = true;
+    auto onState = [&](const EngineState& state) {
+        if (!(state.time > previousStamp)) monotonic = false;
+        previousStamp = state.time;
+        ++callbacks;
+        const auto frames = mixer.update(state);
+        audioFrames += static_cast<std::uint64_t>(frames.count);
+        for (int i = 0; i < frames.count; ++i) {
+            const auto sample = frames.values[i];
+            if (!std::isfinite(sample.left) || !std::isfinite(sample.right)) audioFinite = false;
+            audioPeak = std::max({audioPeak, double(std::abs(sample.left)), double(std::abs(sample.right))});
+        }
+    };
+
+    // Idle start: the starter cranks automatically and settles near idle in neutral.
+    for (int i = 0; i < 85; ++i) session.advance(DriverInput{}, 0.02, onState);
+    metric("drive idle RPM", session.engineState().rpm());
+    check(session.telemetry().engineRunning && session.engineState().rpm() > 600
+          && session.engineState().rpm() < 1300, "drive automatic engine start and idle");
+    check(callbacks > 100 && monotonic, "drive engine callback per simulation state");
+
+    // Full-throttle straight launch through the automatic clutch and gearbox.
+    DriverInput launch;
+    launch.throttle = 0.85;
+    for (int i = 0; i < 650; ++i) session.advance(launch, 0.005, onState);
+    const auto launched = session.telemetry();
+    metric("drive launch speed km/h", launched.speedKmh);
+    metric("drive launch RPM", launched.rpm);
+    metric("drive launch gear", launched.gear);
+    metric("drive launch audio frames", double(audioFrames));
+    check(launched.speedKmh > 40 && launched.gear >= 2 && !launched.offTrack,
+          "drive launch, automatic upshift and track retention");
+    check(std::isfinite(launched.speed) && std::isfinite(launched.rpm)
+          && std::isfinite(session.vehicleState().yawRate)
+          && std::isfinite(session.vehicleState().vx) && std::isfinite(session.vehicleState().vy),
+          "drive state remains finite");
+    check(std::abs(double(audioFrames) - session.time() * 48000) < 2.0 && audioFinite
+          && audioPeak > 1e-4 && audioPeak < 1.0, "drive audio callback contract");
+    check(session.engine().profile().retries == 0, "drive engine integration stability");
+
+    // Autopilot completes the first corner and stays on the asphalt.
+    const double startS = session.projection().s;
+    double progressed = startS;
+    double maxLateral = 0;
+    bool anyOffTrack = false;
+    for (int i = 0; i < 700; ++i) {
+        const auto input = autopilotInput(session);
+        session.advance(input, 0.01, onState);
+        maxLateral = std::max(maxLateral, std::abs(session.projection().lateral));
+        anyOffTrack = anyOffTrack || session.offTrack();
+    }
+    const auto driven = session.telemetry();
+    double advance = session.projection().s - startS;
+    if (advance < 0) advance += session.track().length();
+    metric("drive autopilot advance m", advance);
+    metric("drive autopilot max lateral m", maxLateral);
+    metric("drive autopilot speed km/h", driven.speedKmh);
+    check(std::isfinite(driven.speed) && std::isfinite(driven.rpm) && !anyOffTrack,
+          "drive autopilot stays on track with finite telemetry");
+    check(advance > 90.0 && maxLateral < 7.0, "drive autopilot makes corner progress");
+    check(!session.engine().profile().retries, "drive autopilot stability");
+
+    // Reset through the input flag restores vehicle/lap state while the engine keeps running.
+    DriverInput reset;
+    reset.reset = true;
+    session.advance(reset, 0.005, onState);
+    const auto afterReset = session.telemetry();
+    check(afterReset.speedKmh < 0.01 && afterReset.gear == 1 && afterReset.laps == 0
+          && afterReset.lapTime == 0 && !afterReset.offTrack && afterReset.engineRunning,
+          "drive reset preserves running engine and resets track state");
+
+    // Manual steering command changes heading after the launch.
+    for (int i = 0; i < 260; ++i) session.advance(launch, 0.005, onState);
+    const double yawBefore = session.vehicleState().yaw;
+    DriverInput corner;
+    corner.throttle = 0.4;
+    corner.steer = 1.0;
+    for (int i = 0; i < 160; ++i) session.advance(corner, 0.005, onState);
+    metric("drive manual steer yaw change rad", session.vehicleState().yaw - yawBefore);
+    check(session.vehicleState().yaw > yawBefore + 0.05, "drive manual left steering yaws vehicle");
+    check(std::isfinite(session.vehicleState().vx) && std::isfinite(session.vehicleState().vy),
+          "drive manual steering finite");
+
+    // Sequential manual shift request passes through the shift timer.
+    DriveOptions manualOptions;
+    manualOptions.automaticShift = false;
+    manualOptions.threads = options.threads;
+    DriveSession manual(cfg, {}, {}, defaultTrackConfig(), manualOptions);
+    for (int i = 0; i < 40; ++i) manual.advance(DriverInput{}, 0.02);
+    for (int i = 0; i < 200; ++i) manual.advance(launch, 0.005);
+    DriverInput request;
+    request.throttle = 0.85;
+    request.shiftUp = true;
+    manual.advance(request, 0.005);
+    check(manual.targetGear() == 2 && manual.gear() == 1 && manual.shifting(),
+          "manual upshift requests next gear");
+    request.shiftUp = false;
+    for (int i = 0; i < 60; ++i) manual.advance(request, 0.005);
+    metric("manual shift gear after timer", manual.gear());
+    check(manual.gear() == 2 && !manual.shifting(), "manual upshift engages after shift time");
+}
+
 void engineOperations(EngineConfig cfg,bool cuda) {
     cfg.crossover=cuda?2:0;
     Engine engine(cfg);
@@ -1115,6 +1233,7 @@ int main(int argc, char** argv) {
             driveline(loadConfig(argv[1]));
             vehicle();
             trackTest();
+            driveSession(loadConfig(argv[1]));
             geometryFlow();
             expansion();
             preparedStepLimit();
