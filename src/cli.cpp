@@ -89,7 +89,10 @@ void traceRow(std::ostream& out, const Engine& engine) {
 void driveTraceHeader(std::ostream& out) {
     out << "time_s,x_m,y_m,yaw_deg,speed_m_s,speed_kmh,rpm,gear,target_gear,clutch,throttle,brake,steer,"
            "track_s,lateral_m,laps,lap_time_s,best_lap_s,last_lap_s,off_track,"
-           "shaft_nm,clutch_torque_nm,clutch_slip_rad_s,wheel_torque_nm,clutch_locked\n";
+           "shaft_nm,clutch_torque_nm,clutch_slip_rad_s,wheel_torque_nm,clutch_locked,"
+           "z_m,roll_deg,pitch_deg,load_fl_n,load_fr_n,load_rl_n,load_rr_n,"
+           "susp_fl_m,susp_fr_m,susp_rl_m,susp_rr_m,"
+           "drive_fl_nm,drive_fr_nm,drive_rl_nm,drive_rr_nm\n";
 }
 
 void driveTraceRow(std::ostream& out, const DriveSession& session) {
@@ -104,7 +107,14 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
         << (telemetry.offTrack ? 1 : 0) << ','
         << session.engineState().shaftTorque << ',' << session.drivelineOutput().clutchTorque << ','
         << session.drivelineOutput().slip << ',' << session.drivelineOutput().wheelTorque << ','
-        << (session.drivelineOutput().locked ? 1 : 0) << '\n';
+        << (session.drivelineOutput().locked ? 1 : 0) << ','
+        << vehicle.z << ',' << vehicle.roll / degrees << ',' << vehicle.pitch / degrees << ','
+        << vehicle.normalLoad[0] << ',' << vehicle.normalLoad[1] << ','
+        << vehicle.normalLoad[2] << ',' << vehicle.normalLoad[3] << ','
+        << vehicle.suspensionCompression[0] << ',' << vehicle.suspensionCompression[1] << ','
+        << vehicle.suspensionCompression[2] << ',' << vehicle.suspensionCompression[3] << ','
+        << session.drivelineWheels().wheelTorque[0] << ',' << session.drivelineWheels().wheelTorque[1] << ','
+        << session.drivelineWheels().wheelTorque[2] << ',' << session.drivelineWheels().wheelTorque[3] << '\n';
 }
 
 int runDrive(EngineConfig cfg, double seconds, unsigned threads, bool cuda, bool autopilot,

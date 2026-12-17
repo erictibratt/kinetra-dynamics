@@ -26,6 +26,8 @@ void TireConfig::validate() const {
     requireFinite(relaxationLength, "tire relaxation length");
     requireFinite(lowSpeed, "tire low-speed floor");
     requireFinite(rollingResistance, "tire rolling resistance");
+    requireFinite(camberStiffness, "tire camber stiffness");
+    requireFinite(camberGripLoss, "tire camber grip loss");
     if (!(radius > 0)) throw std::invalid_argument("tire radius must be positive");
     if (!(peakFriction > 0)) throw std::invalid_argument("tire peak friction must be positive");
     if (!(peakSlipRatio > 0)) throw std::invalid_argument("tire peak slip ratio must be positive");
@@ -36,18 +38,23 @@ void TireConfig::validate() const {
         throw std::invalid_argument("tire load parameters out of range");
     if (!(relaxationLength >= 0 && lowSpeed > 0 && rollingResistance >= 0))
         throw std::invalid_argument("tire relaxation or rolling resistance out of range");
+    if (!(camberStiffness >= 0 && camberGripLoss >= 0))
+        throw std::invalid_argument("tire camber parameters out of range");
 }
 
 TireForce tireForces(const TireConfig& config, double normalLoad,
-                     double slipRatio, double slipAngle, double gripScale) {
+                     double slipRatio, double slipAngle, double gripScale, double camber) {
     if (!(normalLoad > 0) || !std::isfinite(slipRatio) || !std::isfinite(slipAngle)
-        || !std::isfinite(gripScale) || !(gripScale > 0)) return {};
+        || !std::isfinite(gripScale) || !(gripScale > 0) || !std::isfinite(camber)) return {};
     const double loadRatio = std::clamp(normalLoad / config.loadReference, 0.05, 3.0);
     const double loadScale = std::clamp(1.0 - config.loadSensitivity * (loadRatio - 1.0), 0.35, 1.35);
-    const double friction = config.peakFriction * gripScale * loadScale;
+    const double camberAngle = std::clamp(camber, -0.6, 0.6);
+    const double friction = config.peakFriction * gripScale * loadScale
+                          * std::max(0.2, 1.0 - config.camberGripLoss * std::abs(camberAngle));
     const double normalizedRatio = slipRatio / config.peakSlipRatio;
     const double lateralTangent = std::tan(std::clamp(slipAngle, -1.25, 1.25));
-    const double normalizedAngle = -lateralTangent / std::tan(config.peakSlipAngle);
+    const double normalizedAngle = -(lateralTangent + config.camberStiffness * camberAngle)
+                                 / std::tan(config.peakSlipAngle);
     const double slipMagnitude = std::hypot(normalizedRatio, normalizedAngle);
     if (!(slipMagnitude > 1e-12)) return {};
     const double bs = config.shapeB * slipMagnitude;

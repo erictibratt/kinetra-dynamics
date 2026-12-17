@@ -41,6 +41,14 @@ struct DriveTelemetry {
     double throttle{}, brake{}, steer{}, clutch{};
     double lateral{}, trackDistance{};
     double lapTime{}, bestLapTime{}, lastLapTime{};
+    double z{}, roll{}, pitch{};
+    std::array<double, 4> wheelSlipRatio{};
+    std::array<double, 4> normalLoad{};
+    std::array<double, 4> suspensionCompression{};
+    std::array<double, 4> wheelOmega{};
+    std::array<double, 4> wheelLongitudinalForce{};
+    std::array<double, 4> wheelLateralForce{};
+    std::array<double, 4> wheelDriveTorque{};
     int gear{}, targetGear{}, laps{};
     bool shifting{}, offTrack{}, wrongWay{}, engineRunning{}, stalled{};
 };
@@ -63,6 +71,7 @@ public:
     [[nodiscard]] const EngineState& engineState() const { return engine_->state(); }
     [[nodiscard]] const Driveline& driveline() const { return driveline_; }
     [[nodiscard]] const DrivelineOutput& drivelineOutput() const { return drivelineOutput_; }
+    [[nodiscard]] const WheelDrivelineOutput& drivelineWheels() const { return drivelineWheels_; }
     [[nodiscard]] const Vehicle& vehicle() const { return vehicle_; }
     [[nodiscard]] const VehicleState& vehicleState() const { return vehicle_.state(); }
     [[nodiscard]] const Track& track() const { return track_; }
@@ -89,7 +98,13 @@ private:
     DriveOptions options_;
     Track::Projection projection_{};
     DrivelineOutput drivelineOutput_{};
+    WheelDrivelineOutput drivelineWheels_{};
     double surfaceGrip_{1.0};
+    double surfaceHeight_{};
+    double surfaceSlopeX_{};
+    double surfaceSlopeY_{};
+    double surfaceRefX_{};
+    double surfaceRefY_{};
     double previousEngineStep_{1e-5};
     double trackTimer_{};
     double steeringState_{};

@@ -20,6 +20,8 @@ struct TireConfig {
     double relaxationLength{0.50};    // m
     double lowSpeed{1.0};             // m/s floor for slip and relaxation
     double rollingResistance{0.012};  // dimensionless coefficient
+    double camberStiffness{0.85};     // rad of effective slip angle per rad camber
+    double camberGripLoss{0.15};      // relative peak friction loss per rad |camber|
 
     void validate() const;
 };
@@ -33,9 +35,12 @@ struct TireForce {
 // Combined-slip Magic-Formula-shaped tire force. Slip ratio kappa is positive
 // when the wheel spins faster than the ground; slip angle alpha is the wheel
 // frame lateral velocity angle (positive when the contact patch slides left).
-// The lateral force opposes that lateral slip.
+// The lateral force opposes that lateral slip. Camber is the wheel inclination
+// in radians (positive leaning left); it adds camber thrust and slightly
+// reduces peak grip.
 [[nodiscard]] TireForce tireForces(const TireConfig& config, double normalLoad,
-                                   double slipRatio, double slipAngle, double gripScale = 1.0);
+                                   double slipRatio, double slipAngle, double gripScale = 1.0,
+                                   double camber = 0.0);
 [[nodiscard]] double tireRollingResistance(const TireConfig& config, double normalLoad,
                                            double longitudinalVelocity);
 

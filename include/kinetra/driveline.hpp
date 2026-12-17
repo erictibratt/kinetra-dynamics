@@ -6,6 +6,8 @@
 
 namespace kinetra {
 
+enum class DriveLayout { rearWheelDrive = 0, frontWheelDrive = 1, allWheelDrive = 2 };
+
 // Driveline parameters are provisional defaults. Gear ratios and clutch/brake
 // capacities need vehicle measurements before being treated as calibrated.
 struct DrivelineConfig {
@@ -16,6 +18,16 @@ struct DrivelineConfig {
     double maxClutchTorque{650.0}; // N m at full engagement
     double gearboxInertia{0.02};   // kg m^2 on the gearbox input shaft
     double maxBrakeTorque{12000.0}; // N m at the driven axle at full pedal
+
+    // Per-wheel torque distribution and limited-slip coupling (provisional).
+    DriveLayout layout{DriveLayout::allWheelDrive};
+    double frontTorqueShare{0.40};       // AWD centre-differential static front share
+    double rearLsdStiffness{900.0};      // N m per rad/s rear wheel speed difference
+    double rearLsdTorqueCapacity{250.0}; // N m maximum rear left/right transfer
+    double frontLsdStiffness{600.0};
+    double frontLsdTorqueCapacity{150.0};
+    double centreLsdStiffness{1200.0};   // N m per rad/s front/rear axle average difference
+    double centreLsdTorqueCapacity{300.0};
 
     [[nodiscard]] int gearCount() const { return static_cast<int>(gearRatios.size()); }
     // Signed total ratio: reverse negative, neutral zero, forward positive.
@@ -43,6 +55,21 @@ struct DrivelineOutput {
     bool slipping{};
 };
 
+// Result of coupling the engine/gearbox output to all four wheels. The
+// aggregate field carries the clutch/crank reaction and total gearbox output
+// torque; wheelTorque/reflectedInertia carry the per-wheel drive torque and
+// reflected gearbox inertia to pass to Vehicle::step. wheel order is
+// frontLeft, frontRight, rearLeft, rearRight.
+struct WheelDrivelineOutput {
+    DrivelineOutput aggregate{};
+    std::array<double, 4> wheelTorque{};
+    std::array<double, 4> reflectedInertia{};
+    std::array<double, 4> torqueShare{};
+    double centreTransfer{};
+    double frontLsdTransfer{};
+    double rearLsdTransfer{};
+};
+
 // Computes the torque coupling between an engine crank and a driven axle.
 // The caller integrates the engine and wheel speeds. When the clutch locks,
 // the returned torques satisfy the shared engine + gearbox-input + wheel
@@ -59,6 +86,15 @@ public:
         double wheelOmega,
         double wheelInertia,
         double wheelLoadTorque,
+        const DriveInput& input,
+        double dt) const;
+    [[nodiscard]] WheelDrivelineOutput coupleWheels(
+        double engineOmega,
+        double engineTorque,
+        double engineInertia,
+        const std::array<double, 4>& wheelOmega,
+        const std::array<double, 4>& wheelInertia,
+        const std::array<double, 4>& wheelLoadTorque,
         const DriveInput& input,
         double dt) const;
 

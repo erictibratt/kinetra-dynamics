@@ -790,6 +790,58 @@ void driveline(const EngineConfig& baseConfig) {
     } catch (const std::invalid_argument&) { invalidGear = true; }
     check(invalidRatio && invalidEfficiency && invalidGear, "driveline validation");
 
+    {
+        // AWD centre-differential split, per-wheel torque conservation and LSD transfer.
+        constexpr double Ie = 0.37, dt = 1e-5;
+        DrivelineConfig awdConfig = config;
+        awdConfig.layout = DriveLayout::allWheelDrive;
+        awdConfig.frontTorqueShare = 0.40;
+        awdConfig.rearLsdStiffness = 1000.0;
+        awdConfig.rearLsdTorqueCapacity = 200.0;
+        awdConfig.centreLsdStiffness = 0.0;
+        Driveline awd(awdConfig);
+        awdConfig.validate();
+        const std::array<double, 4> omega{10.0, 10.0, 10.0, 10.0};
+        const std::array<double, 4> inertia{2.0, 2.0, 2.0, 2.0};
+        const std::array<double, 4> load{0.0, 0.0, 0.0, 0.0};
+        const double ratio = awdConfig.totalRatio(1);
+        const auto split = awd.coupleWheels(ratio * 10.0, 200.0, Ie, omega, inertia, load, {1.0, 1, 0.0}, dt);
+        double total = 0.0;
+        for (double torque : split.wheelTorque) total += torque;
+        metric("AWD torque split front share", (split.wheelTorque[0] + split.wheelTorque[1]) / total);
+        check(split.aggregate.locked && total > 1.0
+              && std::abs(total - split.aggregate.wheelTorque) < 1e-9
+              && std::abs((split.wheelTorque[0] + split.wheelTorque[1]) / total - 0.40) < 1e-9
+              && std::abs(split.wheelTorque[0] - split.wheelTorque[1]) < 1e-9
+              && std::abs(split.wheelTorque[2] - split.wheelTorque[3]) < 1e-9,
+              "AWD per-wheel torque split");
+        const std::array<double, 4> spunOmega{10.0, 10.0, 13.0, 8.0};
+        const auto lsd = awd.coupleWheels(ratio * 10.0, 200.0, Ie, spunOmega, inertia, load, {1.0, 1, 0.0}, dt);
+        metric("AWD rear LSD transfer N m", lsd.rearLsdTransfer);
+        check(lsd.rearLsdTransfer > 0 && lsd.wheelTorque[2] < lsd.wheelTorque[3]
+              && std::abs(lsd.wheelTorque[2] - lsd.wheelTorque[3]
+                          + 2.0 * lsd.rearLsdTransfer) < 1e-9,
+              "AWD limited-slip rear torque transfer");
+        const auto capped = [&]() {
+            const std::array<double, 4> extreme{10.0, 10.0, 100.0, -100.0};
+            return awd.coupleWheels(ratio * 10.0, 200.0, Ie, extreme, inertia, load, {1.0, 1, 0.0}, dt);
+        }();
+        check(std::abs(capped.rearLsdTransfer) <= awdConfig.rearLsdTorqueCapacity + 1e-12,
+              "AWD limited-slip torque cap");
+        DrivelineConfig rwdConfig = config;
+        rwdConfig.layout = DriveLayout::rearWheelDrive;
+        rwdConfig.rearLsdStiffness = 0.0;
+        const auto rwd = Driveline(rwdConfig).coupleWheels(
+            ratio * 10.0, 200.0, Ie, omega, inertia, load, {1.0, 1, 0.0}, dt);
+        check(rwd.wheelTorque[0] == 0 && rwd.wheelTorque[1] == 0
+              && std::abs(rwd.wheelTorque[2] - rwd.wheelTorque[3]) < 1e-9,
+              "RWD layout isolates front axle");
+        check(std::abs(split.reflectedInertia[0] + split.reflectedInertia[1]
+                       + split.reflectedInertia[2] + split.reflectedInertia[3]
+                       - split.aggregate.reflectedInertia) < 1e-12,
+              "AWD reflected inertia distribution");
+    }
+
     const double Ie = 0.37, Iw = 2.4, dt = 1e-5;
     const double ratio = config.totalRatio(1);
     {
@@ -900,6 +952,13 @@ void vehicle() {
     const auto heavier = tireForces(tire, 8000, tire.peakSlipRatio, 0.0);
     check(heavier.magnitude / 8000 < peak.magnitude / 4000, "tire load sensitivity");
     check(tireRollingResistance(tire, 4000, 10.0) < 0, "tire rolling resistance");
+    const auto cambered = tireForces(tire, 4000, 0.0, 0.0, 1.0, 0.05);
+    check(cambered.magnitude > 0 && cambered.lateral < -1.0
+          && cambered.magnitude <= tire.peakFriction * 4000 * 1.01, "tire camber thrust");
+    bool invalidCamber = false;
+    try { TireConfig bad = tire; bad.camberStiffness = -1; bad.validate(); }
+    catch (const std::invalid_argument&) { invalidCamber = true; }
+    check(invalidCamber, "tire camber configuration validation");
 
     VehicleConfig config;
     config.downforceArea = 0;
@@ -919,18 +978,68 @@ void vehicle() {
     for (int i = 0; i < 4; ++i) moving.wheelOmega[static_cast<std::size_t>(i)] = moving.vx / config.tire.radius;
     const double dt = 1e-3;
     {
+        // 14-DOF static equilibrium: suspension supports sprung weight and tire
+        // normal loads sum to total vehicle weight at the design ride height.
+        Vehicle resting(config);
+        const auto& state = resting.state();
+        double loadSum = 0.0, suspensionSum = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            loadSum += state.normalLoad[static_cast<std::size_t>(i)];
+            suspensionSum += state.suspensionForce[static_cast<std::size_t>(i)];
+            check(std::abs(state.suspensionCompression[static_cast<std::size_t>(i)]) < 1e-12,
+                  "static suspension compression");
+        }
+        metric("static tire load sum / weight", loadSum / (config.mass * 9.81));
+        metric("static suspension force sum / sprung weight", suspensionSum / (config.sprungMass() * 9.81));
+        check(std::abs(loadSum / (config.mass * 9.81) - 1.0) < 1e-9
+              && std::abs(suspensionSum / (config.sprungMass() * 9.81) - 1.0) < 1e-9
+              && std::abs(state.z - config.cgHeight) < 1e-12,
+              "3D vehicle static equilibrium");
+        for (int step = 0; step < 200; ++step) resting.step(dt, {}, 0.0);
+        check(std::hypot(resting.state().z - config.cgHeight, resting.state().suspensionCompression[frontLeft]) < 1e-9
+              && resting.state().speed() < 1e-9, "3D vehicle remains at rest");
+    }
+    {
+        // Heave/settle response of the sprung chassis with suspension damping.
+        VehicleState dropped;
+        dropped.z = config.cgHeight + 0.04;
+        Vehicle heave(config, dropped);
+        for (int step = 0; step < 3000; ++step) heave.step(dt, {}, 0.0);
+        const auto& state = heave.state();
+        metric("3D heave residual height error m", std::abs(state.z - config.cgHeight));
+        check(std::abs(state.z - config.cgHeight) < 0.002 && std::abs(state.vz) < 0.01
+              && std::isfinite(state.roll) && std::isfinite(state.pitch), "3D heave damping to equilibrium");
+    }
+    {
+        // Elevated local surface plane: the vehicle rests above ground z=0.
+        VehicleState elevated;
+        elevated.z = 1.0 + config.cgHeight;
+        Vehicle onPlane(config, elevated);
+        VehicleInput plane;
+        plane.surfaceHeight = 1.0;
+        for (int step = 0; step < 500; ++step) onPlane.step(dt, plane, 0.0);
+        metric("3D elevated surface height m", onPlane.state().z);
+        check(std::abs(onPlane.state().z - (1.0 + config.cgHeight)) < 0.01,
+              "3D elevated surface contact");
+    }
+    {
         Vehicle straight(config);
         for (int step = 0; step < 2000; ++step)
             straight.step(dt, {0, 0, 0}, 2000.0);
         const auto& state = straight.state();
         metric("straight acceleration speed m/s", state.speed());
         metric("straight acceleration lateral error m/s", std::abs(state.vy));
+        metric("straight acceleration pitch rad", state.pitch);
         check(state.vx > 2.0 && std::abs(state.vy) < 1e-6 && std::abs(state.yawRate) < 1e-6
-              && std::abs(state.wheelOmega[rearLeft] - state.wheelOmega[rearRight]) < 1e-9,
+              && std::abs(state.wheelOmega[rearLeft] - state.wheelOmega[rearRight]) < 1e-9
+              && std::abs(state.roll) < 1e-9 && state.z > 0.3,
               "straight-line acceleration and symmetry");
         const auto axle = straight.drivenAxleLoad();
-        check(axle.inertia > 0 && axle.omega > 1 && axle.externalTorque < 0,
-              "driven axle load reporting");
+        const auto loads = straight.wheelLoads();
+        check(axle.inertia > 0 && axle.omega > 1 && axle.externalTorque < 0
+              && loads[frontLeft].inertia == config.wheelInertia
+              && loads[rearLeft].externalTorque < 0,
+              "driven axle and per-wheel load reporting");
     }
     {
         Vehicle braking(config, moving);
@@ -938,8 +1047,9 @@ void vehicle() {
             braking.step(dt, {0, 1, 0}, 0.0);
         const auto& state = braking.state();
         metric("braking final speed m/s", state.speed());
+        metric("braking peak pitch rad", state.pitch);
         check(state.speed() < 1.0 && state.vx >= -0.1 && std::isfinite(state.vy)
-              && std::abs(state.brakeTorque[frontLeft]) > 1.0,
+              && std::abs(state.brakeTorque[frontLeft]) > 1.0 && std::isfinite(state.pitch),
               "vehicle braking to rest");
     }
     {
@@ -949,8 +1059,10 @@ void vehicle() {
         const auto& state = cornering.state();
         metric("cornering yaw rate rad/s", state.yawRate);
         metric("cornering lateral acceleration m/s2", state.ay);
-        check(state.yawRate > 0 && state.ay > 0 && std::isfinite(state.vx) && std::isfinite(state.vy),
-              "left steer produces left yaw and lateral acceleration");
+        metric("cornering roll angle rad", state.roll);
+        check(state.yawRate > 0 && state.ay > 0 && std::isfinite(state.vx) && std::isfinite(state.vy)
+              && std::abs(state.roll) > 1e-4,
+              "left steer produces left yaw, lateral acceleration and body roll");
     }
 }
 
@@ -1000,6 +1112,46 @@ void trackTest() {
           "lap timing and best lap");
     const auto wrongWay = timer.update(11.0, 0.95 * length, true);
     check(wrongWay.wrongWay, "lap timer wrong-way detection");
+
+    // 3D track centerline: elevation, banking, surface normal/height and grip.
+    TrackConfig banked;
+    banked.width = 12.0;
+    banked.surfaceGrip = 1.0;
+    banked.offTrackGrip = 0.45;
+    banked.centerline = {
+        {0.0, 0.0, 0.0, 0.0},
+        {100.0, 0.0, 2.0, 0.10},
+        {100.0, 100.0, 2.0, 0.10},
+        {0.0, 100.0, 0.0, 0.0},
+    };
+    banked.validate();
+    Track bankedTrack(banked);
+    const auto bankedLength = bankedTrack.length();
+    metric("3D track length m", bankedLength);
+    check(bankedLength > 400.0 && std::abs(bankedLength - std::sqrt(100.0 * 100.0 + 2.0 * 2.0) * 2.0 - 200.0) < 1e-6,
+          "3D track arc length includes elevation");
+    const auto bankedSample = bankedTrack.sample(0.0);
+    check(std::abs(bankedSample.z) < 1e-12 && std::abs(bankedSample.banking) < 1e-12,
+          "3D track start sample");
+    const auto bankedMid = bankedTrack.sample(bankedTrack.length() * 0.25);
+    check(bankedMid.x > 99.0 && bankedMid.z > 1.0 && bankedMid.tangentZ > 0.0,
+          "3D track elevation sampling");
+    const auto centerSurface = bankedTrack.surface(50.0, 0.0);
+    const auto leftSurface = bankedTrack.surface(50.0, 3.0);
+    const auto rightSurface = bankedTrack.surface(50.0, -3.0);
+    const auto offSurface = bankedTrack.surface(50.0, 8.0);
+    metric("3D banked center height m", centerSurface.height);
+    metric("3D banked surface normal z", centerSurface.normalZ);
+    check(std::abs(centerSurface.height - 1.0) < 0.1
+          && leftSurface.height > centerSurface.height && rightSurface.height < centerSurface.height
+          && std::abs(leftSurface.height - centerSurface.height - 3.0 * std::tan(centerSurface.banking)) < 1e-6
+          && centerSurface.normalZ < 1.0 && centerSurface.normalZ > 0.9
+          && centerSurface.grip == banked.surfaceGrip && offSurface.grip == banked.offTrackGrip,
+          "3D banked track surface and grip");
+    bool invalidBanking = false;
+    try { TrackConfig bad = banked; bad.centerline[0].banking = 2.0; bad.validate(); }
+    catch (const std::invalid_argument&) { invalidBanking = true; }
+    check(invalidBanking, "3D track banking validation");
 }
 
 void driveSession(const EngineConfig& cfg) {

@@ -68,13 +68,20 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
 
 void DriveSession::reset() {
     const auto start = track_.sample(0.0);
+    const auto startSurface = track_.surface(start.x, start.y);
     VehicleState initial;
     initial.x = start.x;
     initial.y = start.y;
+    initial.z = startSurface.height + vehicle_.config().cgHeight;
     initial.yaw = std::atan2(start.tangentY, start.tangentX);
-    vehicle_.reset(initial);
     projection_ = track_.project(initial.x, initial.y);
-    surfaceGrip_ = track_.surfaceGrip(projection_.lateral);
+    surfaceGrip_ = startSurface.grip;
+    surfaceHeight_ = startSurface.height;
+    surfaceSlopeX_ = -startSurface.normalX / startSurface.normalZ;
+    surfaceSlopeY_ = -startSurface.normalY / startSurface.normalZ;
+    surfaceRefX_ = initial.x;
+    surfaceRefY_ = initial.y;
+    vehicle_.reset(initial);
     lapTimer_.reset();
     lapTimer_.update(engine_->state().time, projection_.s, true);
     gear_ = 1;
@@ -92,11 +99,18 @@ void DriveSession::reset() {
     wrongWay_ = false;
     revMatchCut_ = false;
     drivelineOutput_ = {};
+    drivelineWheels_ = {};
 }
 
 void DriveSession::updateTrack() {
     projection_ = track_.project(vehicle_.state().x, vehicle_.state().y);
-    surfaceGrip_ = track_.surfaceGrip(projection_.lateral);
+    const auto surface = track_.surface(vehicle_.state().x, vehicle_.state().y);
+    surfaceGrip_ = surface.grip;
+    surfaceHeight_ = surface.height;
+    surfaceSlopeX_ = -surface.normalX / surface.normalZ;
+    surfaceSlopeY_ = -surface.normalY / surface.normalZ;
+    surfaceRefX_ = vehicle_.state().x;
+    surfaceRefY_ = vehicle_.state().y;
     const bool valid = projection_.distance <= track_.width();
     const auto update = lapTimer_.update(engine_->state().time, projection_.s, valid);
     if (update.lapCompleted) lastLapTime_ = update.lapTime;
@@ -199,20 +213,39 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
 
         const double stepEstimate = std::clamp(previousEngineStep_, 1e-6, 1.0 / 30000.0);
         const double netEngineTorque = state.shaftTorque + state.starterTorque - state.brakeTorque;
-        const auto axle = vehicle_.drivenAxleLoad();
+        const auto loads = vehicle_.wheelLoads();
+        std::array<double, 4> wheelOmega{}, wheelInertia{}, wheelLoad{};
+        for (int i = 0; i < 4; ++i) {
+            const auto index = static_cast<std::size_t>(i);
+            wheelOmega[index] = loads[index].omega;
+            wheelInertia[index] = loads[index].inertia;
+            wheelLoad[index] = loads[index].externalTorque;
+        }
         DriveInput driveInput;
         driveInput.clutch = clutch_;
         driveInput.gear = gear_;
         driveInput.brake = 0;
-        drivelineOutput_ = driveline_.couple(state.omega, netEngineTorque, engineInertia,
-                                             axle.omega, axle.inertia, axle.externalTorque,
-                                             driveInput, stepEstimate);
+        drivelineWheels_ = driveline_.coupleWheels(state.omega, netEngineTorque, engineInertia,
+                                                   wheelOmega, wheelInertia, wheelLoad,
+                                                   driveInput, stepEstimate);
+        drivelineOutput_ = drivelineWheels_.aggregate;
 
         Control control;
         control.throttle = throttleDemand_;
         if (options_.automaticShift && (shiftTimer_ > 0 || revMatchCut_)) control.throttle = 0.0;
         if (options_.tractionControl && gear_ > 0) {
-            const double spin = 0.5 * (vehicle_.state().slipRatio[rearLeft] + vehicle_.state().slipRatio[rearRight]);
+            double spin = 0.0;
+            int count = 0;
+            const auto layout = driveline_.config().layout;
+            for (int i = 0; i < 4; ++i) {
+                const bool driven = layout == DriveLayout::allWheelDrive
+                    || (layout == DriveLayout::frontWheelDrive && i < 2)
+                    || (layout == DriveLayout::rearWheelDrive && i >= 2);
+                if (!driven) continue;
+                spin += vehicle_.state().slipRatio[static_cast<std::size_t>(i)];
+                ++count;
+            }
+            spin = count > 0 ? spin / count : 0.0;
             if (spin > 0.18)
                 control.throttle *= std::clamp(1.0 - (spin - 0.18) * 2.5, 0.25, 1.0);
         }
@@ -248,7 +281,12 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         vehicleInput.brake = brake;
         vehicleInput.handbrake = handbrake;
         vehicleInput.surfaceGrip = surfaceGrip_;
-        vehicle_.step(dt, vehicleInput, drivelineOutput_.wheelTorque, drivelineOutput_.reflectedInertia);
+        vehicleInput.surfaceHeight = surfaceHeight_
+            + surfaceSlopeX_ * (vehicle_.state().x - surfaceRefX_)
+            + surfaceSlopeY_ * (vehicle_.state().y - surfaceRefY_);
+        vehicleInput.surfaceSlopeX = surfaceSlopeX_;
+        vehicleInput.surfaceSlopeY = surfaceSlopeY_;
+        vehicle_.step(dt, vehicleInput, drivelineWheels_.wheelTorque, drivelineWheels_.reflectedInertia);
 
         trackTimer_ += dt;
         if (trackTimer_ >= 0.02) {
@@ -276,6 +314,19 @@ DriveTelemetry DriveSession::telemetry() const {
     result.clutch = clutch_;
     result.lateral = projection_.lateral;
     result.trackDistance = projection_.distance;
+    result.z = vehicle.z;
+    result.roll = vehicle.roll;
+    result.pitch = vehicle.pitch;
+    for (int i = 0; i < 4; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        result.wheelSlipRatio[index] = vehicle.slipRatio[index];
+        result.normalLoad[index] = vehicle.normalLoad[index];
+        result.suspensionCompression[index] = vehicle.suspensionCompression[index];
+        result.wheelOmega[index] = vehicle.wheelOmega[index];
+        result.wheelLongitudinalForce[index] = vehicle.longitudinalForce[index];
+        result.wheelLateralForce[index] = vehicle.lateralForce[index];
+        result.wheelDriveTorque[index] = drivelineWheels_.wheelTorque[index];
+    }
     result.gear = gear_;
     result.targetGear = targetGear_;
     result.shifting = shiftTimer_ > 0;

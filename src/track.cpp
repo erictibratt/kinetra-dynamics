@@ -31,6 +31,10 @@ void TrackConfig::validate() const {
     for (const auto& point : centerline) {
         requireFinite(point.x, "track x coordinate");
         requireFinite(point.y, "track y coordinate");
+        requireFinite(point.z, "track z coordinate");
+        requireFinite(point.banking, "track banking angle");
+        if (!(std::abs(point.banking) < 1.2))
+            throw std::invalid_argument("track banking angle out of range");
     }
     const std::size_t count = centerline.size();
     for (std::size_t i = 0; i < count; ++i) {
@@ -58,7 +62,7 @@ Track::Track(TrackConfig config) : config_(std::move(config)) {
         cumulative_[i] = total;
         const auto& a = config_.centerline[i];
         const auto& b = config_.centerline[(i + 1) % count];
-        const double length = std::hypot(b.x - a.x, b.y - a.y);
+        const double length = std::hypot(b.x - a.x, b.y - a.y, b.z - a.z);
         segmentLength_[i] = length;
         total += length;
     }
@@ -78,8 +82,12 @@ Track::Sample Track::sample(double s) const {
     result.s = wrapped;
     result.x = a.x + fraction * (b.x - a.x);
     result.y = a.y + fraction * (b.y - a.y);
-    result.tangentX = (b.x - a.x) / segmentLength_[segment];
-    result.tangentY = (b.y - a.y) / segmentLength_[segment];
+    result.z = a.z + fraction * (b.z - a.z);
+    result.banking = a.banking + fraction * (b.banking - a.banking);
+    const double horizontal = std::hypot(b.x - a.x, b.y - a.y);
+    result.tangentX = (b.x - a.x) / horizontal;
+    result.tangentY = (b.y - a.y) / horizontal;
+    result.tangentZ = (b.z - a.z) / segmentLength_[segment];
     result.segment = segment;
     return result;
 }
@@ -106,13 +114,41 @@ Track::Projection Track::project(double x, double y) const {
             best.x = px;
             best.y = py;
             best.s = wrapDistance(cumulative_[i] + fraction * segmentLength_[i], length_);
-            best.tangentX = dx / segmentLength_[i];
-            best.tangentY = dy / segmentLength_[i];
+            const double horizontal = std::hypot(dx, dy);
+            best.tangentX = dx / horizontal;
+            best.tangentY = dy / horizontal;
             best.lateral = (x - px) * (-best.tangentY) + (y - py) * best.tangentX;
+            best.z = a.z + fraction * (b.z - a.z);
+            best.banking = a.banking + fraction * (b.banking - a.banking);
+            best.tangentZ = (b.z - a.z) / segmentLength_[i];
         }
     }
     best.distance = std::sqrt(bestDistanceSquared);
     return best;
+}
+
+Track::Surface Track::surface(double x, double y) const {
+    const Projection projection = project(x, y);
+    Surface result;
+    result.lateral = projection.lateral;
+    result.z = projection.z;
+    result.banking = projection.banking;
+    result.segment = projection.segment;
+    result.grip = surfaceGrip(projection.lateral);
+    const double grade = std::tan(projection.banking);
+    const double leftX = -projection.tangentY;
+    const double leftY = projection.tangentX;
+    // Road plane crosses the centerline at height z and tilts by banking
+    // across the lateral direction; an elevated road also follows the 3D
+    // centerline grade along the tangent.
+    const double slopeX = grade * leftX;
+    const double slopeY = grade * leftY;
+    result.height = projection.z + projection.lateral * grade;
+    const double inverseNorm = 1.0 / std::sqrt(slopeX * slopeX + slopeY * slopeY + 1.0);
+    result.normalX = -slopeX * inverseNorm;
+    result.normalY = -slopeY * inverseNorm;
+    result.normalZ = inverseNorm;
+    return result;
 }
 
 bool Track::onTrack(double lateralOffset) const {

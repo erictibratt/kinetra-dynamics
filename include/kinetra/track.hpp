@@ -7,7 +7,8 @@
 namespace kinetra {
 
 struct TrackPoint {
-    double x{}, y{}; // m, planar position
+    double x{}, y{}, z{}; // m, 3D centerline position
+    double banking{};     // rad, positive raises the left edge of the road
 };
 
 // Original procedural closed circuit description. No external track assets.
@@ -24,16 +25,28 @@ class Track {
 public:
     struct Sample {
         double s{}; // arc length from start line, [0, length)
-        double x{}, y{};
-        double tangentX{1}, tangentY{};
+        double x{}, y{}, z{};
+        double banking{};
+        double tangentX{1}, tangentY{}, tangentZ{};
         std::size_t segment{};
     };
     struct Projection {
         double s{};          // arc length of closest centerline point
         double lateral{};    // signed offset, positive to the left of travel
-        double distance{};   // absolute distance to the centerline
+        double distance{};   // absolute planar distance to the centerline
         double x{}, y{};     // closest centerline point
-        double tangentX{}, tangentY{};
+        double z{};
+        double banking{};
+        double tangentX{}, tangentY{}, tangentZ{};
+        std::size_t segment{};
+    };
+    struct Surface {
+        double height{};          // m, road plane height at the query point
+        double normalX{}, normalY{}, normalZ{1}; // unit surface normal
+        double grip{1.0};
+        double lateral{};
+        double z{};               // centerline height at the projection
+        double banking{};
         std::size_t segment{};
     };
 
@@ -44,6 +57,7 @@ public:
     [[nodiscard]] double width() const { return config_.width; }
     [[nodiscard]] Sample sample(double s) const;
     [[nodiscard]] Projection project(double x, double y) const;
+    [[nodiscard]] Surface surface(double x, double y) const;
     [[nodiscard]] bool onTrack(double lateralOffset) const;
     [[nodiscard]] double surfaceGrip(double lateralOffset) const;
 
