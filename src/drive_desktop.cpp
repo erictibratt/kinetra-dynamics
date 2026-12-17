@@ -790,6 +790,48 @@ struct SharedOutput {
     Clock::time_point publishTime{};
 };
 
+// Lock-free single-producer/single-consumer queue carrying engine states
+// from the physics thread to the audio thread. Decoupling audio synthesis
+// keeps the acoustics chain off the physics critical path while preserving
+// the exact monotonic state sequence consumed by Acoustics::update.
+class EngineStateRing {
+public:
+    EngineStateRing() : buffer_(capacity) {}
+    bool push(const EngineState& state) {
+        const auto tail = tail_.load(std::memory_order_relaxed);
+        while (tail - head_.load(std::memory_order_acquire) >= capacity) {
+            if (closed_.load(std::memory_order_acquire)) return false;
+            std::this_thread::yield();
+        }
+        buffer_[tail & mask] = state;
+        tail_.store(tail + 1, std::memory_order_release);
+        return true;
+    }
+    bool pop(EngineState& state) {
+        const auto head = head_.load(std::memory_order_relaxed);
+        if (head == tail_.load(std::memory_order_acquire)) return false;
+        state = buffer_[head & mask];
+        head_.store(head + 1, std::memory_order_release);
+        return true;
+    }
+    void close() {
+        closed_.store(true, std::memory_order_release);
+        while (!pop(scratch_)) {
+            if (head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire)) break;
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    static constexpr std::uint64_t capacity = 8192;
+    static constexpr std::uint64_t mask = capacity - 1;
+    std::vector<EngineState> buffer_;
+    std::atomic<std::uint64_t> head_{};
+    std::atomic<std::uint64_t> tail_{};
+    std::atomic<bool> closed_{};
+    EngineState scratch_{};
+};
+
 struct Worker {
     Worker(const Options& options, AudioQueue& audio, std::shared_ptr<SharedInput> input,
            std::shared_ptr<SharedOutput> output)
@@ -834,6 +876,26 @@ private:
             const double simulatedStart = session.time();
             constexpr double lead = 0.12;
             auto lastPublish = begin;
+            std::jthread audioThread([&](std::stop_token audioStop) {
+                try {
+                    EngineState state;
+                    for (;;) {
+                        if (!stateRing_.pop(state)) {
+                            if (audioStop.stop_requested()) break;
+                            std::this_thread::yield();
+                            continue;
+                        }
+                        const auto frames = mixer.update(state);
+                        for (int i = 0; i < frames.count; ++i) {
+                            if (audio_.size() < 16384) audio_.push(frames.values[i]);
+                        }
+                    }
+                } catch (const std::exception& cause) {
+                    std::lock_guard lock(output_->mutex);
+                    if (output_->error.empty()) output_->error = cause.what();
+                }
+                stateRing_.close();
+            });
             while (!stop.stop_requested()) {
                 DriverInput input;
                 {
@@ -854,10 +916,7 @@ private:
                 if (session.time() < targetTime - 1e-9) {
                     const double chunk = std::min(targetTime - session.time(), 0.006);
                     session.advance(input, chunk, [&](const EngineState& state) {
-                        const auto frames = mixer.update(state);
-                        for (int i = 0; i < frames.count; ++i) {
-                            if (audio_.size() < 16384) audio_.push(frames.values[i]);
-                        }
+                        stateRing_.push(state);
                     });
                 }
                 const auto publishNow = Clock::now();
@@ -892,6 +951,7 @@ private:
 
     Options options_;
     AudioQueue& audio_;
+    EngineStateRing stateRing_;
     std::shared_ptr<SharedInput> input_;
     std::shared_ptr<SharedOutput> output_;
     std::jthread thread_;

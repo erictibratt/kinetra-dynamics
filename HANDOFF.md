@@ -38,6 +38,14 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - Latest 3D desktop verification: installed `out/kinetra_drive.exe` 45 s autopilot lap 26.0076 s, 0.999985× physics, 59.99 FPS average (p99 18.36 ms), render CPU 2.37 ms, 0 starved audio blocks, OpenGL 4.6 NVIDIA; sustained oval corners ~74–75 km/h, entry up to 86 km/h; `scripts/drive3d_smoke.ps1` chase/front/orbit/engine pass at ~60 FPS with 0 starved blocks.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
+## Realtime margin, multirate vehicle and async audio checkpoint (2026-12-17)
+
+- **Engine hot-path cleanup preserving byte-identical zero-load parity:** exact in-range shortcut in `wrap()` (saves 32 `fmod` reductions per engine stage), cached cylinder phases between coupling/thermo passes, and `DriveOptions::engineProfiling` (default false; `kinetra_cli --drive --profile` enables detailed engine phase timers). `DriveSession` no longer forces per-step `Clock::now` profiling.
+- **Multirate vehicle coupling:** new `DriveOptions::vehicleStep` (default `0.00005 s`, 20 kHz, validated `1/30000..0.005 s`). Engine/CFD adaptive steps remain ~86 kHz in drive mode; wheel drive torque/reflected inertia are interval-averaged and `Vehicle::step` runs at 20 kHz. Fidelity vs single-rate 86 kHz: launch 76.10 vs 77.27 km/h (-1.5%), manual steer yaw 0.4623 vs 0.4597 rad, braking min RPM 798.3 vs 808.8 (threshold >780), 45 s lap 26.0276 vs 26.1878 s (+0.6%), max lateral 2.50 m, 0 off-track.
+- **Desktop async audio:** `src/drive_desktop.cpp` adds `EngineStateRing` (8192-entry lock-free SPSC queue); physics thread pushes engine states, a dedicated audio thread runs `Acoustics::update` and feeds `AudioQueue`, preserving exact state order and removing ~6% synthesis work from the physics critical path.
+- **Measured headless 45 s autopilot (10 threads):** 45 s in 34.90 s wall = **1.289× real-time** (previous ~1.106×), lap 26.0276 s, 0 off-track, 4,011,280 steps, 0 retries/0 first-order. Headless `--audio` 2 s: `real_time_factor=1.216`, `audio_s=0.118`, 96,000 frames, peak 0.461, 0 clips.
+- **Desktop 12 s autopilot (release build):** simulated 12.12 s, physics `0.99999×`, 59.98 FPS, p99 22.03 ms, render CPU 2.33 ms, audio latency 251.5 ms, 0 starved blocks, 0 drains, no error. CPU tests 2/2, CUDA tests 4/4, CPU/CUDA zero-load trace byte-identical.
+
 ## Cornering balance / understeer fix (2026-12-17)
 
 - Driver feedback: severe understeer, maximum corner ~50 km/h (~0.44 g in the 45 m-radius bends). Root causes were the conservative steering assist (7 m/s² cap, 0.72 grip margin, bicycle angle without tire-slip compensation, front-slip backoff starting at 75% peak), front-biased anti-roll (12/9 kN/m), front-weighted ESC braking and an autopilot corner target of only 4.2 m/s².

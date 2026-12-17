@@ -11,6 +11,11 @@ double EngineConfig::pistonArea() const { return pi * bore * bore * 0.25; }
 double EngineConfig::displacement() const { return pistonArea() * stroke * static_cast<double>(banks.size()); }
 
 double wrap(double angle, double period) {
+    // Every engine call site keeps the angle within one period around zero;
+    // fmod returns the argument exactly in that range, so avoid its expensive
+    // general reduction while preserving bit-identical results.
+    if (angle >= 0 && angle < period) return angle;
+    if (angle < 0 && angle > -period) return angle + period;
     const double value = std::fmod(angle, period);
     return value < 0 ? value + period : value;
 }

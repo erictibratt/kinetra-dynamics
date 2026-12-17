@@ -72,12 +72,13 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
     if (!(options_.shiftTime > 0 && options_.clutchEngageTime > 0 && options_.clutchReleaseTime > 0
           && options_.steeringSmoothing > 0 && options_.steeringAssistLimit > 0
           && options_.steeringGripMargin > 0 && options_.steeringGripMargin <= 1.0
-          && options_.steeringUndersteerGradient >= 0 && options_.steeringUndersteerGradient < 0.02))
+          && options_.steeringUndersteerGradient >= 0 && options_.steeringUndersteerGradient < 0.02
+          && options_.vehicleStep >= 1.0 / 30000.0 && options_.vehicleStep <= 0.005))
         throw std::invalid_argument("invalid drive options");
     engine_ = std::make_unique<Engine>(std::move(engineConfig));
     if (options_.threads > 0) engine_->setThreadCount(options_.threads);
     if (options_.cuda) engine_->setCuda(true);
-    engine_->enableProfiling(true);
+    engine_->enableProfiling(options_.engineProfiling);
     reset();
 }
 
@@ -108,6 +109,9 @@ void DriveSession::reset() {
     throttleDemand_ = brakeDemand_ = steerDemand_ = 0;
     engineThrottleCommand_ = 0;
     lateralLimit_ = options_.steeringAssistLimit;
+    vehicleAccumulator_ = 0;
+    accumulatedWheelDriveTorque_ = {};
+    accumulatedReflectedInertia_ = {};
     previousEngineStep_ = 1e-5;
     trackTimer_ = 0;
     lastLapTime_ = 0;
@@ -397,7 +401,24 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         vehicleInput.surfaceSlopeX = surfaceSlopeX_;
         vehicleInput.surfaceSlopeY = surfaceSlopeY_;
         vehicleInput.escBrakeTorque = escBrakeTorque;
-        vehicle_.step(dt, vehicleInput, drivelineWheels_.wheelTorque, drivelineWheels_.reflectedInertia);
+        for (int i = 0; i < 4; ++i) {
+            const auto index = static_cast<std::size_t>(i);
+            accumulatedWheelDriveTorque_[index] += drivelineWheels_.wheelTorque[index] * dt;
+            accumulatedReflectedInertia_[index] += drivelineWheels_.reflectedInertia[index] * dt;
+        }
+        vehicleAccumulator_ += dt;
+        if (vehicleAccumulator_ + 1e-12 >= options_.vehicleStep) {
+            std::array<double, 4> meanDrive{}, meanInertia{};
+            for (int i = 0; i < 4; ++i) {
+                const auto index = static_cast<std::size_t>(i);
+                meanDrive[index] = accumulatedWheelDriveTorque_[index] / vehicleAccumulator_;
+                meanInertia[index] = accumulatedReflectedInertia_[index] / vehicleAccumulator_;
+            }
+            vehicle_.step(vehicleAccumulator_, vehicleInput, meanDrive, meanInertia);
+            vehicleAccumulator_ = 0;
+            accumulatedWheelDriveTorque_ = {};
+            accumulatedReflectedInertia_ = {};
+        }
         if (autoHolding_) vehicle_.applyStandstillHold(0.55);
 
         trackTimer_ += dt;

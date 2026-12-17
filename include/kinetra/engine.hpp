@@ -125,6 +125,7 @@ private:
     Balance balance_, nextBalance_;
     double idleThrottleScale_{1};
     double idleIntegral_{}, nextIdleIntegral_{};
+    std::array<double, EngineState::maxAcousticCylinders> stagePhase_{};
     std::array<double,4> reflection_{}, nextReflection_{};
     bool detailedProfiling_{};
     class Dispatch;

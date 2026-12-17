@@ -27,6 +27,8 @@ struct DriveOptions {
     bool stabilityAssist{true};     // yaw-error brake torque vectoring (ESC-style)
     bool autoHold{true};            // hold stationary car when throttle is released
     bool idleAssist{true};          // drive-mode idle governor keeps RPM above rough low-RPM band
+    double vehicleStep{0.00005};    // s maximum vehicle integration interval (multirate vs engine sub-steps)
+    bool engineProfiling{false};    // detailed per-phase engine timers; adds Clock::now calls per step
 };
 
 struct DriverInput {
@@ -122,6 +124,9 @@ private:
     double throttleDemand_{}, brakeDemand_{}, steerDemand_{};
     double engineThrottleCommand_{};
     double lateralLimit_{9.0};
+    double vehicleAccumulator_{};
+    std::array<double, 4> accumulatedWheelDriveTorque_{};
+    std::array<double, 4> accumulatedReflectedInertia_{};
     double clutch_{};
     double shiftTimer_{};
     double revCutTimer_{};

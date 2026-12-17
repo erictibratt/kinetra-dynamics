@@ -120,10 +120,12 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
 
 int runDrive(EngineConfig cfg, double seconds, unsigned threads, bool cuda, bool autopilot,
              bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
-             std::filesystem::path irFile, ExhaustSource source, AudioMix mix, int rate, double listener) {
+             std::filesystem::path irFile, ExhaustSource source, AudioMix mix, int rate, double listener,
+             bool profileEngine) {
     DriveOptions options;
     options.threads = threads;
     options.cuda = cuda;
+    options.engineProfiling = profileEngine;
     DriveSession session(std::move(cfg), {}, {}, defaultTrackConfig(), options);
     std::unique_ptr<Acoustics> mixer;
     std::unique_ptr<WavWriter> wav;
@@ -191,6 +193,12 @@ int runDrive(EngineConfig cfg, double seconds, unsigned threads, bool cuda, bool
               << " last_lap_s=" << telemetry.lastLapTime
               << " x_m=" << session.vehicleState().x << " y_m=" << session.vehicleState().y
               << " off_track=" << (telemetry.offTrack ? 1 : 0) << '\n';
+    if (profileEngine)
+        std::cout << "engine_profile stable_s=" << profile.stableSeconds
+                  << " coupling_s=" << profile.couplingSeconds
+                  << " pipe_s=" << profile.pipeSeconds
+                  << " cylinder_s=" << profile.cylinderSeconds
+                  << " assisted_groups=" << profile.cpuAssistedGroups << '\n';
     if (mixer) std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
                          << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
                          << " clipped_frames=" << clips << '\n';
@@ -203,7 +211,7 @@ int run(int argc, char** argv) {
     double seconds = 2.4, fixed = 0, listener = 1.65;
     int rate = 48000;
     unsigned threads = 1;
-    bool acoustics = false, cuda = false, drive = false, autopilot = false;
+    bool acoustics = false, cuda = false, drive = false, autopilot = false, profileEngine = false;
     ExhaustSource source = ExhaustSource::runner;
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
@@ -213,7 +221,7 @@ int run(int argc, char** argv) {
             std::cout << "kinetra_cli [--config FILE] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
-                         "            [--drive] [--autopilot]\n"
+                         "            [--drive] [--autopilot] [--profile]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
                          "            [--target-rpm RPM --pedal FRACTION] (dyno-hold)\n"
                          "Scenarios:";
@@ -224,6 +232,7 @@ int run(int argc, char** argv) {
         if (key == "--audio") { acoustics = true; continue; }
         if (key == "--drive") { drive = true; continue; }
         if (key == "--autopilot") { drive = true; autopilot = true; continue; }
+        if (key == "--profile") { profileEngine = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
@@ -268,7 +277,7 @@ int run(int argc, char** argv) {
     auto cfg = loadConfig(configFile.empty() ? defaultConfigPath(argv[0]) : configFile);
     if (drive)
         return runDrive(std::move(cfg), seconds, threads, cuda, autopilot, acoustics,
-                        wavFile, traceFile, irFile, source, mix, rate, listener);
+                        wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine);
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
         if (!targetRpm || !pedal || *targetRpm <= cfg.idleRpm || *targetRpm >= cfg.limitRpm - 180 ||
