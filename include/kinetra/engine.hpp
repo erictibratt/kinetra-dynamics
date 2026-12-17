@@ -78,6 +78,7 @@ public:
     [[nodiscard]] std::size_t cellCount() const;
     void enableProfiling(bool enabled) { detailedProfiling_ = enabled; }
     // Includes the calling thread. Set before entering the simulation loop.
+    // On hybrid CPUs worker and calling threads are restricted to performance cores.
     void setThreadCount(unsigned count);
     void setCuda(bool enabled);
     void refreshFields();
@@ -121,5 +122,9 @@ private:
     std::unique_ptr<CudaNetwork> device_;
 #endif
 };
+
+// Worker count that leaves headroom for rendering and audio on an otherwise
+// idle hybrid CPU. Always within Engine::setThreadCount's 1..12 range.
+[[nodiscard]] unsigned defaultWorkerCount();
 
 } // namespace kinetra

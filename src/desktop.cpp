@@ -27,7 +27,7 @@ constexpr std::array charts{L"Dyno curve",L"Cylinder pressure",L"Cylinder volume
 constexpr std::array speeds{0.001,0.01,0.05,0.10,0.25,0.50,1.0,2.0};
 constexpr std::array cells{0.001,0.002,0.005,0.010,0.015,0.020};
 constexpr std::array buffers{128,256,512,1024,2048};
-constexpr unsigned maxMenuWorkers=6;
+constexpr unsigned maxMenuWorkers=12;
 
 RECT rectangle(int x,int y,int w,int h) { return {x,y,x+w,y+h}; }
 std::wstring text(double value,int decimals=0) {
@@ -199,7 +199,7 @@ struct Options {
     std::filesystem::path config, capture, log;
     double seconds{5};
     bool cuda{};
-    unsigned threads{4};
+    unsigned threads{0}; // 0 selects defaultWorkerCount() during init.
     Script script{Script::start};
 };
 
@@ -311,6 +311,7 @@ void Application::init() {
         options_.config=defaultConfigPath(std::wstring_view(executable.data(),count));
     }
     config_=loadConfig(options_.config);
+    if(options_.threads==0) options_.threads=defaultWorkerCount();
     controls_.cuda=options_.cuda;
     controls_.threads=options_.threads;
     renderer_=std::make_unique<Renderer>(view_);

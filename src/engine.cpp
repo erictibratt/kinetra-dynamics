@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <numeric>
@@ -13,6 +14,15 @@
 #include <utility>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
+#endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace kinetra {
@@ -29,6 +39,52 @@ double area(double diameter) { return pi * diameter * diameter * 0.25; }
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
+
+#ifdef _WIN32
+struct CpuTopology {
+    std::uintptr_t performanceMask{};
+    unsigned performanceLogical{};
+};
+
+CpuTopology cpuTopology() {
+    DWORD length = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
+    if (length == 0) return {};
+    std::vector<unsigned char> buffer(length);
+    auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &length)) return {};
+    unsigned highest = 0, lowest = ~0u;
+    for (DWORD offset = 0; offset < length;) {
+        const auto* entry = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+        if (entry->Size == 0) return {};
+        if (entry->Relationship == RelationProcessorCore) {
+            highest = std::max<unsigned>(highest, entry->Processor.EfficiencyClass);
+            lowest = std::min<unsigned>(lowest, entry->Processor.EfficiencyClass);
+        }
+        offset += entry->Size;
+    }
+    if (lowest == highest) return {}; // homogeneous CPU: let the scheduler place threads
+    DWORD_PTR process = 0, system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system)) return {};
+    CpuTopology result;
+    for (DWORD offset = 0; offset < length;) {
+        const auto* entry = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+        if (entry->Relationship == RelationProcessorCore && entry->Processor.EfficiencyClass == highest &&
+            entry->Processor.GroupCount == 1 && entry->Processor.GroupMask[0].Group == 0) {
+            const auto bits = static_cast<std::uintptr_t>(entry->Processor.GroupMask[0].Mask)
+                            & static_cast<std::uintptr_t>(process);
+            result.performanceMask |= bits;
+            result.performanceLogical += static_cast<unsigned>(std::popcount(bits));
+        }
+        offset += entry->Size;
+    }
+    return result;
+}
+
+void pinCurrentThread(std::uintptr_t mask) {
+    if (mask) SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(mask));
+}
+#endif
 
 double wiebe(double fraction) {
     const double x = std::clamp(fraction, 0.0, 1.0);
@@ -61,9 +117,7 @@ template<bool variable> Primitive stagnation(Primitive pipeState) {
 template<bool variable>
 Gas restriction(Primitive a, Primitive b, double throat, double lineArea,
                  Primitive inside, bool pipeOnRight) {
-    const Primitive reflected{inside.rho, -inside.u, inside.p, inside.freshFraction};
-    const double wallPressure = pipeOnRight ? hllc(reflected, inside, variable).momentum
-                                            : hllc(inside, reflected, variable).momentum;
+    const double wallPressure = reflectedWallPressure(inside, pipeOnRight, variable);
     if(throat<=0) return {0,wallPressure,0,0};
     const Primitive upstreamA=!pipeOnRight&&a.u>0?stagnation<variable>(a):a;
     const Primitive upstreamB=pipeOnRight&&b.u<0?stagnation<variable>(b):b;
@@ -96,17 +150,41 @@ public:
         for(const auto pipe:order) {
             const auto group=static_cast<std::size_t>(std::min_element(work.begin(),work.end())-work.begin());
             groups_[group].indices.push_back(pipe);
-            work[group]+=pipes[pipe].size();
+            // Include a small fixed-cost allowance per pipe so balanced groups
+            // account for stage/dispatch overhead on short runners.
+            work[group]+=pipes[pipe].size()+8;
         }
+#ifdef _WIN32
+        affinity_ = cpuTopology().performanceMask;
+        if (affinity_) {
+            const auto previous = SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(affinity_));
+            if (previous) previousAffinity_ = static_cast<std::uintptr_t>(previous);
+        }
+#else
+        (void)count;
+#endif
         try {
-            for(unsigned i=1;i<count;++i) workers_.emplace_back([this,i]{run(i);});
+            for(unsigned i=1;i<count;++i) workers_.emplace_back([this,i]{
+#ifdef _WIN32
+                pinCurrentThread(affinity_);
+#endif
+                run(i);
+            });
         } catch(...) {
             stop();
+#ifdef _WIN32
+            if (previousAffinity_) SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(previousAffinity_));
+#endif
             throw;
         }
     }
 
-    ~Dispatch() { stop(); }
+    ~Dispatch() {
+        stop();
+#ifdef _WIN32
+        if (previousAffinity_) SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(previousAffinity_));
+#endif
+    }
 
     [[nodiscard]] bool stage(double dt,bool linear,std::uint64_t& assists) {
         dt_=dt;
@@ -204,6 +282,10 @@ private:
     std::atomic<bool> stopping_{};
     std::atomic<unsigned> sleeping_{};
     alignas(64) std::atomic<std::uint64_t> generation_{};
+#ifdef _WIN32
+    std::uintptr_t affinity_{};
+    std::uintptr_t previousAffinity_{};
+#endif
     double dt_{};
     bool linear_{};
 };
@@ -280,8 +362,19 @@ Engine::~Engine() = default;
 
 void Engine::setThreadCount(unsigned count) {
     if(count==0||count>12) throw std::invalid_argument("CFD worker count must be between 1 and 12");
-    if(count==1) dispatch_.reset();
-    else dispatch_=std::make_unique<Dispatch>(pipes_,std::min(count,static_cast<unsigned>(pipes_.size())));
+    dispatch_.reset();
+    if(count>1) dispatch_=std::make_unique<Dispatch>(pipes_,std::min(count,static_cast<unsigned>(pipes_.size())));
+}
+
+unsigned defaultWorkerCount() {
+    unsigned available = std::thread::hardware_concurrency();
+#ifdef _WIN32
+    if (const auto topology = cpuTopology(); topology.performanceLogical > 0)
+        available = topology.performanceLogical;
+#endif
+    if (available == 0) return 1;
+    const unsigned capped = std::min(12u, available);
+    return capped > 2 ? capped - 2 : std::max(1u, capped - 1);
 }
 
 bool Engine::usingCuda() const {

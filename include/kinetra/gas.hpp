@@ -68,27 +68,27 @@ KINETRA_HD inline double lower(double a, double b) { return a < b ? a : b; }
 KINETRA_HD inline double upper(double a, double b) { return a > b ? a : b; }
 
 KINETRA_HD inline Gas hllc(Primitive left, Primitive right, bool variable = false) {
-    const Gas l = conservative(left, variable), r = conservative(right, variable);
-    const Gas fl = eulerFlux(left, l), fr = eulerFlux(right, r);
     const double al = left.soundSpeed(variable), ar = right.soundSpeed(variable);
     const double sl = lower(left.u - al, right.u - ar);
     const double sr = upper(left.u + al, right.u + ar);
-    if (sl >= 0) return fl;
-    if (sr <= 0) return fr;
+    if (sl >= 0) return eulerFlux(left, conservative(left, variable));
+    if (sr <= 0) return eulerFlux(right, conservative(right, variable));
     const double ml = left.rho * (sl - left.u);
     const double mr = right.rho * (sr - right.u);
     const double middle = (right.p - left.p + ml * left.u - mr * right.u) / (ml - mr);
     if (middle > sl && middle < sr) {
         const bool positive = middle >= 0;
         const Primitive w = positive ? left : right;
-        const Gas q = positive ? l : r;
+        const Gas q = conservative(w, variable);
         const double s = positive ? sl : sr;
         const double density = w.rho * (s - w.u) / (s - middle);
         const Gas star{density, density * middle,
             density * (q.energy / w.rho + (middle - w.u) * (middle + w.p / (w.rho * (s - w.u)))),
             density * w.freshFraction};
-        if (physical(star)) return (positive ? fl : fr) + (star - q) * s;
+        if (physical(star)) return eulerFlux(w, q) + (star - q) * s;
     }
+    const Gas l = conservative(left, variable), r = conservative(right, variable);
+    const Gas fl = eulerFlux(left, l), fr = eulerFlux(right, r);
     const double rl = sqrt(left.rho), rr = sqrt(right.rho);
     const double u = (rl * left.u + rr * right.u) / (rl + rr);
     const double du = right.u - left.u;
@@ -133,11 +133,40 @@ inline double orifice(Primitive a, Primitive b, double effectiveArea, bool varia
     const Primitive upstream = forwards ? a : b;
     const double g = upstream.gamma(variable);
     const double criticalRatio = variable ? std::pow(2 / (g + 1), g / (g - 1)) : 0.5282817877171742;
-    const double ratio = upper(criticalRatio, (forwards ? b.p : a.p) / upstream.p);
+    const double pressureRatio = (forwards ? b.p : a.p) / upstream.p;
+    const double rt = variable ? upstream.p / upstream.rho : gasR * upstream.temperature();
+    if (!variable) {
+        // Choked constant-gamma flow: phi is the fixed critical-flow function.
+        constexpr double criticalPhi = 0.6847314563772704;
+        if (pressureRatio <= criticalRatio)
+            return (forwards ? 1 : -1) * effectiveArea * criticalPhi * upstream.p / sqrt(rt);
+        const double ratio = pressureRatio;
+        const double phi = sqrt(2 * gammaGas / (gammaGas - 1) * std::pow(ratio, 2 / gammaGas)
+                               * -std::expm1((gammaGas - 1) / gammaGas * std::log(ratio)));
+        return (forwards ? 1 : -1) * effectiveArea * phi * upstream.p / sqrt(rt);
+    }
+    const double ratio = upper(criticalRatio, pressureRatio);
     const double phi = sqrt(2 * g / (g - 1) * std::pow(ratio, 2 / g)
                            * -std::expm1((g - 1) / g * std::log(ratio)));
-    const double rt = variable ? upstream.p / upstream.rho : gasR * upstream.temperature();
     return (forwards ? 1 : -1) * effectiveArea * phi * upstream.p / sqrt(rt);
+}
+
+// Momentum flux of HLLC across a reflecting wall. `inside` is the cell adjacent
+// to the wall; `pipeOnRight` selects the mirrored ghost ordering used by the
+// boundary state. Both states share p and rho, so the contact speed is zero.
+KINETRA_HD inline double reflectedWallPressure(Primitive inside, bool pipeOnRight, bool variable = false) {
+    const Primitive left{inside.rho, pipeOnRight ? -inside.u : inside.u, inside.p, inside.freshFraction};
+    const Primitive right{inside.rho, -left.u, inside.p, inside.freshFraction};
+    const double a = left.soundSpeed(variable);
+    const double sl = -fabs(left.u) - a;
+    const Gas q = conservative(left, variable);
+    const double difference = sl - left.u;
+    const double density = left.rho * difference / sl;
+    const double starEnergy = density * (q.energy / left.rho
+        + (0 - left.u) * (0 + left.p / (left.rho * difference)));
+    const Gas star{density, 0, starEnergy, density * left.freshFraction};
+    if (physical(star)) return eulerFlux(left, q).momentum - q.momentum * sl;
+    return hllc(left, right, variable).momentum;
 }
 
 // Incoming characteristic of a compact, unflanged outlet. The matched high
