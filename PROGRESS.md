@@ -34,6 +34,8 @@
 
 - Declarative drive presets added (priority 2): `presets.hpp/cpp` with JSON parser/validate/save/load for vehicle, tire, suspension, driveline and track; `configs/r8-oval.json` full default preset (140 centerline points); CLI `--preset`/`--write-preset`, desktop `--preset` shared with renderer track geometry; explicit errors for unknown keys/types/range violations/wrong gear counts/degenerate tracks. Validation covers round-trip, partial overrides, on-disk preset and rejection cases; default vs preset 2 s drive traces byte-identical. CPU 2/2 (`validation` 15.93 s, `engine_operations` 6.72 s).
 
+- Vehicle-dynamics calibration checks added (priority 3): weight share 43.02/56.98 and ride frequencies 2.106/1.990 Hz checks; cornering friction-limit band (`1.123 g` = 97.7% of µ=1.15) and left/right symmetry (`1.61e-14`); braking distance 20.27 m from 20 m/s (~1.01 g mean); vehicle timestep convergence (1 ms vs 0.25 ms: 2.2e-4 lateral, 2.5e-4 yaw); analytical downforce normal-load check (661.5 N, 6.2e-7 relative error); invalid `vehicleStep` rejection. Calibration status and remaining measurement gaps documented in VALIDATION.md.
+
 ## Still open
 
 - Drive refinements: JSON vehicle/track/driveline presets, recorded replay files, measured calibration/tuning of provisional parameters, tire thermal/wear model, physical gamepad verification, optional tire/road audio, human listening of low-RPM idle after the governor change and long-session memory profiling remain. See `CAR_SIM_PLAN.md` and `DRIVELINE_PLAN.md`.

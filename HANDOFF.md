@@ -38,6 +38,12 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - Latest 3D desktop verification: installed `out/kinetra_drive.exe` 45 s autopilot lap 26.0076 s, 0.999985× physics, 59.99 FPS average (p99 18.36 ms), render CPU 2.37 ms, 0 starved audio blocks, OpenGL 4.6 NVIDIA; sustained oval corners ~74–75 km/h, entry up to 86 km/h; `scripts/drive3d_smoke.ps1` chase/front/orbit/engine pass at ~60 FPS with 0 starved blocks.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
+## Vehicle-dynamics calibration checks and regression tests (2026-12-18)
+
+- Added validation coverage in `tests/validation.cpp`: front static weight share `0.4302` and quarter-car ride frequencies `2.106/1.990 Hz` range checks; steady cornering now requires lateral acceleration within `0.85..1.05 × µ g` (measured `1.123 g` = 97.7% of `1.15`) and checks left/right symmetry (`1.61e-14`); braking from 20 m/s stops in `20.27 m` (mean ~1.01 g) and requires finite distance in 3–30 m; 1 ms vs 0.25 ms cornering timestep convergence errors `2.23e-4` lateral / `2.54e-4` yaw; analytical downforce normal-load check (`661.51 N` at 30 m/s with `ClA=1.2`, error `6.21e-7`); `DriveOptions::vehicleStep=0` rejection.
+- Calibration target/limitation table recorded in `VALIDATION.md`: layout/ride/braking plausible, grip is track-biased semi-slick (`1.15 µ`), aero/tire curves/suspension/driveline parameters remain provisional; 0–100 km/h calibration, tire thermal/wear and human feel/listening remain open.
+- CPU tests 2/2 (`validation` 15.88 s, `engine_operations` 6.90 s); CUDA 4/4 (`validation` 15.78 s, `engine_operations` 6.81 s, `cuda_parity` 0.16 s, `cuda_engine_conservation` 9.19 s); CPU/CUDA zero-load engine trace byte-identical.
+
 ## Declarative drive presets checkpoint (2026-12-18)
 
 - Added `include/kinetra/presets.hpp` / `src/presets.cpp`: dependency-free JSON parser, partial overrides, explicit errors and validation for `DrivePreset` (`vehicle`, `tire`, `suspension`, `driveline`, `track`; six gear ratios; `awd`/`rwd`/`fwd` layouts; optional explicit `centerline` rows `[x_m,y_m,z_m,banking_rad]` or objects; omitted centerline keeps the procedural oval). `configs/r8-oval.json` is the generated full default preset (140 centerline points).

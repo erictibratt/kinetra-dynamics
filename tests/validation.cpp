@@ -966,6 +966,16 @@ void vehicle() {
     config.dragArea = 0;
     config.tire.rollingResistance = 0;
     config.validate();
+    metric("front static weight share", config.frontShare());
+    const double frontCornerMass = 0.5 * config.sprungMass() * config.frontShare();
+    const double rearCornerMass = 0.5 * config.sprungMass() * (1.0 - config.frontShare());
+    const double frontRideHz = std::sqrt(config.suspensionStiffnessFront / frontCornerMass) / (2.0 * pi);
+    const double rearRideHz = std::sqrt(config.suspensionStiffnessRear / rearCornerMass) / (2.0 * pi);
+    metric("front ride frequency Hz", frontRideHz);
+    metric("rear ride frequency Hz", rearRideHz);
+    check(config.frontShare() > 0.38 && config.frontShare() < 0.48
+          && frontRideHz > 1.4 && frontRideHz < 3.2 && rearRideHz > 1.4 && rearRideHz < 3.2,
+          "mid-engine weight distribution and ride frequencies are plausible");
     bool invalidVehicle = false, invalidStep = false;
     try { VehicleConfig bad = config; bad.mass = -1; bad.validate(); }
     catch (const std::invalid_argument&) { invalidVehicle = true; }
@@ -978,6 +988,7 @@ void vehicle() {
     moving.vx = 20.0;
     for (int i = 0; i < 4; ++i) moving.wheelOmega[static_cast<std::size_t>(i)] = moving.vx / config.tire.radius;
     const double dt = 1e-3;
+    double leftYawRate{}, leftLateral{};
     {
         // 14-DOF static equilibrium: suspension supports sprung weight and tire
         // normal loads sum to total vehicle weight at the design ride height.
@@ -1052,21 +1063,28 @@ void vehicle() {
         const auto& state = braking.state();
         metric("braking final speed m/s", state.speed());
         metric("braking peak pitch rad", state.pitch);
-        check(state.speed() < 1.0 && state.vx >= -0.1 && std::isfinite(state.vy)
-              && std::abs(state.brakeTorque[frontLeft]) > 1.0 && std::isfinite(state.pitch),
-              "vehicle braking to rest");
+        metric("braking distance from 20 m/s m", state.x);
+        check(state.speed() < 1.0 && state.vx >= -0.1 && state.x > 3.0 && state.x < 30.0
+              && std::isfinite(state.vy) && std::abs(state.brakeTorque[frontLeft]) > 1.0
+              && std::isfinite(state.pitch),
+              "vehicle braking to rest within friction-bound distance");
     }
     {
         Vehicle cornering(config, moving);
         for (int step = 0; step < 500; ++step)
             cornering.step(dt, {0.15, 0, 0}, 300.0);
         const auto& state = cornering.state();
+        leftYawRate = state.yawRate;
+        leftLateral = state.ay;
         metric("cornering yaw rate rad/s", state.yawRate);
         metric("cornering lateral acceleration m/s2", state.ay);
+        metric("cornering lateral g", state.ay / 9.81);
         metric("cornering roll angle rad", state.roll);
         check(state.yawRate > 0 && state.ay > 0 && std::isfinite(state.vx) && std::isfinite(state.vy)
-              && std::abs(state.roll) > 1e-4,
-              "left steer produces left yaw, lateral acceleration and body roll");
+              && std::abs(state.roll) > 1e-4
+              && state.ay > 0.85 * config.tire.peakFriction * 9.81
+              && state.ay < 1.05 * config.tire.peakFriction * 9.81,
+              "left steer produces left yaw, lateral acceleration near the friction limit and body roll");
     }
     {
         Vehicle right(config, moving);
@@ -1075,9 +1093,50 @@ void vehicle() {
         const auto& state = right.state();
         metric("right cornering yaw rate rad/s", state.yawRate);
         metric("right cornering lateral acceleration m/s2", state.ay);
+        metric("cornering left/right symmetry error", std::abs(leftYawRate + state.yawRate) + std::abs(leftLateral + state.ay));
         check(state.yawRate < 0 && state.ay < 0 && std::abs(state.roll) > 1e-4
+              && std::abs(leftYawRate + state.yawRate) < 1e-9
+              && std::abs(leftLateral + state.ay) < 1e-9
               && std::isfinite(state.vx) && std::isfinite(state.vy),
-              "right steer produces right yaw, lateral acceleration and body roll");
+              "right steer produces symmetric right yaw, lateral acceleration and body roll");
+    }
+    {
+        // Timestep convergence of the stiff 14-DOF chassis/tire integration:
+        // the same 0.5 s cornering maneuver at 1 ms and 0.25 ms must agree.
+        Vehicle coarse(config, moving), fine(config, moving);
+        for (int step = 0; step < 500; ++step) coarse.step(dt, {0.15, 0, 0}, 300.0);
+        for (int step = 0; step < 2000; ++step) fine.step(0.25 * dt, {0.15, 0, 0}, 300.0);
+        const double lateralError = std::abs(coarse.state().ay - fine.state().ay)
+            / std::max(1.0, std::abs(fine.state().ay));
+        const double yawError = std::abs(coarse.state().yawRate - fine.state().yawRate)
+            / std::max(0.01, std::abs(fine.state().yawRate));
+        metric("vehicle timestep lateral convergence error", lateralError);
+        metric("vehicle timestep yaw convergence error", yawError);
+        check(lateralError < 0.02 && yawError < 0.03, "vehicle timestep convergence on cornering");
+    }
+    {
+        // Aerodynamic downforce must add its analytical vertical load to the
+        // tire normal-load sum at steady straight speed (invariant: no drag).
+        VehicleConfig aero = config;
+        aero.downforceArea = 1.2;
+        aero.downforceFrontShare = 0.45;
+        VehicleState fast = moving;
+        fast.vx = 30.0;
+        for (int i = 0; i < 4; ++i)
+            fast.wheelOmega[static_cast<std::size_t>(i)] = fast.vx / aero.tire.radius;
+        Vehicle downforceCar(aero, fast);
+        for (int step = 0; step < 3000; ++step) downforceCar.step(dt, {}, 0.0);
+        const auto& state = downforceCar.state();
+        double normalSum = 0.0;
+        for (double load : state.normalLoad) normalSum += load;
+        const double speed = state.speed();
+        const double expectedDownforce = 0.5 * aero.airDensity * aero.downforceArea * speed * speed;
+        const double errorFraction = std::abs(normalSum - (aero.mass * 9.81 + expectedDownforce))
+                                   / (aero.mass * 9.81 + expectedDownforce);
+        metric("aero downforce normal-load error fraction", errorFraction);
+        metric("aero downforce at speed N", expectedDownforce);
+        check(expectedDownforce > 500.0 && errorFraction < 0.01,
+              "downforce adds analytical vertical tire load");
     }
     {
         // Per-wheel stability-control brake torque slows the car and is
@@ -1209,6 +1268,12 @@ void trackTest() {
 void driveSession(const EngineConfig& cfg) {
     DriveOptions options;
     options.threads = defaultWorkerCount();
+    {
+        bool invalidStep = false;
+        try { DriveOptions bad = options; bad.vehicleStep = 0.0; DriveSession rejected(cfg, {}, {}, defaultTrackConfig(), bad); }
+        catch (const std::invalid_argument&) { invalidStep = true; }
+        check(invalidStep, "invalid multirate vehicle step rejected");
+    }
     DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
     check(session.gear() == 1 && session.targetGear() == 1 && session.telemetry().laps == 0,
           "drive session initial state");
