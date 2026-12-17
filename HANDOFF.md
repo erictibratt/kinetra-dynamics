@@ -37,6 +37,13 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - `out/` currently contains the CUDA-enabled release installed by the second command.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
+## Driveline Phase 1 (2026-12-17)
+
+- Added `include/kinetra/driveline.hpp` and `src/driveline.cpp`: provisional configurable gear ratios/final drive/efficiency/clutch capacity/gearbox inertia/brake capacity, signed ratio mapping (reverse/neutral/forward), sliding/locked clutch coupling with exact next-step synchronisation when within capacity, slip power and gear loss accounting, and reflected gearbox inertia. Defaults are explicitly provisional.
+- Added `Control::drivelineTorque` (signed N m, positive assists crank rotation) and `EngineState::starterTorque` / `drivelineTorque`; engine validates finite load and includes it in crank integration. With zero load the CLI `start` trace is byte-identical to `captures/parity-old.csv`.
+- Added `driveline` validation tests: config/gear validation, ratio mapping, locked acceleration and reflected inertia, slipping launch with work/kinetic/slip/gear-loss residual fraction `2.10e-5`, reverse/neutral/brake/disengaged outputs, and an actual Engine load-port acceleration check (`+2.64 rad/s` over 0.02 s with 50 N m). CPU tests 2/2 pass; CUDA build tests 4/4 pass; build includes `src/driveline.cpp`.
+- Added `DRIVELINE_PLAN.md` with accepted Phase 0/1 status and future tire/chassis/track/desktop phases. No vehicle/tire/track or desktop drive UI yet; next is Phase 2 (four-wheel tires, planar chassis, load transfer, JSON vehicle config). Recommended provisional defaults remain RWD first, automatic-clutch sequential shifting and flat 2D tracks, subject to user confirmation.
+
 ## Exhaust acoustic chain upgrade (2026-12-17)
 
 Changed files on top of `65d9885`: `include/kinetra/audio.hpp`, `include/kinetra/engine.hpp`, `include/kinetra/pipe.hpp`, `src/audio.cpp`, `src/cli.cpp`, `src/desktop.cpp`, `src/desktop_runtime.cpp`, `src/desktop_runtime.hpp`, `src/engine.cpp`, `tests/validation.cpp`, plus documentation. Physics code changes are limited to publishing per-cylinder runner acoustic state (`exhaustRunnerPressure`, `exhaustRunnerDynamic`, `cylinderBank`, `cylinderCount`, runner/tail lengths) from the accepted staged CFD port and exposing `Pipe::stagedAt`; the CLI trace against the saved opt1 baseline is byte-identical.

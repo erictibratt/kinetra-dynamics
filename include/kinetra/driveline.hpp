@@ -1,0 +1,69 @@
+#pragma once
+
+#include <array>
+#include <stdexcept>
+#include <string_view>
+
+namespace kinetra {
+
+// Driveline parameters are provisional defaults. Gear ratios and clutch/brake
+// capacities need vehicle measurements before being treated as calibrated.
+struct DrivelineConfig {
+    std::array<double, 6> gearRatios{3.13, 2.12, 1.50, 1.17, 0.95, 0.82};
+    double reverseRatio{-3.40};
+    double finalDrive{3.73};
+    double efficiency{0.92};
+    double maxClutchTorque{650.0}; // N m at full engagement
+    double gearboxInertia{0.02};   // kg m^2 on the gearbox input shaft
+    double maxBrakeTorque{12000.0}; // N m at the driven axle at full pedal
+
+    [[nodiscard]] int gearCount() const { return static_cast<int>(gearRatios.size()); }
+    // Signed total ratio: reverse negative, neutral zero, forward positive.
+    [[nodiscard]] double totalRatio(int gear) const;
+    void validate() const;
+};
+
+struct DriveInput {
+    double clutch{}; // 0 disengaged .. 1 full capacity
+    int gear{};      // -1 reverse, 0 neutral, 1..gearCount forward
+    double brake{};  // 0..1 service-brake demand
+};
+
+struct DrivelineOutput {
+    double ratio{};             // signed total ratio, zero in neutral
+    double clutchTorque{};      // positive torque transmitted engine -> gearbox
+    double crankTorque{};       // signed reaction torque on the engine crank
+    double wheelTorque{};       // signed drive torque on the driven axle/wheel
+    double wheelBrakeTorque{};  // nonnegative brake torque magnitude at the axle
+    double reflectedInertia{};  // gearbox input inertia reflected to the driven axle
+    double slip{};              // engine speed minus gearbox-input speed
+    double slipPower{};         // W dissipated in the slipping clutch
+    double gearLossPower{};     // W dissipated in the gear mesh
+    bool locked{};
+    bool slipping{};
+};
+
+// Computes the torque coupling between an engine crank and a driven axle.
+// The caller integrates the engine and wheel speeds. When the clutch locks,
+// the returned torques satisfy the shared engine + gearbox-input + wheel
+// acceleration constraint, including reflected inertia and gear efficiency.
+class Driveline {
+public:
+    explicit Driveline(DrivelineConfig config = {});
+
+    [[nodiscard]] const DrivelineConfig& config() const { return config_; }
+    [[nodiscard]] DrivelineOutput couple(
+        double engineOmega,
+        double engineTorque,
+        double engineInertia,
+        double wheelOmega,
+        double wheelInertia,
+        double wheelLoadTorque,
+        const DriveInput& input,
+        double dt) const;
+
+private:
+    DrivelineConfig config_;
+};
+
+} // namespace kinetra

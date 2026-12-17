@@ -1,6 +1,7 @@
 #include "kinetra/config.hpp"
 #include "kinetra/audio.hpp"
 #include "kinetra/audio_probe.hpp"
+#include "kinetra/driveline.hpp"
 #include "kinetra/pipe.hpp"
 #include "kinetra/scenario.hpp"
 #ifdef KINETRA_HAS_CUDA
@@ -756,6 +757,123 @@ void audioChain() {
     check(tailDiffers && tailPeak > 0.01, "tailpipe exhaust source output");
 }
 
+void driveline(const EngineConfig& baseConfig) {
+    DrivelineConfig config;
+    config.gearRatios = {3.0, 2.0, 1.5, 1.0, 0.8, 0.65};
+    config.reverseRatio = -3.2;
+    config.finalDrive = 4.0;
+    config.efficiency = 1.0;
+    config.maxClutchTorque = 600.0;
+    config.gearboxInertia = 0.02;
+    config.maxBrakeTorque = 10000.0;
+    Driveline unit(config);
+    check(std::abs(config.totalRatio(0)) < 1e-15 && std::abs(config.totalRatio(-1) + 12.8) < 1e-12
+          && std::abs(config.totalRatio(1) - 12.0) < 1e-12, "driveline ratio mapping");
+    bool invalidRatio = false, invalidEfficiency = false, invalidGear = false;
+    try {
+        DrivelineConfig bad = config;
+        bad.gearRatios[2] = 0;
+        bad.validate();
+    } catch (const std::invalid_argument&) { invalidRatio = true; }
+    try {
+        DrivelineConfig bad = config;
+        bad.efficiency = 1.2;
+        bad.validate();
+    } catch (const std::invalid_argument&) { invalidEfficiency = true; }
+    try {
+        Driveline bad(config);
+        (void)bad.couple(0, 0, 0.37, 0, 2.4, 0, {1.0, 99, 0.0}, 1e-5);
+    } catch (const std::invalid_argument&) { invalidGear = true; }
+    check(invalidRatio && invalidEfficiency && invalidGear, "driveline validation");
+
+    const double Ie = 0.37, Iw = 2.4, dt = 1e-5;
+    const double ratio = config.totalRatio(1);
+    {
+        const double omegae = ratio * 10.0;
+        const double omegaw = 10.0;
+        const double torque = 200.0;
+        const auto output = unit.couple(omegae, torque, Ie, omegaw, Iw, 0.0, {1.0, 1, 0.0}, dt);
+        const double reflected = config.gearboxInertia * ratio * ratio;
+        const double outputInertia = Iw + reflected;
+        const double expectedAcceleration = torque / (Ie + outputInertia / (ratio * ratio));
+        const double engineAcceleration = (torque + output.crankTorque) / Ie;
+        const double wheelAcceleration = output.wheelTorque / outputInertia;
+        metric("locked driveline engine acceleration error",
+               std::abs(engineAcceleration - expectedAcceleration));
+        check(output.locked && !output.slipping, "locked clutch detection");
+        check(std::abs(engineAcceleration - expectedAcceleration) < 1e-9
+              && std::abs(engineAcceleration - ratio * wheelAcceleration) < 1e-9,
+              "locked clutch shared acceleration");
+        check(std::abs(output.slip) < 1e-12 && output.slipPower == 0 && output.gearLossPower == 0,
+              "locked clutch loss-free state");
+    }
+    {
+        DrivelineConfig slippingConfig = config;
+        slippingConfig.efficiency = 0.90;
+        Driveline slippingUnit(slippingConfig);
+        double omegae = 1000.0 * 2 * pi / 60.0;
+        double omegaw = 0.0;
+        const double torque = 150.0;
+        double work = 0.0, slipEnergy = 0.0, gearEnergy = 0.0;
+        bool sawSlip = false;
+        for (int step = 0; step < 30000; ++step) {
+            const auto output = slippingUnit.couple(omegae, torque, Ie, omegaw, Iw, 0.0,
+                                                    {0.5, 1, 0.0}, dt);
+            const double outputInertia = Iw + output.reflectedInertia;
+            const double nextE = omegae + (torque + output.crankTorque) / Ie * dt;
+            const double nextW = omegaw + output.wheelTorque / outputInertia * dt;
+            work += torque * 0.5 * (omegae + nextE) * dt;
+            slipEnergy += output.slipPower * dt;
+            gearEnergy += output.gearLossPower * dt;
+            sawSlip |= output.slipping;
+            omegae = nextE;
+            omegaw = nextW;
+        }
+        const double reflected = config.gearboxInertia * ratio * ratio;
+        const double initialKe = 0.5 * Ie * std::pow(1000.0 * 2 * pi / 60.0, 2);
+        const double finalKe = 0.5 * Ie * omegae * omegae + 0.5 * (Iw + reflected) * omegaw * omegaw;
+        const double residual = work - (finalKe - initialKe) - slipEnergy - gearEnergy;
+        metric("clutch slip launch speed rad/s", omegae);
+        metric("clutch slip launch work residual fraction", std::abs(residual) / std::max(1.0, std::abs(work)));
+        check(sawSlip && omegaw > 1.0, "slipping clutch launch");
+        check(std::abs(omegae - ratio * omegaw) < 1e-6, "clutch lock after launch");
+        check(std::abs(residual) / std::max(1.0, std::abs(work)) < 2e-4, "clutch launch energy ledger");
+    }
+    {
+        const auto neutral = unit.couple(100.0, 200.0, Ie, 0.0, Iw, 0.0, {1.0, 0, 0.5}, dt);
+        check(neutral.ratio == 0 && neutral.crankTorque == 0 && neutral.wheelTorque == 0
+              && neutral.reflectedInertia == 0 && std::abs(neutral.wheelBrakeTorque - 5000.0) < 1e-9,
+              "neutral gear and brake output");
+        const double reverse = config.totalRatio(-1);
+        const auto reverseOutput = unit.couple(reverse * 10.0, 100.0, Ie, 10.0, Iw, 0.0,
+                                               {1.0, -1, 0.0}, dt);
+        check(reverseOutput.ratio < 0 && reverseOutput.wheelTorque < 0 && reverseOutput.locked,
+              "reverse gear direction");
+        const auto disengaged = unit.couple(100.0, 200.0, Ie, 0.0, Iw, 0.0, {0.0, 1, 0.0}, dt);
+        check(disengaged.clutchTorque == 0 && disengaged.crankTorque == 0
+              && disengaged.wheelTorque == 0 && !disengaged.slipping, "disengaged clutch");
+    }
+    {
+        EngineConfig cfg = baseConfig;
+        cfg.baseFriction = 0;
+        cfg.viscousFriction = 0;
+        Engine unloaded(cfg), loaded(cfg);
+        Control plain;
+        plain.ignition = false;
+        plain.starter = false;
+        Control torque = plain;
+        torque.drivelineTorque = 50.0;
+        while (unloaded.state().time < 0.02)
+            unloaded.step(plain, 1.0 / 30000.0);
+        while (loaded.state().time < 0.02)
+            loaded.step(torque, 1.0 / 30000.0);
+        metric("engine load port speed increase rad/s",
+               loaded.state().omega - unloaded.state().omega);
+        check(loaded.state().drivelineTorque == 50.0 && loaded.state().omega > unloaded.state().omega,
+              "engine crank load port");
+    }
+}
+
 void engineOperations(EngineConfig cfg,bool cuda) {
     cfg.crossover=cuda?2:0;
     Engine engine(cfg);
@@ -867,6 +985,7 @@ int main(int argc, char** argv) {
             thermalGas();
             stereoIntake();
             audioChain();
+            driveline(loadConfig(argv[1]));
             geometryFlow();
             expansion();
             preparedStepLimit();

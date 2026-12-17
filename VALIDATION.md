@@ -155,3 +155,15 @@ Measured on the final build (toolchain `../Fluid Sim 3D/.tools`):
 - CLI physics parity: `kinetra_cli --config configs/v8.json --scenario start --seconds 2 --threads 4 --trace` produced a CSV byte-identical to the saved pre-upgrade opt1 baseline (`3,305,464` bytes, SHA-256 match; same steps, RPM, pressure, energy and mass ledgers).
 - New `audioChain` validation test: partitioned FFT convolution matched direct convolution to a maximum relative error of `1.49e-7`; default procedural output was bit-identical across two instances; a valid WAV IR loaded, changed output, stayed finite and below full scale; loading a 44.1 kHz WAV and restoring the procedural IR reproduced the default output bit-for-bit; silent and non-WAV files were rejected; 96 kHz frame counts and output values were valid; and the tailpipe source differed from the runner source with nonzero finite output.
 - Synthetic 48/96 kHz and IR tests cover the new APIs; the old 48/96 kHz scenario residual measurements and 12-scenario matrices in `AUDIO_QUALITY.md` were recorded with the previous acoustic chain and were not regenerated for this checkpoint.
+
+## Driveline Phase 1
+
+The engine now has a signed `Control::drivelineTorque` load port and publishes `EngineState::starterTorque` and `drivelineTorque`. `kinetra::Driveline` implements provisional gear ratios/final drive, sliding and locked clutch torque, reflected gearbox inertia, gear efficiency losses and brake torque output.
+
+Verified on the release build:
+
+- CPU build: 2/2 tests pass (`validation`, `engine_operations`).
+- CUDA build: 4/4 tests pass (`validation`, `engine_operations`, `cuda_parity`, `cuda_engine_conservation`).
+- Clutch slip launch work/kinetic-energy ledger residual fraction: `2.104e-5`; locked acceleration error: `0`; locked clutch post-launch slip below `1e-6` rad/s.
+- Engine load-port check: 50 N m external crank torque increased speed by `2.639 rad/s` over 0.02 s with friction disabled.
+- CLI `start` trace with default zero driveline torque is byte-identical to the saved baseline (`3,305,464` bytes, SHA-256 match).

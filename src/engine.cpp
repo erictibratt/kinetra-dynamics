@@ -456,7 +456,8 @@ int Engine::addPipe(PipeRole role, int number, double length, double diameter, P
 }
 
 double Engine::step(const Control& control, double maxStep) {
-    if (!(maxStep > 0) || !std::isfinite(maxStep) || !std::isfinite(control.brake) || !std::isfinite(control.throttle))
+    if (!(maxStep > 0) || !std::isfinite(maxStep) || !std::isfinite(control.brake)
+        || !std::isfinite(control.throttle) || !std::isfinite(control.drivelineTorque))
         throw std::invalid_argument("invalid engine controls or timestep");
     const auto start = detailedProfiling_ ? Clock::now() : Clock::time_point{};
     double dt = maxStep;
@@ -500,9 +501,10 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     const bool cranking = control.starter && rpm < config_.starterRpm;
     const double starter = cranking ? config_.starterTorque * (1 - rpm / config_.starterRpm) : 0;
     const double brake = std::max(0.0, control.brake) * std::min(rpm / 60.0, 1.0);
+    const double drivelineTorque = control.drivelineTorque;
     const double friction = config_.baseFriction * std::min(rpm / 80.0, 1.0) + config_.viscousFriction * state_.omega;
     const double inertia = config_.inertia + config_.flywheel;
-    const double predictedTorque = state_.indicatedTorque + starter - brake - friction;
+    const double predictedTorque = state_.indicatedTorque + starter - brake - friction + drivelineTorque;
     const double delta = std::max(0.0, (state_.omega + predictedTorque * dt / (2 * inertia)) * dt);
     const double error = (config_.idleRpm - rpm) / config_.idleRpm;
     if (control.ignition && demand < 0.08 && rpm > 350 && rpm < 1.45 * config_.idleRpm)
@@ -787,7 +789,10 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     nextState_.frictionTorque = friction;
     nextState_.shaftTorque = nextState_.indicatedTorque - friction;
     nextState_.brakeTorque = brake;
-    nextState_.omega = std::max(0.0, state_.omega + (nextState_.shaftTorque + starter - brake) * dt / inertia);
+    nextState_.starterTorque = starter;
+    nextState_.drivelineTorque = drivelineTorque;
+    nextState_.omega = std::max(0.0, state_.omega
+        + (nextState_.shaftTorque + starter - brake + drivelineTorque) * dt / inertia);
     nextState_.power = nextState_.shaftTorque * nextState_.omega;
     nextState_.angle = wrap(state_.angle + delta, cycle);
     nextState_.time += dt;
