@@ -38,6 +38,8 @@
 
 - Extended CLI telemetry/replay/ghost checkpoint added (priority 4): 53-column drive trace (new steer angle, lateral acceleration/limit, front slip, per-wheel slip ratios/lateral forces); deterministic fixed-step input replay CSV (`--record-replay`/`--play-replay`, 400-frame 2 s replay trace SHA-256 identical); best-lap ghost trajectory CSV (`--ghost`) with 20 Hz samples, `LapGhostRecorder`, seeded `LapTimer`/`DriveOptions::seededBestLap`; CLI and desktop ghost load/seed/save. Verified 32 s headless lap 26.0276 s ghost 521 samples/62,086 bytes, subsequent run seeded best `26.02755731` with 0 laps; desktop 3 s ghost run physics 0.99955×, best seeded, 0 starved, no error. CPU 2/2 (`validation` 16.07 s, `engine_operations` 6.63 s); replay/ghost validation and rejection tests added.
 
+- HUD/graphics polish added (priority 5): top-center 22-segment RPM/shift-light strip with large gear/RPM and blinking SHIFT UP; lower-left aspect-preserving track minimap with start marker and live car dot; translucent exposed-frame ghost vehicle interpolated along loaded `--ghost` samples; renderer takes active preset `VehicleConfig` and `TrackConfig` for consistent car/wheel/ghost/track drawing. Verified 4 s desktop chase capture with preset+ghost: exit 0, seeded best 26.0275573, physics 0.99972×, 60.26 FPS, render CPU 2.64 ms (HUD 0.26 ms), 0 starved, no error, BMP produced.
+
 ## Still open
 
 - Drive refinements: JSON vehicle/track/driveline presets, recorded replay files, measured calibration/tuning of provisional parameters, tire thermal/wear model, physical gamepad verification, optional tire/road audio, human listening of low-RPM idle after the governor change and long-session memory profiling remain. See `CAR_SIM_PLAN.md` and `DRIVELINE_PLAN.md`.

@@ -38,6 +38,13 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - Latest 3D desktop verification: installed `out/kinetra_drive.exe` 45 s autopilot lap 26.0076 s, 0.999985× physics, 59.99 FPS average (p99 18.36 ms), render CPU 2.37 ms, 0 starved audio blocks, OpenGL 4.6 NVIDIA; sustained oval corners ~74–75 km/h, entry up to 86 km/h; `scripts/drive3d_smoke.ps1` chase/front/orbit/engine pass at ~60 FPS with 0 starved blocks.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
+## HUD, minimap and ghost overlay polish checkpoint (2026-12-18)
+
+- `src/drive_desktop.cpp` HUD additions: top-center 22-segment RPM/shift strip with large gear, RPM readout, blinking shift-up marker and `GHOST` badge; lower-left track map drawn from the active preset centerline with start marker and live car dot; sidebar HUD preserved.
+- Ghost overlay: App loads `--ghost` file at startup and passes `LapGhost` to `Renderer::setGhost`; `buildGhost` interpolates x/y/yaw (shortest arc) by `telemetry.lapTime` and draws a translucent cyan exposed-frame ghost (floor, bulkheads, engine mass, rails, hoops, four wheels) using depth blending and no shadow pass; hidden after stored lap time.
+- Renderer preset consistency: `Renderer` constructor now takes `VehicleConfig` from the active preset (wheel radius/CG/track width used by shadow and dynamic car parts) and shares `TrackConfig` with the session. Fixed previous default-only geometry assumption.
+- Verification: 4 s chase capture with `--preset configs/r8-oval.json --ghost captures/ghost-test.csv --autopilot`: exit 0, simulated 4.118 s, seeded `best_lap_s=26.0275573`, physics 0.99972×, 60.26 FPS, frame avg 16.60 ms, p99 23.22 ms, render CPU 2.64 ms, geometry build 1.84 ms, HUD 0.26 ms, scene 0.11 ms, 0 starved audio blocks, no error, `captures/hud-ghost.bmp` produced. Four-camera smoke all exit 0/ok=True at 59.98–60.02 FPS, physics 0.9992–1.000×, 0 starved. CPU 2/2 (`validation` 15.91 s, `engine_operations` 6.82 s); CUDA 4/4 (`validation` 16.03 s, `engine_operations` 6.76 s, `cuda_parity` 0.16 s, `cuda_engine_conservation` 9.18 s); CPU/CUDA zero-load parity byte-identical.
+
 ## Extended CLI telemetry, replay and best-lap ghost checkpoint (2026-12-18)
 
 - CLI drive trace extended to **53 columns** by appending actual steer angle, lateral acceleration, steering lateral limit, front slip angle, four wheel slip ratios and four lateral tire forces (original 41 columns preserved in front).

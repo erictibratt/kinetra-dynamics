@@ -708,6 +708,21 @@ void addRect(Builder& b, float x, float y, float w, float h, Color c) {
     b.vertex({x, y + h, 0}, {0, 0, 1}, c);
 }
 
+void addLine(Builder& b, float x0, float y0, float x1, float y1, float thickness, Color c) {
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float length = std::sqrt(dx * dx + dy * dy);
+    if (length < 1e-5f) return;
+    const float nx = -dy / length * thickness * 0.5f;
+    const float ny = dx / length * thickness * 0.5f;
+    const V3 n{0, 0, 1};
+    b.vertex({x0 + nx, y0 + ny, 0}, n, c);
+    b.vertex({x1 + nx, y1 + ny, 0}, n, c);
+    b.vertex({x1 - nx, y1 - ny, 0}, n, c);
+    b.vertex({x0 + nx, y0 + ny, 0}, n, c);
+    b.vertex({x1 - nx, y1 - ny, 0}, n, c);
+    b.vertex({x0 - nx, y0 - ny, 0}, n, c);
+}
+
 void addText(Builder& b, const FontAtlasInfo& font, float x, float y, float scale,
              const std::string& text, Color color) {
     const float quadHeight = scale * 11.0f;
@@ -1004,7 +1019,7 @@ struct CameraSettings {
 
 class Renderer {
 public:
-    Renderer(HWND window, const TrackConfig& trackConfig) : window_(window) {
+    Renderer(HWND window, const TrackConfig& trackConfig, const VehicleConfig& vehicleConfig) : window_(window) {
         dc_ = GetDC(window_);
         PIXELFORMATDESCRIPTOR descriptor{};
         descriptor.nSize = sizeof(descriptor);
@@ -1072,7 +1087,32 @@ public:
         createShadowTarget();
         buildStatic(trackConfig);
         track_ = std::make_unique<Track>(trackConfig);
-        config_ = VehicleConfig{};
+        config_ = vehicleConfig;
+        // Precompute an aspect-preserving normalized minimap from the track centerline.
+        const auto& line = track_->config().centerline;
+        if (!line.empty()) {
+            float minX = static_cast<float>(line.front().x), maxX = minX;
+            float minY = static_cast<float>(line.front().y), maxY = minY;
+            for (const auto& p : line) {
+                minX = std::min(minX, static_cast<float>(p.x)); maxX = std::max(maxX, static_cast<float>(p.x));
+                minY = std::min(minY, static_cast<float>(p.y)); maxY = std::max(maxY, static_cast<float>(p.y));
+            }
+            minimap_.clear();
+            minimap_.reserve(line.size());
+            const float span = std::max(1e-3f, std::max(maxX - minX, maxY - minY));
+            for (const auto& p : line)
+                minimap_.push_back({(static_cast<float>(p.x) - minX) / span, (static_cast<float>(p.y) - minY) / span});
+            minimapMinX_ = minX;
+            minimapMinY_ = minY;
+            minimapSpan_ = span;
+            minimapMaxX_ = maxX;
+            minimapMaxY_ = maxY;
+        }
+    }
+
+    void setGhost(LapGhost ghost) {
+        ghost_ = std::move(ghost);
+        ghostAvailable_ = !ghost_.samples.empty();
     }
     ~Renderer() {
         if (context_) wglMakeCurrent(dc_, context_);
@@ -1118,10 +1158,11 @@ public:
         const M4 carPose = M4::pose(carPosition, frame.vehicle.orientation);
 
         ensureCarStaticMeshes(frame.visual);
-        Builder carOpaque, carTransparent, worldOpaque, worldTransparent, hud;
+        Builder carOpaque, carTransparent, worldOpaque, worldTransparent, hud, ghostBuilder;
         const auto buildStart = Clock::now();
         buildCarDynamic(frame, carPose, carOpaque, carTransparent, worldOpaque, worldTransparent);
         addShadow(worldTransparent, frame);
+        buildGhost(frame, ghostBuilder);
         profileBuildMs = std::chrono::duration<double>(Clock::now() - buildStart).count() * 1000.0;
         const auto shadowStart = Clock::now();
 
@@ -1189,6 +1230,7 @@ public:
         drawMesh(carStaticTransVao_, carStaticTransMesh_, carPose, viewProjection, 1.0f, false);
         drawBatch(carTransparent, carPose, viewProjection, 1.0f, false);
         drawBatch(worldTransparent, M4::identity(), viewProjection, 1.0f, false);
+        drawBatch(ghostBuilder, M4::identity(), viewProjection, 1.0f, false);
         glDepthMask(GL_TRUE);
         glDisable(GL_DEPTH_TEST);
 
@@ -1738,6 +1780,72 @@ private:
         }
     }
 
+    void buildGhost(const FrameState& frame, Builder& b) const {
+        if (!ghostAvailable_ || !track_) return;
+        const double lapTime = frame.telemetry.lapTime;
+        if (lapTime > ghost_.lapTime + 1e-6 || ghost_.samples.empty()) return;
+        const auto& samples = ghost_.samples;
+        std::size_t index = 0;
+        if (lapTime <= samples.front().lapTime) {
+            index = 0;
+        } else if (lapTime >= samples.back().lapTime) {
+            index = samples.size() - 1;
+        } else {
+            const auto it = std::upper_bound(samples.begin(), samples.end(), lapTime,
+                [](double value, const GhostSample& sample) { return value < sample.lapTime; });
+            index = std::max<std::size_t>(0, static_cast<std::size_t>(it - samples.begin()) - 1);
+        }
+        const auto& a = samples[index];
+        const auto& next = samples[std::min(index + 1, samples.size() - 1)];
+        double fraction = 0.0;
+        if (next.lapTime > a.lapTime + 1e-9)
+            fraction = std::clamp((lapTime - a.lapTime) / (next.lapTime - a.lapTime), 0.0, 1.0);
+        // Samples are interpolated only inside the current stored segment.
+        double x = a.x, y = a.y;
+        double yaw = a.yaw;
+        if (index + 1 < samples.size() && next.lapTime > a.lapTime + 1e-9) {
+            x = a.x + fraction * (next.x - a.x);
+            y = a.y + fraction * (next.y - a.y);
+            double yawDelta = next.yaw - a.yaw;
+            while (yawDelta > pi) yawDelta -= cycle;
+            while (yawDelta < -pi) yawDelta += cycle;
+            yaw += fraction * yawDelta;
+        }
+        const double ground = track_->surface(x, y).height;
+        const Color ghostColor = material(0.12f, 0.62f, 0.76f, 0.32f, 0.15f, 0.42f);
+        const float yawF = static_cast<float>(yaw);
+        const float cx = std::cos(yawF), sx = std::sin(yawF);
+        auto world = [&](float lx, float ly, float lz) {
+            return V3{static_cast<float>(x) + cx * lx - sx * ly,
+                      static_cast<float>(y) + sx * lx + cx * ly,
+                      static_cast<float>(ground) + lz};
+        };
+        const M4 rotation = M4::rotZ(yawF);
+        // Exposed-frame silhouette: rails, bulkheads, engine mass and four wheels.
+        b.box(world(0.0f, 0.0f, 0.34f), {1.95f, 0.68f, 0.035f}, ghostColor, rotation);
+        b.box(world(1.25f, 0.0f, 0.52f), {0.32f, 0.62f, 0.20f}, ghostColor, rotation);
+        b.box(world(-0.78f, 0.0f, 0.55f), {0.38f, 0.42f, 0.24f}, ghostColor, rotation);
+        for (float side : {-0.62f, 0.62f}) {
+            b.cylinder(world(-1.88f, side, 0.50f), world(1.72f, side, 0.50f), 0.045f, 0.045f, 6, ghostColor, false);
+            b.cylinder(world(-0.55f, side, 0.50f), world(-0.55f, side, 0.85f), 0.04f, 0.04f, 6, ghostColor, false);
+        }
+        const float axles[2]{static_cast<float>(config_.cgToFront), -static_cast<float>(config_.cgToRear)};
+        for (float axle : axles) {
+            for (float side : {-1.0f, 1.0f}) {
+                const float wheelY = side * static_cast<float>(0.5 * config_.trackWidth);
+                const float radius = static_cast<float>(config_.tire.radius);
+                const float inner = wheelY - side * 0.10f;
+                const float outer = wheelY + side * 0.10f;
+                const bool front = axle > 0.0f;
+                const float steer = front ? static_cast<float>(frame.vehicle.steerAngle) : 0.0f;
+                const float sC = std::cos(steer), sS = std::sin(steer);
+                const V3 w0 = world(axle - sS * inner, inner * sC, radius * 0.45f);
+                const V3 w1 = world(axle - sS * outer, outer * sC, radius * 0.45f);
+                b.cylinder(w0, w1, radius * 0.94f, radius * 0.94f, 12, ghostColor, true);
+            }
+        }
+    }
+
     void ensureCarStaticMeshes(const VisualEngineInfo& info) {
         if (carStaticBuilt_ || !info.valid || info.count <= 0) return;
         Builder carOpaque, carTransparent, wheel, caliper;
@@ -2103,6 +2211,72 @@ private:
         const Color barBack{0.13f, 0.18f, 0.23f, 1.0f};
         addRect(b, sx, 0, sidebar, height, panel);
         addRect(b, sx, 0, 2, height, rgba(0.22f, 0.31f, 0.38f, 1.0f));
+        // Tachometer / shift-light strip over the main viewport.
+        if (sx > 560.0f) {
+            const float stripW = 420.0f;
+            const float stripX = (sx - stripW) * 0.5f;
+            const float stripY = 16.0f;
+            addRect(b, stripX - 12.0f, stripY - 8.0f, stripW + 24.0f, 54.0f, panel);
+            addRect(b, stripX - 12.0f, stripY - 8.0f, stripW + 24.0f, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+            constexpr int ledCount = 22;
+            const float gap = 3.0f;
+            const float ledW = (stripW - (ledCount - 1) * gap) / ledCount;
+            const float fraction = std::clamp(static_cast<float>(frame.telemetry.rpm / 8250.0), 0.0f, 1.0f);
+            const float lit = fraction * ledCount;
+            for (int i = 0; i < ledCount; ++i) {
+                const float lx = stripX + i * (ledW + gap);
+                addRect(b, lx, stripY, ledW, 13.0f, barBack);
+                if (i + 0.5f <= lit) {
+                    const Color color = i < 13 ? accent : (i < 18 ? amber : rgba(1.0f, 0.26f, 0.20f, 1.0f));
+                    addRect(b, lx, stripY, ledW, 13.0f, color);
+                }
+            }
+            const double blink = std::fmod(frame.engine.time, 0.24) < 0.12 ? 1.0 : 0.35;
+            if (frame.telemetry.rpm > 7000.0 && frame.gear > 0)
+                addRect(b, stripX - 10.0f, stripY, 5.0f, 13.0f,
+                        rgba(1.0f, 0.26f, 0.20f, static_cast<float>(blink)));
+            const std::string gearLabel = frame.gear > 0 ? std::to_string(frame.gear)
+                : frame.gear == 0 ? std::string("N") : std::string("R");
+            const std::string rpmLabel = "RPM " + fixed(frame.telemetry.rpm)
+                + (frame.telemetry.rpm > 7000.0 && frame.gear > 0 ? "  SHIFT UP" : "");
+            const float gearW = textWidth(fontInfo_, gearLabel, 2.0f);
+            addText(b, fontInfo_, stripX + 4.0f, stripY + 20.0f, 2.0f, gearLabel,
+                    frame.telemetry.rpm > 7000.0 && frame.gear > 0 ? amber : accent);
+            addText(b, fontInfo_, stripX + 12.0f + gearW, stripY + 22.0f, 1.45f, rpmLabel,
+                    frame.telemetry.rpm > 7000.0 && frame.gear > 0 ? amber : muted);
+            if (ghostAvailable_)
+                addText(b, fontInfo_, stripX + stripW - textWidth(fontInfo_, "GHOST", 1.45f), stripY + 22.0f, 1.45f,
+                        "GHOST", blue);
+        }
+        // Compact track map in the lower-left corner of the main viewport.
+        if (sx > 230.0f && height > 190.0f && !minimap_.empty()) {
+            const float mapW = 196.0f, mapH = 146.0f;
+            const float mapX = 18.0f, mapY = height - mapH - 18.0f;
+            addRect(b, mapX, mapY, mapW, mapH, panel);
+            addRect(b, mapX, mapY, mapW, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+            addText(b, fontInfo_, mapX + 10.0f, mapY + 8.0f, 1.35f, "TRACK MAP", muted);
+            const float innerX = mapX + 14.0f, innerY = mapY + 28.0f;
+            const float innerSize = std::min(mapW - 28.0f, mapH - 40.0f);
+            auto mapPoint = [&](float nx, float ny) {
+                return std::pair<float, float>{innerX + nx * innerSize, innerY + (1.0f - std::clamp(ny, 0.0f, 1.0f)) * innerSize};
+            };
+            auto stroke = [&](float thickness, Color color) {
+                for (std::size_t i = 0; i < minimap_.size(); ++i) {
+                    const auto a = mapPoint(minimap_[i].first, minimap_[i].second);
+                    const auto c = mapPoint(minimap_[(i + 1) % minimap_.size()].first, minimap_[(i + 1) % minimap_.size()].second);
+                    addLine(b, a.first, a.second, c.first, c.second, thickness, color);
+                }
+            };
+            stroke(4.4f, rgba(0.08f, 0.12f, 0.16f, 0.9f));
+            stroke(1.8f, rgba(0.54f, 0.68f, 0.76f, 0.95f));
+            const auto start = mapPoint(minimap_.front().first, minimap_.front().second);
+            addRect(b, start.first - 4.0f, start.second - 4.0f, 8.0f, 8.0f, white);
+            const float carNx = (static_cast<float>(frame.vehicle.x) - minimapMinX_) / std::max(1e-4f, minimapSpan_);
+            const float carNy = (static_cast<float>(frame.vehicle.y) - minimapMinY_) / std::max(1e-4f, minimapSpan_);
+            const auto car = mapPoint(carNx, carNy);
+            addRect(b, car.first - 4.5f, car.second - 4.5f, 9.0f, 9.0f, amber);
+            addRect(b, car.first - 2.5f, car.second - 2.5f, 5.0f, 5.0f, white);
+        }
         float y = 18.0f;
         auto line = [&](const std::string& label, const std::string& value, Color valueColor) {
             addText(b, fontInfo_, sx + 18, y, s, label, muted);
@@ -2240,6 +2414,10 @@ private:
     bool cameraInitialized_{};
     V3 smoothedEye_{}, smoothedTarget_{};
     FrameState visualFrame_;
+    LapGhost ghost_;
+    bool ghostAvailable_{};
+    std::vector<std::pair<float, float>> minimap_;
+    float minimapMinX_{}, minimapMinY_{}, minimapMaxX_{}, minimapMaxY_{}, minimapSpan_{1.0f};
 };
 
 // ---------------------------------------------------------------------------
@@ -2271,12 +2449,15 @@ public:
         if (options_.threads == 0) options_.threads = defaultWorkerCount();
         DrivePreset preset = options_.preset.empty() ? defaultDrivePreset() : loadDrivePreset(options_.preset);
         trackConfig_ = preset.track;
+        vehicleConfig_ = preset.vehicle;
+        if (!options_.ghost.empty() && std::filesystem::exists(options_.ghost))
+            ghost_ = loadLapGhost(options_.ghost);
         track_ = std::make_unique<Track>(trackConfig_);
         trackLength_ = track_->length();
         input_ = std::make_shared<SharedInput>();
         output_ = std::make_shared<SharedOutput>();
         audio_ = std::make_unique<AudioQueue>();
-        worker_ = std::make_unique<Worker>(options_, std::move(preset), *audio_, input_, output_);
+        worker_ = std::make_unique<Worker>(options_, preset, *audio_, input_, output_);
         const auto primeDeadline = Clock::now() + std::chrono::milliseconds(1500);
         while (audio_->size() < idleRingFrames && Clock::now() < primeDeadline) {
             bool failed{};
@@ -2414,7 +2595,8 @@ private:
         if (renderer_) renderer_->resize(width_, height_);
         if (!renderer_ && width_ > 2) {
             try {
-                renderer_ = std::make_unique<Renderer>(window_, trackConfig_);
+                renderer_ = std::make_unique<Renderer>(window_, trackConfig_, vehicleConfig_);
+                if (!ghost_.samples.empty()) renderer_->setGhost(ghost_);
                 renderer_->resize(width_, height_);
             } catch (const std::exception& cause) {
                 error_ = cause.what();
@@ -2713,6 +2895,8 @@ private:
     HWND window_{};
     int width_{1450}, height_{910};
     TrackConfig trackConfig_;
+    VehicleConfig vehicleConfig_;
+    LapGhost ghost_;
     std::unique_ptr<Track> track_;
     double trackLength_{};
     std::shared_ptr<SharedInput> input_;
