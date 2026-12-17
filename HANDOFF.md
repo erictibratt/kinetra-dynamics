@@ -32,11 +32,17 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 ./scripts/build.ps1 -Cuda -Test -Install -ToolchainRoot '../Fluid Sim 3D/.tools'
 ```
 
-- CPU build: 2/2 tests pass (`validation` 18.34 s, `engine_operations` 7.77 s).
-- CUDA build (arch 86): 4/4 tests pass (`validation` 18.33 s, `engine_operations` 7.27 s, `cuda_parity` 0.23 s, `cuda_engine_conservation` 10.88 s).
-- `out/` contains the installed CUDA-enabled release (`kinetra.exe`, drivetrain-focused 3D OpenGL `kinetra_drive.exe`, `kinetra_cli.exe`, `kinetra_bench.exe`, `kinetra_latency.exe`, configs).
-- Latest 3D desktop verification: installed `out/kinetra_drive.exe` 45 s autopilot lap 26.0076 s, 0.999985× physics, 59.99 FPS average (p99 18.36 ms), render CPU 2.37 ms, 0 starved audio blocks, OpenGL 4.6 NVIDIA; sustained oval corners ~74–75 km/h, entry up to 86 km/h; `scripts/drive3d_smoke.ps1` chase/front/orbit/engine pass at ~60 FPS with 0 starved blocks.
+- CPU build: 2/2 tests pass (`validation` 15.91 s, `engine_operations` 6.82 s).
+- CUDA build (arch 86): 4/4 tests pass (`validation` 16.03 s, `engine_operations` 6.76 s, `cuda_parity` 0.16 s, `cuda_engine_conservation` 9.18 s).
+- `out/` contains the installed CUDA-enabled release (`kinetra.exe`, drivetrain-focused 3D OpenGL `kinetra_drive.exe`, `kinetra_cli.exe`, `kinetra_bench.exe`, `kinetra_latency.exe`, `configs/r8-oval.json` and other configs).
+- Latest 3D desktop verification: installed `out/kinetra_drive.exe` 45 s autopilot with preset/ghost completed lap 26.0273 s, 1.000000× physics, 60.00 FPS average, render CPU 2.26 ms, 0 starved audio blocks; 120 s long run completed 4 laps with flying best 23.9066 s, 0.999999× physics, 59.99 FPS, 0 starved/drains, stable ~111–115 MiB working set; `scripts/drive3d_smoke.ps1` chase/front/orbit/engine all pass at ~60 FPS with 0 starved blocks.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
+
+## Final verification and 120 s long run (2026-12-18)
+
+- Installed CUDA release (`scripts/build.ps1 -Cuda -Install`): 45 s autopilot with preset/ghost exit 0, 45.126 simulated s, standing lap 26.0273 s, physics 1.000000×, 60.00 FPS, frame avg 16.667 ms, p99 22.21 ms, render CPU 2.26 ms, HUD 0.097 ms, 0 starved blocks, 0 drains, no error, ghost saved 59,916 bytes. 5 s ghost seed/overlay run exit 0, seeded best 26.0273206 s, 5.138 simulated s, 60.02 FPS, 0 starved. Four-camera installed smoke all exit 0/ok=True at 59.92–60.00 FPS, physics 0.9998–1.000×, 0 starved.
+- 120 s long run: exit 0 in 120.2 s, 120.140 simulated s, 4 laps, flying best 23.9066 s (last 24.0268 s), 0 off-track/barrier, physics 0.999999×, 59.99 FPS, 1% low 49.38, p99 20.25 ms, render CPU 2.15 ms, HUD 0.118 ms, 7,183 frames, 0 starved/drains, no error. Working set 105.8→115.0 MiB then plateau 111.6–115.2 MiB; private 164.6→181.5 MiB then plateau 177.4–182.9 MiB; handles 432→430 (no monotonic leak). Ghost file updated to 23.9066 s (59,925 bytes).
+- Final tests: CPU 2/2 (`validation` 15.91 s, `engine_operations` 6.82 s); CUDA 4/4 (`validation` 16.03 s, `engine_operations` 6.76 s, `cuda_parity` 0.16 s, `cuda_engine_conservation` 9.18 s); engine zero-load trace byte-identical CPU/CUDA. Remaining open items: physical XInput hardware, measured calibration/0–100 validation, human listening/feel, tire thermal/wear/pressure, gear-tooth contact, kerb physics/AI, and hot-reloading ghost overlay on a new best within the same run.
 
 ## HUD, minimap and ghost overlay polish checkpoint (2026-12-18)
 
