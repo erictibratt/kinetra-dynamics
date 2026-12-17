@@ -167,3 +167,10 @@ Verified on the release build:
 - Clutch slip launch work/kinetic-energy ledger residual fraction: `2.104e-5`; locked acceleration error: `0`; locked clutch post-launch slip below `1e-6` rad/s.
 - Engine load-port check: 50 N m external crank torque increased speed by `2.639 rad/s` over 0.02 s with friction disabled.
 - CLI `start` trace with default zero driveline torque is byte-identical to the saved baseline (`3,305,464` bytes, SHA-256 match).
+
+## Driveline Phases 2-3 core
+
+- `tireForces` combined-slip model: peak force fraction `1.000`, friction-limit and load-sensitivity checks pass; rolling resistance sign check passes.
+- `Vehicle` planar chassis: straight 2,000 N m rear-axle drive reaches `7.34 m/s` after 2 s with zero lateral error and equal rear wheel speeds; braking from 20 m/s reaches `0.28 m/s` within 5 s; 0.15 left steering input produces `+0.59 rad/s` yaw rate and `+10.3 m/s^2` lateral acceleration; config and timestep validation pass.
+- `Track`: 100 m-radius synthetic circle length error `1.27e-5`; arc-length sampling, projection/lateral offset, on-track/grip limits, lap completion (`10.8 s`) and wrong-way detection pass.
+- CPU build 2/2 and CUDA build 4/4 tests pass; CLI zero-load trace parity remains byte-identical (`3,305,464` bytes). JSON config loading, headless drive integration/CLI and desktop UI are not implemented yet.

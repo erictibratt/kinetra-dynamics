@@ -4,6 +4,9 @@
 #include "kinetra/driveline.hpp"
 #include "kinetra/pipe.hpp"
 #include "kinetra/scenario.hpp"
+#include "kinetra/tire.hpp"
+#include "kinetra/track.hpp"
+#include "kinetra/vehicle.hpp"
 #ifdef KINETRA_HAS_CUDA
 #include "kinetra/cuda_backend.hpp"
 #endif
@@ -874,6 +877,130 @@ void driveline(const EngineConfig& baseConfig) {
     }
 }
 
+void vehicle() {
+    TireConfig tire;
+    tire.validate();
+    bool invalidTire = false;
+    try { TireConfig bad = tire; bad.peakFriction = 0; bad.validate(); }
+    catch (const std::invalid_argument&) { invalidTire = true; }
+    check(invalidTire, "tire configuration validation");
+    const auto zero = tireForces(tire, 4000, 0.0, 0.0);
+    check(zero.magnitude == 0 && zero.longitudinal == 0 && zero.lateral == 0, "zero-slip tire force");
+    const auto longitudinal = tireForces(tire, 4000, 0.05, 0.0);
+    const auto lateral = tireForces(tire, 4000, 0.0, 0.05);
+    check(longitudinal.longitudinal > 0 && std::abs(longitudinal.lateral) < 1e-9, "longitudinal tire force sign");
+    check(lateral.lateral < 0 && std::abs(lateral.longitudinal) < 1e-9, "lateral tire force sign");
+    const auto peak = tireForces(tire, 4000, tire.peakSlipRatio, 0.0);
+    metric("tire peak force fraction", peak.magnitude / (tire.peakFriction * 4000));
+    check(peak.magnitude > 0.98 * tire.peakFriction * 4000
+          && peak.magnitude < 1.02 * tire.peakFriction * 4000, "tire peak friction");
+    const auto combined = tireForces(tire, 4000, 0.20, 0.20);
+    check(combined.magnitude <= tire.peakFriction * 4000 * 1.01, "combined-slip friction limit");
+    const auto heavier = tireForces(tire, 8000, tire.peakSlipRatio, 0.0);
+    check(heavier.magnitude / 8000 < peak.magnitude / 4000, "tire load sensitivity");
+    check(tireRollingResistance(tire, 4000, 10.0) < 0, "tire rolling resistance");
+
+    VehicleConfig config;
+    config.downforceArea = 0;
+    config.dragArea = 0;
+    config.tire.rollingResistance = 0;
+    config.validate();
+    bool invalidVehicle = false, invalidStep = false;
+    try { VehicleConfig bad = config; bad.mass = -1; bad.validate(); }
+    catch (const std::invalid_argument&) { invalidVehicle = true; }
+    Vehicle vehicle(config);
+    try { vehicle.step(-1, {}, 0); }
+    catch (const std::invalid_argument&) { invalidStep = true; }
+    check(invalidVehicle && invalidStep, "vehicle configuration and timestep validation");
+
+    VehicleState moving;
+    moving.vx = 20.0;
+    for (int i = 0; i < 4; ++i) moving.wheelOmega[static_cast<std::size_t>(i)] = moving.vx / config.tire.radius;
+    const double dt = 1e-3;
+    {
+        Vehicle straight(config);
+        for (int step = 0; step < 2000; ++step)
+            straight.step(dt, {0, 0, 0}, 2000.0);
+        const auto& state = straight.state();
+        metric("straight acceleration speed m/s", state.speed());
+        metric("straight acceleration lateral error m/s", std::abs(state.vy));
+        check(state.vx > 2.0 && std::abs(state.vy) < 1e-6 && std::abs(state.yawRate) < 1e-6
+              && std::abs(state.wheelOmega[rearLeft] - state.wheelOmega[rearRight]) < 1e-9,
+              "straight-line acceleration and symmetry");
+        const auto axle = straight.drivenAxleLoad();
+        check(axle.inertia > 0 && axle.omega > 1 && axle.externalTorque < 0,
+              "driven axle load reporting");
+    }
+    {
+        Vehicle braking(config, moving);
+        for (int step = 0; step < 5000; ++step)
+            braking.step(dt, {0, 1, 0}, 0.0);
+        const auto& state = braking.state();
+        metric("braking final speed m/s", state.speed());
+        check(state.speed() < 1.0 && state.vx >= -0.1 && std::isfinite(state.vy)
+              && std::abs(state.brakeTorque[frontLeft]) > 1.0,
+              "vehicle braking to rest");
+    }
+    {
+        Vehicle cornering(config, moving);
+        for (int step = 0; step < 500; ++step)
+            cornering.step(dt, {0.15, 0, 0}, 300.0);
+        const auto& state = cornering.state();
+        metric("cornering yaw rate rad/s", state.yawRate);
+        metric("cornering lateral acceleration m/s2", state.ay);
+        check(state.yawRate > 0 && state.ay > 0 && std::isfinite(state.vx) && std::isfinite(state.vy),
+              "left steer produces left yaw and lateral acceleration");
+    }
+}
+
+void trackTest() {
+    TrackConfig circle;
+    circle.width = 12.0;
+    for (int i = 0; i < 360; ++i) {
+        const double angle = 2 * pi * i / 360.0;
+        circle.centerline.push_back({100.0 * std::cos(angle), 100.0 * std::sin(angle)});
+    }
+    circle.validate();
+    Track track(circle);
+    metric("track circle length error fraction", std::abs(track.length() - 2 * pi * 100.0) / (2 * pi * 100.0));
+    check(std::abs(track.length() - 2 * pi * 100.0) / (2 * pi * 100.0) < 0.02, "closed track length");
+    const auto start = track.sample(0.0);
+    const auto quarter = track.sample(0.25 * track.length());
+    check(std::hypot(start.x - 100.0, start.y) < 1e-6
+          && std::hypot(quarter.x, quarter.y - 100.0) < 3.0, "track arc-length sampling");
+    const auto inside = track.project(103.0, 0.0);
+    const auto outside = track.project(107.0, 0.0);
+    check(std::abs(std::abs(inside.lateral) - 3.0) < 1e-3 && std::abs(inside.distance - 3.0) < 1e-6,
+          "track lateral projection");
+    check(track.onTrack(inside.lateral) && !track.onTrack(outside.lateral)
+          && track.surfaceGrip(outside.lateral) == circle.offTrackGrip, "track limits and grip");
+    bool invalidTrack = false, invalidTimer = false;
+    try {
+        TrackConfig bad;
+        bad.centerline = {{0, 0}, {1, 0}};
+        bad.validate();
+    } catch (const std::invalid_argument&) { invalidTrack = true; }
+    try { LapTimer timer(-1); }
+    catch (const std::invalid_argument&) { invalidTimer = true; }
+    check(invalidTrack && invalidTimer, "track configuration validation");
+
+    LapTimer timer(track.length());
+    const double length = track.length();
+    auto result = timer.update(0.0, 0.95 * length, true);
+    check(!result.lapCompleted && !timer.currentLapTime(), "lap timer pre-start");
+    result = timer.update(0.1, 0.05 * length, true);
+    check(!result.lapCompleted && timer.currentLapTime() >= 0, "lap timer start crossing");
+    timer.update(5.0, 0.5 * length, true);
+    timer.update(10.0, 0.95 * length, true);
+    result = timer.update(10.9, 0.05 * length, true);
+    metric("lap timer completed time", result.lapTime);
+    check(result.lapCompleted && std::abs(result.lapTime - 10.8) < 1e-9
+          && timer.lapCount() == 1 && std::abs(timer.bestLapTime() - 10.8) < 1e-9,
+          "lap timing and best lap");
+    const auto wrongWay = timer.update(11.0, 0.95 * length, true);
+    check(wrongWay.wrongWay, "lap timer wrong-way detection");
+}
+
 void engineOperations(EngineConfig cfg,bool cuda) {
     cfg.crossover=cuda?2:0;
     Engine engine(cfg);
@@ -986,6 +1113,8 @@ int main(int argc, char** argv) {
             stereoIntake();
             audioChain();
             driveline(loadConfig(argv[1]));
+            vehicle();
+            trackTest();
             geometryFlow();
             expansion();
             preparedStepLimit();

@@ -37,6 +37,13 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - `out/` currently contains the CUDA-enabled release installed by the second command.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
+## Driveline Phases 1-3 core (2026-12-17)
+
+- Phase 1 (`e49ae82`): `Driveline` clutch/gearbox/final-drive/energy core and engine crank load port; unit and engine-port tests; CLI zero-load trace parity.
+- Phase 2 core (working tree): `include/kinetra/tire.hpp`/`src/tire.cpp` combined-slip tire with load sensitivity and rolling resistance; `include/kinetra/vehicle.hpp`/`src/vehicle.cpp` planar 3-DOF four-wheel chassis, quasi-static weight transfer, aero, four-wheel brakes/static hold and RWD axle load API. Tests: tire peak fraction 1.000, straight acceleration 7.34 m/s after 2 s with zero lateral drift, braking final speed 0.28 m/s after 5 s, left steer yaw rate +0.59 rad/s and lateral acceleration 10.3 m/s^2.
+- Phase 3 core (working tree): `include/kinetra/track.hpp`/`src/track.cpp` closed centerline arc-length sampling, projection/lateral distance, grip limits and `LapTimer` start/finish/wrong-way logic, tested with a 100 m-radius synthetic circle.
+- Remaining: JSON vehicle/track configs, Engine+Driveline+Vehicle+Track headless loop/CLI, multi-rate integration, desktop drive view/HUD/controls, AWD/differential refinement, shift timing/driver aids, elevation/suspension and optional audio layers.
+
 ## Driveline Phase 1 (2026-12-17)
 
 - Added `include/kinetra/driveline.hpp` and `src/driveline.cpp`: provisional configurable gear ratios/final drive/efficiency/clutch capacity/gearbox inertia/brake capacity, signed ratio mapping (reverse/neutral/forward), sliding/locked clutch coupling with exact next-step synchronisation when within capacity, slip power and gear loss accounting, and reflected gearbox inertia. Defaults are explicitly provisional.

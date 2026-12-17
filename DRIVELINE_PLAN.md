@@ -61,8 +61,8 @@ Engine interface: keep `Control::brake` for dynamometer scenarios; add signed `C
 |---|---|---|
 | 0 | Interface and module boundaries; engine load port | Implemented and tested |
 | 1 | Driveline core: clutch, gearbox, final drive, brake output, reflected inertia and losses; unit tests | Implemented and tested |
-| 2 | Four-wheel tires + planar chassis + load transfer + JSON vehicle config | Not started |
-| 3 | Track model, projection/lap logic, headless drive CLI/replay | Not started |
+| 2 | Four-wheel tires + planar chassis + load transfer + JSON vehicle config | Core tire/vehicle/load-transfer/brakes implemented and tested; JSON vehicle config pending |
+| 3 | Track model, projection/lap logic, headless drive CLI/replay | Track core and lap timer implemented and tested; headless drive CLI/replay pending |
 | 4 | Desktop drive view, procedural car/track, HUD, controls, audio integration | Not started |
 | 5 | AWD/LSD, suspension/elevation/kerbs, driver aids, tire/road audio, ghost/AI | Not started |
 
