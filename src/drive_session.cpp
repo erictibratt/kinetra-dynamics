@@ -16,6 +16,19 @@ double clampInput(double value) {
     return std::clamp(std::isfinite(value) ? value : 0.0, -1.0, 1.0);
 }
 
+double lateralGripCapacity(const VehicleConfig& config, const VehicleState& state, double surfaceGrip) {
+    double totalForce = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        const double load = std::max(0.0, state.normalLoad[index]);
+        if (load <= 0.0) continue;
+        const double loadRatio = std::clamp(load / config.tire.loadReference, 0.05, 3.0);
+        const double loadScale = std::clamp(1.0 - config.tire.loadSensitivity * (loadRatio - 1.0), 0.35, 1.35);
+        totalForce += config.tire.peakFriction * surfaceGrip * loadScale * load;
+    }
+    return totalForce / std::max(config.mass, 1.0);
+}
+
 } // namespace
 
 TrackConfig defaultTrackConfig() {
@@ -57,7 +70,8 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
     vehicleConfig.validate();
     track_.config().validate();
     if (!(options_.shiftTime > 0 && options_.clutchEngageTime > 0 && options_.clutchReleaseTime > 0
-          && options_.steeringSmoothing > 0 && options_.steeringAssistLimit > 0))
+          && options_.steeringSmoothing > 0 && options_.steeringAssistLimit > 0
+          && options_.steeringGripMargin > 0 && options_.steeringGripMargin <= 1.0))
         throw std::invalid_argument("invalid drive options");
     engine_ = std::make_unique<Engine>(std::move(engineConfig));
     if (options_.threads > 0) engine_->setThreadCount(options_.threads);
@@ -87,6 +101,7 @@ void DriveSession::reset() {
     gear_ = 1;
     targetGear_ = 1;
     shiftTimer_ = 0;
+    revCutTimer_ = 0;
     clutch_ = 0;
     steeringState_ = 0;
     throttleDemand_ = brakeDemand_ = steerDemand_ = 0;
@@ -99,6 +114,8 @@ void DriveSession::reset() {
     wrongWay_ = false;
     barrierContact_ = false;
     revMatchCut_ = false;
+    autoHolding_ = false;
+    stabilityActive_ = false;
     drivelineOutput_ = {};
     drivelineWheels_ = {};
 }
@@ -132,12 +149,19 @@ void DriveSession::updateTrack() {
 void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bool shiftDown, double dt) {
     const double speed = vehicle_.state().speed();
     const double rpm = engine_->state().rpm();
+    const double idle = engine_->config().idleRpm;
+    const double radius = vehicle_.config().tire.radius;
+    auto predictedEngineRpm = [&](double vehicleSpeed, int gear) {
+        const double ratio = std::abs(driveline_.config().totalRatio(gear));
+        return ratio > 0 ? vehicleSpeed / radius * ratio * 60.0 / (2.0 * pi) : 0.0;
+    };
     if (shiftTimer_ > 0) {
         shiftTimer_ -= dt;
         if (shiftTimer_ <= 0) {
             gear_ = targetGear_;
             shiftTimer_ = 0;
             revMatchCut_ = true;
+            revCutTimer_ = 0.22;
         }
     } else {
         auto request = [&](int candidate) {
@@ -147,55 +171,75 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
             targetGear_ = candidate;
             shiftTimer_ = options_.shiftTime;
             revMatchCut_ = false;
+            revCutTimer_ = 0;
         };
         if (shiftUp) request(gear_ + 1);
         else if (shiftDown) request(gear_ - 1);
-        else if (options_.automaticShift && gear_ >= 1 && !revMatchCut_ && speed > 2.0
-                 && clutch_ > 0.99 && drivelineOutput_.locked && std::abs(drivelineOutput_.slip) < 2.0) {
-            if (rpm > 6200 && gear_ < driveline_.config().gearCount() && input.throttle > 0.15)
-                request(gear_ + 1);
-            else if (rpm < 1850 && gear_ > 1 && input.brake > 0.05)
+        else if (options_.automaticShift && gear_ >= 1 && !revMatchCut_) {
+            const double predicted = predictedEngineRpm(speed, gear_);
+            if (speed > 2.0 && clutch_ > 0.99 && drivelineOutput_.locked
+                && std::abs(drivelineOutput_.slip) < 2.0) {
+                if (rpm > 6200 && gear_ < driveline_.config().gearCount() && input.throttle > 0.15)
+                    request(gear_ + 1);
+                else if (rpm < 1850 && gear_ > 1 && input.brake > 0.05)
+                    request(gear_ - 1);
+                else if (rpm < 1100 && gear_ > 1)
+                    request(gear_ - 1);
+                else if (gear_ > 1) {
+                    const double ratio = std::abs(driveline_.config().totalRatio(gear_));
+                    const double minimumSpeed = 230.0 * radius / ratio;
+                    if (speed < minimumSpeed * 0.95) request(gear_ - 1);
+                }
+            } else if (gear_ > 1 && input.brake > 0.05 && predicted < idle * 1.7) {
                 request(gear_ - 1);
-            else if (rpm < 1100 && gear_ > 1)
+            } else if (gear_ > 1 && predicted < idle * 1.05) {
                 request(gear_ - 1);
-            else if (gear_ > 1) {
-                const double ratio = driveline_.config().totalRatio(gear_);
-                const double minimumSpeed = 230.0 * vehicle_.config().tire.radius / std::abs(ratio);
-                if (speed < minimumSpeed * 0.95) request(gear_ - 1);
             }
         }
     }
     if (revMatchCut_ && gear_ >= 1) {
-        const double ratio = std::abs(driveline_.config().totalRatio(gear_));
-        const double expectedRpm = speed / vehicle_.config().tire.radius * ratio * 60.0 / (2.0 * pi);
-        if (shiftTimer_ > 0 || clutch_ > 0.95 || std::abs(rpm - expectedRpm) < 450.0)
+        revCutTimer_ -= dt;
+        const double expectedRpm = predictedEngineRpm(speed, gear_);
+        if (shiftTimer_ > 0 || revCutTimer_ <= 0 || throttleDemand_ <= 0.05
+            || clutch_ > 0.95 || std::abs(rpm - expectedRpm) < 450.0)
             revMatchCut_ = false;
     }
 
     double desired = 0;
+    bool declutching = false;
     if (shiftTimer_ > 0 || gear_ == 0) {
         desired = 0;
     } else if (!options_.automaticClutch) {
         desired = std::clamp(std::isfinite(input.clutch) ? input.clutch : 0.0, 0.0, 1.0);
     } else if (starting_ || rpm < 250) {
         desired = 0;
-    } else if (speed < 1.5) {
-        desired = std::clamp(engineThrottleCommand_ * 1.4, 0.0, 1.0);
-        if (input.brake > 0.15) desired = 0;
     } else {
-        desired = 1;
-        if (engineThrottleCommand_ < 0.08 && rpm < engine_->config().idleRpm * 0.9)
-            desired = 1;
+        const double predicted = predictedEngineRpm(speed, gear_);
+        const bool coasting = throttleDemand_ < 0.05;
+        const bool braking = input.brake > 0.03 || input.handbrake > 0.03;
+        // Declutch before the wheels drag the engine down near stall. Under
+        // braking without throttle this happens around 1.8x idle with a fast
+        // release, keeping the engine out of the 600-800 RPM rough idle band.
+        const double disengageRpm = idle * (braking ? 1.8 : 1.15);
+        declutching = coasting && gear_ >= 1 && predicted < disengageRpm;
+        if (declutching) {
+            desired = 0.0;
+        } else if (speed < 1.5 || predicted < idle * 1.1) {
+            desired = std::clamp(engineThrottleCommand_ * 1.4, 0.0, 1.0);
+            if (input.brake > 0.15) desired = 0.0;
+        } else {
+            desired = 1.0;
+        }
     }
-    {
-        const double idle = engine_->config().idleRpm;
-        if (rpm < idle * 0.75 && !starting_)
-            desired = std::min(desired, std::clamp((rpm - idle * 0.45) / (idle * 0.3), 0.0, 1.0));
-    }
+    if (rpm < idle * 0.75 && !starting_)
+        desired = std::min(desired, std::clamp((rpm - idle * 0.45) / (idle * 0.3), 0.0, 1.0));
     desired = std::clamp(desired, 0.0, 1.0);
+    const double releaseTime = declutching
+        ? std::min(options_.clutchReleaseTime, 0.02)
+        : options_.clutchReleaseTime;
     const double rate = desired > clutch_
         ? dt / options_.clutchEngageTime
-        : dt / options_.clutchReleaseTime;
+        : dt / releaseTime;
     clutch_ += std::clamp(desired - clutch_, -rate, rate);
     clutch_ = std::clamp(clutch_, 0.0, 1.0);
 }
@@ -244,7 +288,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
 
         Control control;
         control.throttle = throttleDemand_;
-        if (options_.automaticShift && (shiftTimer_ > 0 || revMatchCut_)) control.throttle = 0.0;
+        if (shiftTimer_ > 0 || revMatchCut_) control.throttle = 0.0;
         if (options_.tractionControl && gear_ > 0) {
             double spin = 0.0;
             int count = 0;
@@ -262,6 +306,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
                 control.throttle *= std::clamp(1.0 - (spin - 0.18) * 2.5, 0.25, 1.0);
         }
         engineThrottleCommand_ = control.throttle;
+        control.idleGovernor = options_.idleAssist;
         control.brake = 0;
         control.ignition = input.ignition;
         control.starter = starting_ && input.ignition;
@@ -273,13 +318,28 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
 
         const double updatedSpeed = vehicle_.state().speed();
         const double steerInput = steerDemand_;
-        const double assist = std::min(1.0,
-            options_.steeringAssistLimit * vehicle_.config().wheelbase()
+        const double gripCapacity = lateralGripCapacity(vehicle_.config(), vehicle_.state(), surfaceGrip_);
+        const double longitudinalUse = gripCapacity > 1e-6
+            ? std::clamp(std::abs(vehicle_.state().ax) / gripCapacity, 0.0, 0.92)
+            : 0.0;
+        const double gripReserve = std::sqrt(std::max(0.15, 1.0 - longitudinalUse * longitudinalUse));
+        const double lateralLimit = std::min(options_.steeringAssistLimit,
+                                              gripCapacity * options_.steeringGripMargin * gripReserve);
+        double assist = std::min(1.0,
+            lateralLimit * vehicle_.config().wheelbase()
             / std::max(25.0, updatedSpeed * updatedSpeed) / vehicle_.config().maxSteerAngle);
+        const double frontSlip = std::max(std::abs(vehicle_.state().slipAngle[frontLeft]),
+                                          std::abs(vehicle_.state().slipAngle[frontRight]));
+        const double peakFrontSlip = vehicle_.config().tire.peakSlipAngle;
+        if (frontSlip > 0.75 * peakFrontSlip) {
+            assist *= std::clamp(1.0 - (frontSlip - 0.75 * peakFrontSlip) / (0.5 * peakFrontSlip), 0.55, 1.0);
+        }
+        assist = std::clamp(assist, 0.0, 1.0);
         const double steerTarget = steerInput * assist;
         steeringState_ += (steerTarget - steeringState_)
                         * (1.0 - std::exp(-dt / options_.steeringSmoothing));
 
+        autoHolding_ = options_.autoHold && throttleDemand_ < 0.04 && vehicle_.state().speed() < 0.45;
         double brake = std::clamp(std::isfinite(input.brake) ? input.brake : 0.0, 0.0, 1.0);
         if (options_.antiLockBrakes && brake > 0 && updatedSpeed > 2.0) {
             double minimumSlip = 0;
@@ -287,7 +347,32 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
             if (minimumSlip < -0.10)
                 brake *= std::clamp(1.0 - (-minimumSlip - 0.10) * 6.0, 0.05, 1.0);
         }
+        if (autoHolding_) brake = 1.0;
         const double handbrake = std::clamp(std::isfinite(input.handbrake) ? input.handbrake : 0.0, 0.0, 1.0);
+
+        std::array<double, 4> escBrakeTorque{};
+        stabilityActive_ = false;
+        if (options_.stabilityAssist && !autoHolding_ && vehicle_.state().vx > 4.0) {
+            double desiredYawRate = vehicle_.state().vx * std::tan(steeringState_) / vehicle_.config().wheelbase();
+            const double maxYawRate = gripCapacity * options_.steeringGripMargin / std::max(vehicle_.state().vx, 2.0);
+            desiredYawRate = std::clamp(desiredYawRate, -maxYawRate, maxYawRate);
+            const double yawError = desiredYawRate - vehicle_.state().yawRate;
+            if (std::abs(yawError) > 0.14) {
+                const double magnitude = std::clamp((std::abs(yawError) - 0.14) / 1.0, 0.0, 1.0);
+                const double torque = 3800.0 * magnitude;
+                // Braking the left wheels adds positive (left) yaw moment and
+                // braking the right wheels adds negative (right) yaw moment.
+                if (yawError > 0.0) {
+                    escBrakeTorque[frontLeft] = 0.30 * torque;
+                    escBrakeTorque[rearLeft] = 0.70 * torque;
+                } else {
+                    escBrakeTorque[frontRight] = 0.30 * torque;
+                    escBrakeTorque[rearRight] = 0.70 * torque;
+                }
+                stabilityActive_ = torque > 1.0;
+            }
+        }
+
         VehicleInput vehicleInput;
         vehicleInput.steer = steeringState_;
         vehicleInput.brake = brake;
@@ -298,7 +383,9 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
             + surfaceSlopeY_ * (vehicle_.state().y - surfaceRefY_);
         vehicleInput.surfaceSlopeX = surfaceSlopeX_;
         vehicleInput.surfaceSlopeY = surfaceSlopeY_;
+        vehicleInput.escBrakeTorque = escBrakeTorque;
         vehicle_.step(dt, vehicleInput, drivelineWheels_.wheelTorque, drivelineWheels_.reflectedInertia);
+        if (autoHolding_) vehicle_.applyStandstillHold(0.55);
 
         trackTimer_ += dt;
         if (trackTimer_ >= 0.02) {
@@ -347,6 +434,8 @@ DriveTelemetry DriveSession::telemetry() const {
     result.barrierContact = barrierContact_;
     result.engineRunning = engine.rpm() > 300;
     result.stalled = !starting_ && engine.rpm() < 120 && vehicle.speed() < 0.5;
+    result.autoHolding = autoHolding_;
+    result.stabilityActive = stabilityActive_;
     result.lapTime = lapTimer_.currentLapTime();
     result.bestLapTime = lapTimer_.bestLapTime();
     result.lastLapTime = lastLapTime_;

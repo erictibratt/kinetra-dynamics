@@ -1068,6 +1068,34 @@ void vehicle() {
               "left steer produces left yaw, lateral acceleration and body roll");
     }
     {
+        Vehicle right(config, moving);
+        for (int step = 0; step < 500; ++step)
+            right.step(dt, {-0.15, 0, 0}, 300.0);
+        const auto& state = right.state();
+        metric("right cornering yaw rate rad/s", state.yawRate);
+        metric("right cornering lateral acceleration m/s2", state.ay);
+        check(state.yawRate < 0 && state.ay < 0 && std::abs(state.roll) > 1e-4
+              && std::isfinite(state.vx) && std::isfinite(state.vy),
+              "right steer produces right yaw, lateral acceleration and body roll");
+    }
+    {
+        // Per-wheel stability-control brake torque slows the car and is
+        // validated like the service brake; negative capacity is rejected.
+        Vehicle escCar(config, moving);
+        VehicleInput escInput;
+        escInput.escBrakeTorque = {3000.0, 3000.0, 3000.0, 3000.0};
+        for (int step = 0; step < 400; ++step) escCar.step(dt, escInput, 0.0);
+        metric("ESC brake final speed m/s", escCar.state().speed());
+        check(escCar.state().speed() < 19.5 && std::isfinite(escCar.state().vx),
+              "ESC per-wheel brake torque decelerates vehicle");
+        VehicleInput invalidEsc;
+        invalidEsc.escBrakeTorque[0] = -1.0;
+        bool rejectedEsc = false;
+        try { escCar.step(dt, invalidEsc, 0.0); }
+        catch (const std::invalid_argument&) { rejectedEsc = true; }
+        check(rejectedEsc, "negative ESC brake torque rejected");
+    }
+    {
         // Barrier contact pushes the car inward and dissipates outward motion.
         VehicleState wallState;
         wallState.vx = 5.0;
@@ -1206,11 +1234,19 @@ void driveSession(const EngineConfig& cfg) {
         }
     };
 
-    // Idle start: the starter cranks automatically and settles near idle in neutral.
+    // Idle start: the starter cranks automatically, settles near idle and
+    // auto-hold keeps the stationary car from creeping.
+    const double idleStartX = session.vehicleState().x;
+    const double idleStartY = session.vehicleState().y;
     for (int i = 0; i < 85; ++i) session.advance(DriverInput{}, 0.02, onState);
     metric("drive idle RPM", session.engineState().rpm());
+    metric("drive idle drift m", std::hypot(session.vehicleState().x - idleStartX,
+                                            session.vehicleState().y - idleStartY));
     check(session.telemetry().engineRunning && session.engineState().rpm() > 600
           && session.engineState().rpm() < 1300, "drive automatic engine start and idle");
+    check(std::hypot(session.vehicleState().x - idleStartX, session.vehicleState().y - idleStartY) < 1e-4
+          && session.telemetry().autoHolding && session.telemetry().speed < 1e-3,
+          "drive auto-hold prevents idle creep");
     check(callbacks > 100 && monotonic, "drive engine callback per simulation state");
 
     // Full-throttle straight launch through the automatic clutch and gearbox.
@@ -1222,7 +1258,8 @@ void driveSession(const EngineConfig& cfg) {
     metric("drive launch RPM", launched.rpm);
     metric("drive launch gear", launched.gear);
     metric("drive launch audio frames", double(audioFrames));
-    check(launched.speedKmh > 40 && launched.gear >= 2 && !launched.offTrack,
+    check(launched.speedKmh > 40 && launched.gear >= 2 && !launched.offTrack
+          && !launched.autoHolding,
           "drive launch, automatic upshift and track retention");
     check(std::isfinite(launched.speed) && std::isfinite(launched.rpm)
           && std::isfinite(session.vehicleState().yawRate)
@@ -1292,6 +1329,29 @@ void driveSession(const EngineConfig& cfg) {
     for (int i = 0; i < 60; ++i) manual.advance(request, 0.005);
     metric("manual shift gear after timer", manual.gear());
     check(manual.gear() == 2 && !manual.shifting(), "manual upshift engages after shift time");
+
+    // Braking to rest declutches before the engine is dragged into the rough
+    // 600-800 RPM band, then auto-hold keeps the car stationary.
+    DriverInput stopping;
+    stopping.brake = 1.0;
+    double minimumBrakingRpm = 1e9;
+    for (int i = 0; i < 600; ++i) {
+        manual.advance(stopping, 0.005);
+        minimumBrakingRpm = std::min(minimumBrakingRpm, manual.telemetry().rpm);
+    }
+    metric("manual braking minimum RPM", minimumBrakingRpm);
+    metric("manual braking final speed km/h", manual.telemetry().speedKmh);
+    check(manual.telemetry().speedKmh < 1.0 && minimumBrakingRpm > 780.0
+          && manual.telemetry().autoHolding,
+          "braking declutches before low-RPM bogging and auto-hold engages");
+    const double holdX = manual.vehicleState().x;
+    const double holdY = manual.vehicleState().y;
+    for (int i = 0; i < 100; ++i) manual.advance(DriverInput{}, 0.005);
+    metric("post-braking auto-hold drift m", std::hypot(manual.vehicleState().x - holdX,
+                                                        manual.vehicleState().y - holdY));
+    check(std::hypot(manual.vehicleState().x - holdX, manual.vehicleState().y - holdY) < 1e-3
+          && manual.telemetry().speed < 0.05,
+          "auto-hold keeps car stationary after braking");
 
     // Elevated banked 3D oval: the session places the car on the local
     // surface plane and keeps the 14-DOF state finite while driving.

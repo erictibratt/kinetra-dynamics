@@ -17,11 +17,15 @@ struct DriveOptions {
     double clutchEngageTime{0.22};  // s ramp at full demand
     double clutchReleaseTime{0.05}; // s ramp
     double steeringSmoothing{0.08}; // s time constant
-    double steeringAssistLimit{7.0}; // m/s^2 lateral acceleration target at speed
+    double steeringAssistLimit{7.0}; // m/s^2 upper lateral acceleration target at speed
+    double steeringGripMargin{0.72}; // fraction of current tire grip usable by steering assist
     unsigned threads{};             // 0 keeps engine defaults
     bool cuda{};
     bool tractionControl{true};
     bool antiLockBrakes{true};
+    bool stabilityAssist{true};     // yaw-error brake torque vectoring (ESC-style)
+    bool autoHold{true};            // hold stationary car when throttle is released
+    bool idleAssist{true};          // drive-mode idle governor keeps RPM above rough low-RPM band
 };
 
 struct DriverInput {
@@ -51,6 +55,7 @@ struct DriveTelemetry {
     std::array<double, 4> wheelDriveTorque{};
     int gear{}, targetGear{}, laps{};
     bool shifting{}, offTrack{}, wrongWay{}, barrierContact{}, engineRunning{}, stalled{};
+    bool autoHolding{}, stabilityActive{};
 };
 
 [[nodiscard]] TrackConfig defaultTrackConfig();
@@ -112,6 +117,7 @@ private:
     double engineThrottleCommand_{};
     double clutch_{};
     double shiftTimer_{};
+    double revCutTimer_{};
     double lastLapTime_{};
     double stallTimer_{};
     int gear_{1}, targetGear_{1};
@@ -119,6 +125,8 @@ private:
     bool wrongWay_{};
     bool barrierContact_{};
     bool revMatchCut_{};
+    bool autoHolding_{};
+    bool stabilityActive_{};
 };
 
 // Simple pure-pursuit autopilot used by scripted tests and the drive demo.

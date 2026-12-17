@@ -197,6 +197,25 @@ void Vehicle::applyBarrierImpulse(double inwardNormalX, double inwardNormalY, do
     }
 }
 
+void Vehicle::applyStandstillHold(double maxSpeed) {
+    requireFinite(maxSpeed, "standstill hold speed");
+    if (!(maxSpeed >= 0)) throw std::invalid_argument("standstill hold speed must be nonnegative");
+    const Vec3 worldVelocity = state_.orientation.rotate({state_.vx, state_.vy, state_.vz});
+    if (std::hypot(worldVelocity.x, worldVelocity.y) > maxSpeed) return;
+    const Vec3 heldWorld{0.0, 0.0, worldVelocity.z};
+    const Vec3 bodyVelocity = state_.orientation.inverseRotate(heldWorld);
+    state_.vx = bodyVelocity.x;
+    state_.vy = bodyVelocity.y;
+    state_.vz = bodyVelocity.z;
+    state_.yawRate = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        state_.wheelOmega[index] = 0.0;
+        state_.slipRatio[index] = 0.0;
+        state_.slipAngle[index] = 0.0;
+    }
+}
+
 void Vehicle::step(double dt, const VehicleInput& input, double drivenAxleTorque,
                    double reflectedDrivenInertia) {
     if (!std::isfinite(drivenAxleTorque) || !std::isfinite(reflectedDrivenInertia)
@@ -220,6 +239,8 @@ void Vehicle::step(double dt, const VehicleInput& input,
         if (!std::isfinite(wheelDriveTorque[index]) || !std::isfinite(reflectedWheelInertia[index])
             || reflectedWheelInertia[index] < 0)
             throw std::invalid_argument("invalid wheel drive torque or reflected inertia");
+        if (!std::isfinite(input.escBrakeTorque[index]) || input.escBrakeTorque[index] < 0)
+            throw std::invalid_argument("invalid stability-control brake torque");
     }
     if (!std::isfinite(input.steer) || !std::isfinite(input.brake) || !std::isfinite(input.handbrake)
         || !std::isfinite(input.surfaceGrip) || !(input.surfaceGrip > 0)
@@ -395,7 +416,7 @@ void Vehicle::step(double dt, const VehicleInput& input,
         const auto index = static_cast<std::size_t>(i);
         const double drive = wheelDriveTorque[index];
         const double inertia = config_.wheelInertia + reflectedWheelInertia[index];
-        const double capacity = brakeCapacity[index];
+        const double capacity = brakeCapacity[index] + input.escBrakeTorque[index];
         const double netTorque = drive + tireTorque[index];
         const double omega = state_.wheelOmega[index];
         double next = omega;

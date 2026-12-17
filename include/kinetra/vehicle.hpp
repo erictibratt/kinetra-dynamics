@@ -69,6 +69,9 @@ struct VehicleInput {
     double surfaceHeight{};
     double surfaceSlopeX{};
     double surfaceSlopeY{};
+    // Per-wheel stability-control brake torque capacities, N m. These are
+    // additive to service/handbrake capacities and obey the same static hold.
+    std::array<double, 4> escBrakeTorque{};
 };
 
 enum WheelIndex : int { frontLeft = 0, frontRight = 1, rearLeft = 2, rearRight = 3 };
@@ -130,6 +133,10 @@ public:
     // along the unit inward normal and apply a dissipative bounce impulse.
     void applyBarrierImpulse(double inwardNormalX, double inwardNormalY, double penetration,
                              double restitution = 0.15, double friction = 0.20);
+    // Parking/auto-hold: while horizontal speed is below maxSpeed, cancel
+    // horizontal body motion and wheel spin so residual contact or gravity
+    // forces cannot creep the stationary car.
+    void applyStandstillHold(double maxSpeed);
 
 private:
     void initializeVertical();

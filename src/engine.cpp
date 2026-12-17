@@ -506,17 +506,32 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     const double inertia = config_.inertia + config_.flywheel;
     const double predictedTorque = state_.indicatedTorque + starter - brake - friction + drivelineTorque;
     const double delta = std::max(0.0, (state_.omega + predictedTorque * dt / (2 * inertia)) * dt);
-    const double error = (config_.idleRpm - rpm) / config_.idleRpm;
-    if (control.ignition && demand < 0.08 && rpm > 350 && rpm < 1.45 * config_.idleRpm)
-        nextIdleIntegral_ = std::clamp(idleIntegral_ + dt * 0.012 * error, -0.0025, 0.022);
-    else
-        nextIdleIntegral_ = idleIntegral_ * (1 - dt);
-    const double idle = control.ignition ? std::clamp(0.0040 + nextIdleIntegral_ + 0.021 * error, 0.0018, 0.026) : 0.0007;
     // The intake throat uses the unoccluded projected area of a butterfly plate.
     // Pedal angle and the idle controller's bypass flow area are separate inputs.
     const double pedalArea=demand<1?1-std::cos(demand*pi*0.5):1;
-    // Keep the idle bypass area comparable to the single reference throttle.
-    const double commanded=std::max(pedalArea,std::min(1.0,idle*idleThrottleScale_));
+    double commanded{};
+    if (control.idleGovernor && control.ignition && demand < 0.08) {
+        // Drive-mode idle governor: proportional + integral + acceleration
+        // anticipation on throttle fraction, keeping idle well above the rough
+        // 600-800 RPM band during throttle-lift and braking transients.
+        const double target = config_.idleRpm * 1.08;
+        const double error = (target - rpm) / target;
+        const double alpha = predictedTorque / inertia;
+        const double predictedRpm = rpm + alpha * (60.0 / (2.0 * pi)) * 0.12;
+        const double predictedError = (target - std::clamp(predictedRpm, 0.0, 3000.0)) / target;
+        nextIdleIntegral_ = std::clamp(idleIntegral_ + dt * 0.004 * error, -0.010, 0.030);
+        const double governor = std::clamp(0.0050 + nextIdleIntegral_ + 0.045 * predictedError, 0.0008, 0.040);
+        commanded = std::max(pedalArea, governor);
+    } else {
+        const double error = (config_.idleRpm - rpm) / config_.idleRpm;
+        if (control.ignition && demand < 0.08 && rpm > 350 && rpm < 1.45 * config_.idleRpm)
+            nextIdleIntegral_ = std::clamp(idleIntegral_ + dt * 0.012 * error, -0.0025, 0.022);
+        else
+            nextIdleIntegral_ = idleIntegral_ * (1 - dt);
+        const double idle = control.ignition ? std::clamp(0.0040 + nextIdleIntegral_ + 0.021 * error, 0.0018, 0.026) : 0.0007;
+        // Keep the idle bypass area comparable to the single reference throttle.
+        commanded = std::max(pedalArea,std::min(1.0,idle*idleThrottleScale_));
+    }
     nextState_.pedal=demand;
     nextState_.throttle += (commanded - state_.throttle) * (dt / (0.025 + dt));
     nextState_.limiter = rpm > config_.limitRpm || (state_.limiter && rpm > config_.limitRpm - 180);

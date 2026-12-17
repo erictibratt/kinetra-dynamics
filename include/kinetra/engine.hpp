@@ -17,6 +17,7 @@ struct Control {
     double brake{}; // N m, a passive dynamometer load.
     bool ignition{};
     bool starter{};
+    bool idleGovernor{}; // drive-mode stabilized idle control; zero-load default keeps legacy parity
     std::optional<double> fixedStep;
     double drivelineTorque{}; // signed N m on the crank, positive assists rotation.
 };

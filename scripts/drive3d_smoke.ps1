@@ -19,7 +19,7 @@ function Quote-Argument([string]$value) {
 }
 
 $failures = 0
-foreach ($camera in @('chase', 'cockpit', 'orbit', 'engine')) {
+foreach ($camera in @('chase', 'front', 'orbit', 'engine')) {
     $bmp = Join-Path $outPath "drive3d-$camera.bmp"
     $log = Join-Path $outPath "drive3d-$camera.txt"
     $arguments = @((Quote-Argument $configPath), '--autopilot', '--seconds', $Seconds, '--threads', $Threads,

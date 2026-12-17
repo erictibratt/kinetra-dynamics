@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -59,6 +60,84 @@ using Clock = std::chrono::steady_clock;
 #endif
 #ifndef GL_MULTISAMPLE
 #define GL_MULTISAMPLE 0x809D
+#endif
+#ifndef GL_FRAMEBUFFER
+#define GL_FRAMEBUFFER 0x8D40
+#endif
+#ifndef GL_READ_FRAMEBUFFER
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#endif
+#ifndef GL_DRAW_FRAMEBUFFER
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#endif
+#ifndef GL_RENDERBUFFER
+#define GL_RENDERBUFFER 0x8D41
+#endif
+#ifndef GL_COLOR_ATTACHMENT0
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#endif
+#ifndef GL_DEPTH_ATTACHMENT
+#define GL_DEPTH_ATTACHMENT 0x8D00
+#endif
+#ifndef GL_FRAMEBUFFER_COMPLETE
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#endif
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
+#endif
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+#ifndef GL_DEPTH_COMPONENT
+#define GL_DEPTH_COMPONENT 0x1902
+#endif
+#ifndef GL_TEXTURE0
+#define GL_TEXTURE0 0x84C0
+#endif
+#ifndef GL_TEXTURE1
+#define GL_TEXTURE1 0x84C1
+#endif
+#ifndef GL_NONE
+#define GL_NONE 0
+#endif
+#ifndef GL_LINEAR
+#define GL_LINEAR 0x2601
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+#ifndef GL_TEXTURE_MIN_FILTER
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#endif
+#ifndef GL_TEXTURE_MAG_FILTER
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#endif
+#ifndef GL_TEXTURE_WRAP_S
+#define GL_TEXTURE_WRAP_S 0x2802
+#endif
+#ifndef GL_TEXTURE_WRAP_T
+#define GL_TEXTURE_WRAP_T 0x2803
+#endif
+#ifndef GL_RGBA
+#define GL_RGBA 0x1908
+#endif
+#ifndef GL_UNSIGNED_BYTE
+#define GL_UNSIGNED_BYTE 0x1401
+#endif
+#ifndef GL_FLOAT
+#define GL_FLOAT 0x1406
+#endif
+#ifndef GL_COLOR_BUFFER_BIT
+#define GL_COLOR_BUFFER_BIT 0x00004000
+#endif
+#ifndef GL_DEPTH_BUFFER_BIT
+#define GL_DEPTH_BUFFER_BIT 0x00000100
+#endif
+#ifndef GL_TEXTURE_2D
+#define GL_TEXTURE_2D 0x0DE1
+#endif
+#ifndef GL_RGB
+#define GL_RGB 0x1907
 #endif
 
 // ---------------------------------------------------------------------------
@@ -143,6 +222,16 @@ struct M4 {
         r.m[13] = -(top + bottom) / (top - bottom);
         return r;
     }
+    static M4 ortho3D(float left, float right, float bottom, float top, float nearPlane, float farPlane) {
+        M4 r = identity();
+        r.m[0] = 2.0f / (right - left);
+        r.m[5] = 2.0f / (top - bottom);
+        r.m[10] = -2.0f / (farPlane - nearPlane);
+        r.m[12] = -(right + left) / (right - left);
+        r.m[13] = -(top + bottom) / (top - bottom);
+        r.m[14] = -(farPlane + nearPlane) / (farPlane - nearPlane);
+        return r;
+    }
     static M4 lookAt(V3 eye, V3 target, V3 up) {
         const V3 f = unit(target - eye);
         const V3 s = unit(cross(f, up));
@@ -211,8 +300,21 @@ struct GL3 {
     KIN_GL(GLint, GetUniformLocation, (GLuint, const char*));
     KIN_GL(void, UniformMatrix4fv, (GLint, GLsizei, GLboolean, const float*));
     KIN_GL(void, Uniform3f, (GLint, float, float, float));
+    KIN_GL(void, Uniform2f, (GLint, float, float));
     KIN_GL(void, Uniform1f, (GLint, float));
     KIN_GL(void, Uniform1i, (GLint, int));
+    KIN_GL(void, ActiveTexture, (GLenum));
+    KIN_GL(void, GenFramebuffers, (GLsizei, GLuint*));
+    KIN_GL(void, BindFramebuffer, (GLenum, GLuint));
+    KIN_GL(void, DeleteFramebuffers, (GLsizei, const GLuint*));
+    KIN_GL(void, FramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint));
+    KIN_GL(GLenum, CheckFramebufferStatus, (GLenum));
+    KIN_GL(void, GenRenderbuffers, (GLsizei, GLuint*));
+    KIN_GL(void, BindRenderbuffer, (GLenum, GLuint));
+    KIN_GL(void, DeleteRenderbuffers, (GLsizei, const GLuint*));
+    KIN_GL(void, RenderbufferStorage, (GLenum, GLenum, GLsizei, GLsizei));
+    KIN_GL(void, FramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint));
+    KIN_GL(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum));
 };
 #undef KIN_GL
 
@@ -220,16 +322,27 @@ const char* sceneVertexShader = R"GLSL(#version 330 core
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec4 aColor;
+layout(location=3) in vec2 aUv;
+layout(location=4) in vec2 aMaterial;
 uniform mat4 uModel;
 uniform mat4 uMVP;
+uniform mat4 uLightVP;
 out vec3 vWorld;
 out vec3 vNormal;
 out vec4 vColor;
+out vec2 vUv;
+out float vRough;
+out float vMetal;
+out vec4 vLightPos;
 void main() {
     vec4 world = uModel * vec4(aPos, 1.0);
     vWorld = world.xyz;
     vNormal = mat3(uModel) * aNormal;
     vColor = aColor;
+    vUv = aUv;
+    vRough = aMaterial.x;
+    vMetal = aMaterial.y;
+    vLightPos = uLightVP * world;
     gl_Position = uMVP * vec4(aPos, 1.0);
 }
 )GLSL";
@@ -238,31 +351,99 @@ const char* sceneFragmentShader = R"GLSL(#version 330 core
 in vec3 vWorld;
 in vec3 vNormal;
 in vec4 vColor;
+in vec2 vUv;
+in float vRough;
+in float vMetal;
+in vec4 vLightPos;
 uniform vec3 uEye;
 uniform vec3 uLightDir;
 uniform vec3 uFogColor;
 uniform float uFogDensity;
 uniform float uAlpha;
 uniform int uUnlit;
+uniform int uTextMode;
+uniform int uUseShadow;
+uniform sampler2D uShadowMap;
+uniform sampler2D uFont;
 out vec4 frag;
+const float PI = 3.14159265359;
+float shadowVisibility(vec3 n) {
+    if (uUseShadow == 0 || vLightPos.w <= 0.0) return 1.0;
+    vec3 p = vLightPos.xyz / vLightPos.w * 0.5 + 0.5;
+    if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0) return 1.0;
+    float ndl = max(dot(normalize(uLightDir), n), 0.0);
+    float bias = max(0.00055, 0.0018 * (1.0 - ndl));
+    const vec2 texel = vec2(1.0 / 2048.0);
+    float sum = 0.0;
+    for (int x = -2; x <= 2; ++x)
+        for (int y = -2; y <= 2; ++y) {
+            float depth = texture(uShadowMap, p.xy + vec2(x, y) * texel).r;
+            sum += (p.z - bias <= depth) ? 1.0 : 0.0;
+        }
+    return sum / 25.0;
+}
+vec3 fresnel(float c, vec3 f) { return f + (1.0 - f) * pow(1.0 - c, 5.0); }
+vec3 environment(vec3 r) {
+    vec3 result = mix(vec3(0.045, 0.055, 0.060), vec3(0.30, 0.40, 0.56), smoothstep(-0.18, 0.85, r.z));
+    result += vec3(3.4, 3.0, 2.4) * pow(max(dot(r, normalize(uLightDir)), 0.0), 10.0);
+    return result;
+}
+vec3 directLight(vec3 n, vec3 v, vec3 l, vec3 diffuse, vec3 f0, vec3 radiance, float rough) {
+    vec3 h = normalize(v + l);
+    float nv = max(dot(n, v), 0.002), nl = max(dot(n, l), 0.0);
+    float nh = max(dot(n, h), 0.0), hv = max(dot(h, v), 0.0);
+    float a = max(rough, 0.045), a2 = a * a;
+    float d = a2 / (PI * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
+    float k = pow(a + 1.0, 2.0) / 8.0;
+    float gn = nv / (nv * (1.0 - k) + k), gl = nl / (nl * (1.0 - k) + k);
+    vec3 f = fresnel(hv, f0);
+    return ((1.0 - f) * diffuse / PI + d * gn * gl * f / max(4.0 * nv * nl, 0.002)) * radiance * nl;
+}
+vec3 film(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+vec3 srgb(vec3 x) { return mix(12.92 * x, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x)); }
 void main() {
+    if (uTextMode != 0) {
+        float coverage = texture(uFont, vUv).r;
+        frag = vec4(vColor.rgb, vColor.a * uAlpha * coverage);
+        return;
+    }
     if (uUnlit != 0) {
         frag = vec4(vColor.rgb, vColor.a * uAlpha);
         return;
     }
     vec3 n = normalize(vNormal);
     if (!gl_FrontFacing) n = -n;
-    vec3 l = normalize(uLightDir);
     vec3 v = normalize(uEye - vWorld);
-    float ndl = max(dot(n, l), 0.0);
-    float hemi = 0.45 + 0.25 * (n.z * 0.5 + 0.5);
-    vec3 h = normalize(v + l);
-    float spec = pow(max(dot(n, h), 0.0), 42.0) * 0.32;
-    vec3 col = vColor.rgb * (0.30 + 0.62 * ndl + 0.20 * hemi) + vec3(spec);
+    vec3 l = normalize(uLightDir);
+    vec3 base = vColor.rgb;
+    float metal = clamp(vMetal, 0.0, 1.0);
+    float rough = clamp(vRough, 0.045, 1.0);
+    vec3 f0 = mix(vec3(0.04), base, metal);
+    vec3 diffuse = base * (1.0 - metal);
+    float nv = max(dot(n, v), 0.0);
+    vec3 illuminated = diffuse * environment(n) * 0.32;
+    illuminated += environment(reflect(-v, n)) * fresnel(nv, f0) * (1.0 - 0.60 * rough);
+    illuminated += directLight(n, v, l, diffuse, f0, vec3(5.4, 5.0, 4.4), rough)
+                 * shadowVisibility(n);
+    // Cool fill light from the opposite side to keep dark mechanical parts readable.
+    illuminated += directLight(n, v, normalize(vec3(-0.55, 0.65, 0.35)), diffuse, f0, vec3(0.55, 0.85, 1.15), rough) * 0.55;
+    vec3 outc = srgb(film(illuminated * 0.82));
     float fog = clamp(1.0 - exp(-length(uEye - vWorld) * uFogDensity), 0.0, 0.82);
-    col = mix(col, uFogColor, fog);
-    frag = vec4(col, vColor.a * uAlpha);
+    outc = mix(outc, uFogColor, fog);
+    frag = vec4(outc, vColor.a * uAlpha);
 }
+)GLSL";
+
+const char* depthVertexShader = R"GLSL(#version 330 core
+layout(location=0) in vec3 aPos;
+uniform mat4 uMVP;
+void main() { gl_Position = uMVP * vec4(aPos, 1.0); }
+)GLSL";
+
+const char* depthFragmentShader = R"GLSL(#version 330 core
+void main() {}
 )GLSL";
 
 const char* skyVertexShader = R"GLSL(#version 330 core
@@ -280,7 +461,7 @@ uniform vec3 uHorizon;
 uniform vec3 uZenith;
 out vec4 frag;
 void main() {
-    float t = pow(clamp(vUv.y, 0.0, 1.0), 0.65);
+    float t = smoothstep(0.58, 1.0, clamp(vUv.y, 0.0, 1.0));
     vec3 col = mix(uHorizon, uZenith, t);
     frag = vec4(col, 1.0);
 }
@@ -293,20 +474,34 @@ struct Vtx {
     float p[3];
     float n[3];
     float c[4];
+    float uv[2];
+    float rough;
+    float metal;
 };
 
 struct Color {
     float r{}, g{}, b{}, a{1.0f};
+    float rough{0.72f}, metal{0.0f};
 };
 
-Color rgba(float r, float g, float b, float a = 1.0f) { return {r, g, b, a}; }
+Color rgba(float r, float g, float b, float a = 1.0f) { return {r, g, b, a, 0.72f, 0.0f}; }
+Color material(float r, float g, float b, float rough, float metal, float a = 1.0f) {
+    return {r, g, b, a, rough, metal};
+}
+Color withAlpha(Color color, float alpha) { color.a = alpha; return color; }
 
 struct Builder {
     std::vector<Vtx> vertices;
+    std::vector<Vtx> textVertices;
     M4 model = M4::identity();
     bool identityModel = true;
 
-    void clear() { vertices.clear(); model = M4::identity(); identityModel = true; }
+    void clear() {
+        vertices.clear();
+        textVertices.clear();
+        model = M4::identity();
+        identityModel = true;
+    }
     void setModel(const M4& m) {
         model = m;
         identityModel = std::abs(m.m[12]) + std::abs(m.m[13]) + std::abs(m.m[14]) < 1e-9f
@@ -314,15 +509,14 @@ struct Builder {
             && std::abs(m.m[1]) + std::abs(m.m[2]) + std::abs(m.m[4]) + std::abs(m.m[6])
              + std::abs(m.m[8]) + std::abs(m.m[9]) < 1e-6f;
     }
-    void vertex(V3 p, V3 n, Color c) {
-        if (identityModel) {
-            vertices.push_back({{p.x, p.y, p.z}, {n.x, n.y, n.z}, {c.r, c.g, c.b, c.a}});
-            return;
-        }
+    Vtx makeVertex(V3 p, V3 n, Color c) const {
+        if (identityModel)
+            return {{p.x, p.y, p.z}, {n.x, n.y, n.z}, {c.r, c.g, c.b, c.a}, {0.0f, 0.0f}, c.rough, c.metal};
         const V3 tp = transformPoint(model, p);
         const V3 tn = transformVector(model, n);
-        vertices.push_back({{tp.x, tp.y, tp.z}, {tn.x, tn.y, tn.z}, {c.r, c.g, c.b, c.a}});
+        return {{tp.x, tp.y, tp.z}, {tn.x, tn.y, tn.z}, {c.r, c.g, c.b, c.a}, {0.0f, 0.0f}, c.rough, c.metal};
     }
+    void vertex(V3 p, V3 n, Color c) { vertices.push_back(makeVertex(p, n, c)); }
     void tri(V3 a, V3 b, V3 c, Color color) {
         const V3 n = unit(cross(b - a, c - a));
         vertex(a, n, color);
@@ -384,39 +578,33 @@ struct Builder {
         const V3 w = axis * (1.0f / len);
         const V3 u = unit(cross(w, std::abs(w.z) > 0.9f ? V3{1, 0, 0} : V3{0, 0, 1}));
         const V3 v = cross(w, u);
-        std::vector<V3> ring0(static_cast<std::size_t>(segments) + 1);
-        std::vector<V3> ring1(static_cast<std::size_t>(segments) + 1);
-        for (int i = 0; i <= segments; ++i) {
-            const float t = static_cast<float>(i) / static_cast<float>(segments) * 6.28318530718f;
-            const V3 radial = u * std::cos(t) + v * std::sin(t);
-            ring0[static_cast<std::size_t>(i)] = radial;
-            ring1[static_cast<std::size_t>(i)] = radial;
-        }
         const float slope = (r0 - r1) / len;
+        const float step = 6.28318530718f / static_cast<float>(segments);
         for (int i = 0; i < segments; ++i) {
-            const V3 n0 = unit(ring0[static_cast<std::size_t>(i)] + w * slope);
-            const V3 n1 = unit(ring0[static_cast<std::size_t>(i + 1)] + w * slope);
-            const V3 a0 = a + ring0[static_cast<std::size_t>(i)] * r0;
-            const V3 a1 = a + ring0[static_cast<std::size_t>(i + 1)] * r0;
-            const V3 b0 = b + ring1[static_cast<std::size_t>(i)] * r1;
-            const V3 b1 = b + ring1[static_cast<std::size_t>(i + 1)] * r1;
+            const float t0 = step * static_cast<float>(i), t1 = t0 + step;
+            const V3 r0a = u * std::cos(t0) + v * std::sin(t0);
+            const V3 r0b = u * std::cos(t1) + v * std::sin(t1);
+            const V3 n0 = unit(r0a + w * slope), n1 = unit(r0b + w * slope);
+            const V3 a0 = a + r0a * r0, a1 = a + r0b * r0;
+            const V3 b0 = b + r0a * r1, b1 = b + r0b * r1;
             vertex(a0, n0, color); vertex(a1, n1, color); vertex(b1, n1, color);
             vertex(a0, n0, color); vertex(b1, n1, color); vertex(b0, n0, color);
         }
         if (caps) {
             const V3 up = w, down = -w;
             for (int i = 0; i < segments; ++i) {
-                const V3 radial0 = ring0[static_cast<std::size_t>(i)];
-                const V3 radial1 = ring0[static_cast<std::size_t>(i + 1)];
+                const float t0 = step * static_cast<float>(i), t1 = t0 + step;
+                const V3 r0a = u * std::cos(t0) + v * std::sin(t0);
+                const V3 r0b = u * std::cos(t1) + v * std::sin(t1);
                 if (r0 > 1e-6f) {
                     vertex(a, down, color);
-                    vertex(a + radial1 * r0, down, color);
-                    vertex(a + radial0 * r0, down, color);
+                    vertex(a + r0b * r0, down, color);
+                    vertex(a + r0a * r0, down, color);
                 }
                 if (r1 > 1e-6f) {
                     vertex(b, up, color);
-                    vertex(b + radial0 * r1, up, color);
-                    vertex(b + radial1 * r1, up, color);
+                    vertex(b + r0a * r1, up, color);
+                    vertex(b + r0b * r1, up, color);
                 }
             }
         }
@@ -454,63 +642,60 @@ struct Builder {
             return a + axis * t + (u * std::cos(ang) + v * std::sin(ang)) * radius;
         };
         for (int i = 0; i < segments; ++i)
-            cylinder(pointAt(i), pointAt(i + 1), thickness, thickness, 5, color, false);
+            cylinder(pointAt(i), pointAt(i + 1), thickness, thickness, 6, color, false);
+    }
+    void tube(const std::vector<V3>& points, float radius, Color color, int segments = 10, bool joints = true) {
+        for (std::size_t i = 0; i + 1 < points.size(); ++i)
+            cylinder(points[i], points[i + 1], radius, radius, segments, color, i == 0);
+        if (joints) {
+            for (std::size_t i = 1; i + 1 < points.size(); ++i)
+                sphere(points[i], radius * 1.02f, color, segments, 6);
+        }
+    }
+    // Revolve a (radius, axialY) profile around local Y. Used for rounded
+    // tires, rims, brake discs, pulleys, mufflers and differential housings.
+    void revolveY(const std::vector<std::pair<float, float>>& profile, int segments, Color color) {
+        if (profile.size() < 2) return;
+        for (std::size_t j = 0; j + 1 < profile.size(); ++j) {
+            const float r0 = profile[j].first, y0 = profile[j].second;
+            const float r1 = profile[j + 1].first, y1 = profile[j + 1].second;
+            const float dr = r1 - r0, dy = y1 - y0;
+            const float len = std::sqrt(dr * dr + dy * dy);
+            if (len < 1e-8f) continue;
+            const float nr = dy / len, ny = -dr / len;
+            for (int s = 0; s < segments; ++s) {
+                const float a0 = 6.2831853f * s / segments;
+                const float a1 = 6.2831853f * (s + 1) / segments;
+                auto radial = [&](float a) { return V3{std::cos(a), 0.0f, std::sin(a)}; };
+                auto point = [&](float r, float y, float a) {
+                    const V3 rad = radial(a);
+                    return V3{rad.x * r, y, rad.z * r};
+                };
+                auto normal = [&](float a) { return V3{radial(a).x * nr, ny, radial(a).z * nr}; };
+                const V3 p00 = point(r0, y0, a0), p01 = point(r0, y0, a1);
+                const V3 p10 = point(r1, y1, a0), p11 = point(r1, y1, a1);
+                const V3 n0 = normal(a0), n1 = normal(a1);
+                vertex(p00, n0, color); vertex(p01, n1, color); vertex(p11, n1, color);
+                vertex(p00, n0, color); vertex(p11, n1, color); vertex(p10, n0, color);
+            }
+        }
     }
 };
 
 // ---------------------------------------------------------------------------
 // 5x7 bitmap font and 2D HUD helpers
 // ---------------------------------------------------------------------------
-std::array<unsigned char, 7> glyph(char ch) {
-    switch (ch) {
-    case '0': return {14, 17, 19, 21, 25, 17, 14};
-    case '1': return {4, 12, 4, 4, 4, 4, 14};
-    case '2': return {14, 17, 1, 2, 4, 8, 31};
-    case '3': return {30, 1, 1, 14, 1, 1, 30};
-    case '4': return {2, 6, 10, 18, 31, 2, 2};
-    case '5': return {31, 16, 30, 1, 1, 17, 14};
-    case '6': return {6, 8, 16, 30, 17, 17, 14};
-    case '7': return {31, 1, 2, 4, 8, 8, 8};
-    case '8': return {14, 17, 17, 14, 17, 17, 14};
-    case '9': return {14, 17, 17, 15, 1, 2, 12};
-    case 'A': return {14, 17, 17, 31, 17, 17, 17};
-    case 'B': return {30, 17, 17, 30, 17, 17, 30};
-    case 'C': return {14, 17, 16, 16, 16, 17, 14};
-    case 'D': return {30, 17, 17, 17, 17, 17, 30};
-    case 'E': return {31, 16, 16, 30, 16, 16, 31};
-    case 'F': return {31, 16, 16, 30, 16, 16, 16};
-    case 'G': return {14, 17, 16, 23, 17, 17, 15};
-    case 'H': return {17, 17, 17, 31, 17, 17, 17};
-    case 'I': return {14, 4, 4, 4, 4, 4, 14};
-    case 'J': return {7, 2, 2, 2, 2, 18, 12};
-    case 'K': return {17, 18, 20, 24, 20, 18, 17};
-    case 'L': return {16, 16, 16, 16, 16, 16, 31};
-    case 'M': return {17, 27, 21, 21, 17, 17, 17};
-    case 'N': return {17, 25, 21, 19, 17, 17, 17};
-    case 'O': return {14, 17, 17, 17, 17, 17, 14};
-    case 'P': return {30, 17, 17, 30, 16, 16, 16};
-    case 'Q': return {14, 17, 17, 17, 21, 18, 13};
-    case 'R': return {30, 17, 17, 30, 20, 18, 17};
-    case 'S': return {15, 16, 16, 14, 1, 1, 30};
-    case 'T': return {31, 4, 4, 4, 4, 4, 4};
-    case 'U': return {17, 17, 17, 17, 17, 17, 14};
-    case 'V': return {17, 17, 17, 17, 17, 10, 4};
-    case 'W': return {17, 17, 17, 21, 21, 21, 10};
-    case 'X': return {17, 17, 10, 4, 10, 17, 17};
-    case 'Y': return {17, 17, 10, 4, 4, 4, 4};
-    case 'Z': return {31, 1, 2, 4, 8, 16, 31};
-    case '.': return {0, 0, 0, 0, 0, 6, 6};
-    case ':': return {0, 6, 6, 0, 6, 6, 0};
-    case '-': return {0, 0, 0, 31, 0, 0, 0};
-    case '/': return {1, 2, 2, 4, 8, 8, 16};
-    case '%': return {25, 26, 2, 4, 8, 11, 19};
-    case '+': return {0, 4, 4, 31, 4, 4, 0};
-    case '!': return {4, 4, 4, 4, 4, 0, 4};
-    case '(': return {2, 4, 8, 8, 8, 4, 2};
-    case ')': return {8, 4, 2, 2, 2, 4, 8};
-    default: return {0, 0, 0, 0, 0, 0, 0};
-    }
-}
+struct GlyphInfo {
+    float u0{}, v0{}, u1{}, v1{};
+    float advance{};
+    bool valid{};
+};
+struct FontAtlasInfo {
+    std::array<GlyphInfo, 95> glyphs{};
+    float cellWidth{36.0f}, cellHeight{40.0f};
+};
+constexpr float fontAtlasWidth = 1024.0f;
+constexpr float fontAtlasHeight = 256.0f;
 
 void addRect(Builder& b, float x, float y, float w, float h, Color c) {
     b.vertex({x, y, 0}, {0, 0, 1}, c);
@@ -521,34 +706,40 @@ void addRect(Builder& b, float x, float y, float w, float h, Color c) {
     b.vertex({x, y + h, 0}, {0, 0, 1}, c);
 }
 
-void addText(Builder& b, float x, float y, float scale, const std::string& text, Color c) {
+void addText(Builder& b, const FontAtlasInfo& font, float x, float y, float scale,
+             const std::string& text, Color color) {
+    const float quadHeight = scale * 11.0f;
+    const float scaleFactor = quadHeight / font.cellHeight;
     float cursor = x;
-    const bool savedIdentity = b.identityModel;
-    const M4 savedModel = b.model;
-    if (!savedIdentity) b.setModel(M4::identity());
     for (char ch : text) {
-        char upper = ch;
-        if (upper >= 'a' && upper <= 'z') upper = static_cast<char>(upper - 'a' + 'A');
-        const auto rows = glyph(upper);
-        for (int r = 0; r < 7; ++r) {
-            const unsigned char bits = rows[static_cast<std::size_t>(r)];
-            int col = 0;
-            while (col < 5) {
-                while (col < 5 && !(bits & (1 << (4 - col)))) ++col;
-                if (col >= 5) break;
-                const int start = col;
-                while (col < 5 && (bits & (1 << (4 - col)))) ++col;
-                addRect(b, cursor + start * scale, y + r * scale, (col - start) * scale, scale, c);
-            }
+        if (ch < 32 || ch > 126) ch = ' ';
+        const auto& glyph = font.glyphs[static_cast<std::size_t>(ch - 32)];
+        if (glyph.valid && ch != ' ') {
+            const float w = glyph.advance * scaleFactor;
+            const V3 n{0.0f, 0.0f, 1.0f};
+            Vtx a{{cursor, y, 0}, {n.x, n.y, n.z}, {color.r, color.g, color.b, color.a},
+                  {glyph.u0, glyph.v0}, color.rough, color.metal};
+            Vtx bb{{cursor + w, y, 0}, {n.x, n.y, n.z}, {color.r, color.g, color.b, color.a},
+                   {glyph.u1, glyph.v0}, color.rough, color.metal};
+            Vtx c{{cursor + w, y + quadHeight, 0}, {n.x, n.y, n.z}, {color.r, color.g, color.b, color.a},
+                  {glyph.u1, glyph.v1}, color.rough, color.metal};
+            Vtx d{{cursor, y + quadHeight, 0}, {n.x, n.y, n.z}, {color.r, color.g, color.b, color.a},
+                  {glyph.u0, glyph.v1}, color.rough, color.metal};
+            b.textVertices.push_back(a); b.textVertices.push_back(bb); b.textVertices.push_back(c);
+            b.textVertices.push_back(a); b.textVertices.push_back(c); b.textVertices.push_back(d);
         }
-        cursor += 6.0f * scale;
-    }
-    if (!savedIdentity) {
-        b.model = savedModel;
-        b.identityModel = false;
+        cursor += glyph.advance * scaleFactor;
     }
 }
-float textWidth(const std::string& text, float scale) { return static_cast<float>(text.size()) * 6.0f * scale; }
+float textWidth(const FontAtlasInfo& font, const std::string& text, float scale) {
+    const float scaleFactor = (scale * 11.0f) / font.cellHeight;
+    float width = 0.0f;
+    for (char ch : text) {
+        if (ch < 32 || ch > 126) ch = ' ';
+        width += font.glyphs[static_cast<std::size_t>(ch - 32)].advance * scaleFactor;
+    }
+    return width;
+}
 std::string fixed(double value, int decimals = 0) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
@@ -573,8 +764,7 @@ struct Options {
     unsigned threads{};
     bool autopilot{};
     bool cuda{};
-    bool cutaway{};
-    int camera{}; // 0 chase, 1 cockpit, 2 orbit, 3 engine/cutaway
+    int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
     ExhaustSource source{ExhaustSource::runner};
 };
 
@@ -597,6 +787,7 @@ struct SharedOutput {
     double throughput{};
     std::string error;
     bool ready{};
+    Clock::time_point publishTime{};
 };
 
 struct Worker {
@@ -669,9 +860,10 @@ private:
                         }
                     });
                 }
-                const double publishInterval = std::chrono::duration<double>(now - lastPublish).count();
+                const auto publishNow = Clock::now();
+                const double publishInterval = std::chrono::duration<double>(publishNow - lastPublish).count();
                 if (publishInterval >= 0.012) {
-                    lastPublish = now;
+                    lastPublish = publishNow;
                     std::lock_guard lock(output_->mutex);
                     output_->telemetry = session.telemetry();
                     output_->vehicle = session.vehicleState();
@@ -683,6 +875,7 @@ private:
                     output_->throughput = elapsed > 0.05
                         ? std::clamp((session.time() - simulatedStart - lead) / elapsed, 0.0, 4.0)
                         : 1.0;
+                    output_->publishTime = publishNow;
                     output_->ready = true;
                 }
                 if (session.time() >= targetTime - 1e-9) {
@@ -722,6 +915,9 @@ struct FrameState {
     std::uint64_t audioUnderruns{};
     std::uint64_t audioDrains{};
     double fps{};
+    double frameMsAvg{}, frameMsMax{}, frameMsP99{};
+    double renderMsAvg{}, renderMsMax{};
+    Clock::time_point publishTime{};
     double engineAngle{};
     std::string error;
     bool ready{};
@@ -729,10 +925,9 @@ struct FrameState {
 
 struct CameraSettings {
     int mode{};
-    bool cutaway{};
     float orbitYaw{2.35f};
-    float orbitPitch{0.34f};
-    float orbitDistance{7.5f};
+    float orbitPitch{0.30f};
+    float orbitDistance{6.4f};
 };
 
 class Renderer {
@@ -764,7 +959,10 @@ public:
         context_ = modern;
         if (!wglMakeCurrent(dc_, context_)) throw std::runtime_error("could not activate the core OpenGL context");
         const auto swapInterval = reinterpret_cast<BOOL(WINAPI*)(int)>(wglGetProcAddress("wglSwapIntervalEXT"));
-        if (swapInterval) swapInterval(0);
+        if (swapInterval) {
+            swapInterval(0);
+            vsync_ = false;
+        }
         const auto* rendererName = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
         const auto* versionName = reinterpret_cast<const char*>(glGetString(GL_VERSION));
         driver_ = std::string(rendererName ? rendererName : "unknown") + " | OpenGL " + (versionName ? versionName : "unknown");
@@ -774,16 +972,23 @@ public:
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         program_ = linkProgram(sceneVertexShader, sceneFragmentShader);
         skyProgram_ = linkProgram(skyVertexShader, skyFragmentShader);
+        depthProgram_ = linkProgram(depthVertexShader, depthFragmentShader);
         uModel_ = gl_->GetUniformLocation(program_, "uModel");
         uMVP_ = gl_->GetUniformLocation(program_, "uMVP");
+        uLightVP_ = gl_->GetUniformLocation(program_, "uLightVP");
         uEye_ = gl_->GetUniformLocation(program_, "uEye");
         uLight_ = gl_->GetUniformLocation(program_, "uLightDir");
         uFogColor_ = gl_->GetUniformLocation(program_, "uFogColor");
         uFogDensity_ = gl_->GetUniformLocation(program_, "uFogDensity");
         uAlpha_ = gl_->GetUniformLocation(program_, "uAlpha");
         uUnlit_ = gl_->GetUniformLocation(program_, "uUnlit");
+        uTextMode_ = gl_->GetUniformLocation(program_, "uTextMode");
+        uUseShadow_ = gl_->GetUniformLocation(program_, "uUseShadow");
+        uShadowMap_ = gl_->GetUniformLocation(program_, "uShadowMap");
+        uFont_ = gl_->GetUniformLocation(program_, "uFont");
         skyHorizon_ = gl_->GetUniformLocation(skyProgram_, "uHorizon");
         skyZenith_ = gl_->GetUniformLocation(skyProgram_, "uZenith");
+        depthMVP_ = gl_->GetUniformLocation(depthProgram_, "uMVP");
         gl_->GenVertexArrays(1, &staticVao_);
         gl_->GenBuffers(1, &staticVbo_);
         gl_->GenVertexArrays(1, &dynamicVao_);
@@ -791,6 +996,8 @@ public:
         gl_->GenVertexArrays(1, &skyVao_);
         configureVao(staticVao_, staticVbo_);
         configureVao(dynamicVao_, dynamicVbo_);
+        createFontAtlas();
+        createShadowTarget();
         buildStatic(trackConfig);
         track_ = std::make_unique<Track>(trackConfig);
         config_ = VehicleConfig{};
@@ -803,10 +1010,17 @@ public:
             if (skyVao_) gl_->DeleteVertexArrays(1, &skyVao_);
             if (staticVbo_) gl_->DeleteBuffers(1, &staticVbo_);
             if (dynamicVbo_) gl_->DeleteBuffers(1, &dynamicVbo_);
-            if (bodyVao_) gl_->DeleteVertexArrays(1, &bodyVao_);
-            if (bodyVbo_) gl_->DeleteBuffers(1, &bodyVbo_);
+            for (GLuint vao : {carStaticVao_, carStaticTransVao_, wheelVao_, caliperVao_})
+                if (vao) gl_->DeleteVertexArrays(1, &vao);
+            for (GLuint vbo : {carStaticVbo_, carStaticTransVbo_, wheelVbo_, caliperVbo_})
+                if (vbo) gl_->DeleteBuffers(1, &vbo);
             if (program_) gl_->DeleteProgram(program_);
             if (skyProgram_) gl_->DeleteProgram(skyProgram_);
+            if (depthProgram_) gl_->DeleteProgram(depthProgram_);
+            if (fontTexture_) glDeleteTextures(1, &fontTexture_);
+            if (shadowTex_) glDeleteTextures(1, &shadowTex_);
+            if (shadowFbo_) gl_->DeleteFramebuffers(1, &shadowFbo_);
+            destroySceneTarget();
         }
         wglMakeCurrent(nullptr, nullptr);
         if (context_) wglDeleteContext(context_);
@@ -822,10 +1036,54 @@ public:
 
     void draw(const FrameState& frame, const CameraSettings& camera, double frameDt) {
         animate(frame, frameDt);
-        glViewport(0, 0, width_, height_);
+        ensureSceneTarget();
+        Camera c = makeCamera(frame, camera);
+        const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
+        const M4 projection = M4::perspective(c.fov, aspect, 0.08f, 450.0f);
+        const M4 view = M4::lookAt(c.eye, c.target, c.up);
+        const M4 viewProjection = projection * view;
+        const V3 carPosition{static_cast<float>(frame.vehicle.x), static_cast<float>(frame.vehicle.y), static_cast<float>(frame.vehicle.z)};
+        const M4 carPose = M4::pose(carPosition, frame.vehicle.orientation);
+
+        ensureCarStaticMeshes(frame.visual);
+        Builder carOpaque, carTransparent, worldOpaque, worldTransparent, hud;
+        const auto buildStart = Clock::now();
+        buildCarDynamic(frame, carPose, carOpaque, carTransparent, worldOpaque, worldTransparent);
+        addShadow(worldTransparent, frame);
+        profileBuildMs = std::chrono::duration<double>(Clock::now() - buildStart).count() * 1000.0;
+        const auto shadowStart = Clock::now();
+
+        const V3 lightDir = unit(V3{0.45f, -0.55f, 0.78f});
+        const V3 shadowCenter = carPosition + V3{0, 0, 0.15f};
+        const M4 lightView = M4::lookAt(shadowCenter + lightDir * 26.0f, shadowCenter, V3{0, 0, 1});
+        const M4 lightProjection = M4::ortho3D(-7.0f, 7.0f, -7.0f, 7.0f, 1.0f, 60.0f);
+        const M4 lightVP = lightProjection * lightView;
+        if (shadowFbo_) {
+            gl_->BindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
+            glViewport(0, 0, 2048, 2048);
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            gl_->UseProgram(depthProgram_);
+            drawShadowMesh(carStaticVao_, carStaticMesh_, carPose, lightVP);
+            for (int i = 0; i < 4; ++i) {
+                drawShadowMesh(wheelVao_, wheelMesh_, frameWheelTransforms_[static_cast<std::size_t>(i)], lightVP);
+                drawShadowMesh(caliperVao_, caliperMesh_, frameUprightTransforms_[static_cast<std::size_t>(i)], lightVP);
+            }
+            drawShadowBatch(carOpaque, carPose, lightVP);
+            drawShadowBatch(worldOpaque, M4::identity(), lightVP);
+        }
+
+        profileShadowMs = std::chrono::duration<double>(Clock::now() - shadowStart).count() * 1000.0;
+        const auto sceneStart = Clock::now();
+        const bool useSceneFbo = sceneFbo_ != 0;
+        gl_->BindFramebuffer(GL_FRAMEBUFFER, useSceneFbo ? sceneFbo_ : 0);
+        const int viewW = useSceneFbo ? sceneTargetW_ : width_;
+        const int viewH = useSceneFbo ? sceneTargetH_ : height_;
+        glViewport(0, 0, viewW, viewH);
         glClearColor(skyHorizonColor_.x, skyHorizonColor_.y, skyHorizonColor_.z, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        // Sky gradient.
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
         gl_->UseProgram(skyProgram_);
@@ -834,53 +1092,65 @@ public:
         gl_->BindVertexArray(skyVao_);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         gl_->BindVertexArray(0);
-        gl_->UseProgram(program_);
 
-        // Camera and scene matrices.
-        Camera c = makeCamera(frame, camera);
-        const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
-        const M4 projection = M4::perspective(c.fov, aspect, 0.08f, 450.0f);
-        const M4 view = M4::lookAt(c.eye, c.target, c.up);
-        const M4 viewProjection = projection * view;
-        const V3 carPosition{static_cast<float>(frame.vehicle.x), static_cast<float>(frame.vehicle.y), static_cast<float>(frame.vehicle.z)};
-        const M4 carPose = M4::pose(carPosition, frame.vehicle.orientation);
-        const bool cutaway = camera.cutaway || camera.mode == 3;
-
-        setupSceneUniforms(c.eye, viewProjection);
-
-        // Ground and oval.
         glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
+        gl_->UseProgram(program_);
+        gl_->Uniform1i(uShadowMap_, 0);
+        gl_->Uniform1i(uFont_, 1);
+        gl_->ActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, fontTexture_);
+        gl_->ActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, shadowFbo_ ? shadowTex_ : 0);
+        setupSceneUniforms(c.eye, lightVP, lightDir, shadowFbo_ != 0);
         drawMesh(staticVao_, staticMesh_, M4::identity(), viewProjection, 1.0f, false);
-
-        // Build per-frame car, engine, driveline, wheels and suspension meshes.
-        Builder carOpaque, carTransparent, worldOpaque, worldTransparent, hud;
-        buildCarDynamic(frame, carPose, carOpaque, carTransparent, worldOpaque, worldTransparent);
-
-        // Shadow blob under the car.
-        addShadow(worldTransparent, frame);
-
-        if (!cutaway) drawMesh(bodyVao_, bodyMesh_, carPose, viewProjection, 1.0f, false);
+        drawMesh(carStaticVao_, carStaticMesh_, carPose, viewProjection, 1.0f, false);
+        for (int i = 0; i < 4; ++i) {
+            drawMesh(wheelVao_, wheelMesh_, frameWheelTransforms_[static_cast<std::size_t>(i)], viewProjection, 1.0f, false);
+            drawMesh(caliperVao_, caliperMesh_, frameUprightTransforms_[static_cast<std::size_t>(i)], viewProjection, 1.0f, false);
+        }
         drawBatch(carOpaque, carPose, viewProjection, 1.0f, false);
         drawBatch(worldOpaque, M4::identity(), viewProjection, 1.0f, false);
-        // Transparent pass.
         glEnable(GL_BLEND);
         glDepthMask(GL_FALSE);
-        if (cutaway) drawMesh(bodyVao_, bodyMesh_, carPose, viewProjection, 0.16f, false);
+        drawMesh(carStaticTransVao_, carStaticTransMesh_, carPose, viewProjection, 1.0f, false);
         drawBatch(carTransparent, carPose, viewProjection, 1.0f, false);
         drawBatch(worldTransparent, M4::identity(), viewProjection, 1.0f, false);
         glDepthMask(GL_TRUE);
         glDisable(GL_DEPTH_TEST);
 
-        // 2D HUD.
+        if (useSceneFbo) {
+            gl_->BindFramebuffer(GL_READ_FRAMEBUFFER, sceneFbo_);
+            gl_->BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glViewport(0, 0, width_, height_);
+            gl_->BlitFramebuffer(0, 0, sceneTargetW_, sceneTargetH_, 0, 0, width_, height_,
+                                 GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
+        } else {
+            glViewport(0, 0, width_, height_);
+        }
+
+        profileSceneMs = std::chrono::duration<double>(Clock::now() - sceneStart).count() * 1000.0;
+        const auto hudStart = Clock::now();
         drawHud(frame, camera, hud);
         const M4 ortho = M4::ortho(0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f);
+        glViewport(0, 0, width_, height_);
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
+        gl_->UseProgram(program_);
+        gl_->Uniform1i(uUseShadow_, 0);
+        gl_->Uniform1f(uFogDensity_, 0.0f);
+        const M4 identityMatrix = M4::identity();
+        gl_->UniformMatrix4fv(uLightVP_, 1, GL_FALSE, identityMatrix.m);
+        gl_->ActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, fontTexture_);
+        gl_->ActiveTexture(GL_TEXTURE0);
         drawBatch(hud, M4::identity(), ortho, 1.0f, true);
+        if (!hud.textVertices.empty()) drawBatchText(hud.textVertices, M4::identity(), ortho);
         glDisable(GL_BLEND);
         glEnable(GL_DEPTH_TEST);
+        profileHudMs = std::chrono::duration<double>(Clock::now() - hudStart).count() * 1000.0;
     }
 
     bool capture(const std::filesystem::path& path) {
@@ -913,9 +1183,12 @@ public:
     int height() const { return height_; }
     void swapBuffers() { SwapBuffers(dc_); }
     const std::string& driver() const { return driver_; }
+    bool vsyncEnabled() const { return vsync_; }
+    double profileBuildMs{}, profileShadowMs{}, profileSceneMs{}, profileHudMs{};
 
 private:
     struct Camera { V3 eye, target, up; float fov{1.03f}; };
+    struct MeshInfo { GLsizei count{}; };
 
     void configureVao(GLuint vao, GLuint vbo) {
         gl_->BindVertexArray(vao);
@@ -927,7 +1200,135 @@ private:
         gl_->VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), reinterpret_cast<void*>(offsetof(Vtx, n)));
         gl_->EnableVertexAttribArray(2);
         gl_->VertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), reinterpret_cast<void*>(offsetof(Vtx, c)));
+        gl_->EnableVertexAttribArray(3);
+        gl_->VertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), reinterpret_cast<void*>(offsetof(Vtx, uv)));
+        gl_->EnableVertexAttribArray(4);
+        gl_->VertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), reinterpret_cast<void*>(offsetof(Vtx, rough)));
         gl_->BindVertexArray(0);
+    }
+
+    void createFontAtlas() {
+        constexpr int atlasWidth = 1024, atlasHeight = 256;
+        constexpr int cols = 26, cellW = 36, cellH = 40;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = atlasWidth;
+        info.bmiHeader.biHeight = -atlasHeight;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        const HDC memory = CreateCompatibleDC(nullptr);
+        const HBITMAP bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!memory || !bitmap || !bits) {
+            if (bitmap) DeleteObject(bitmap);
+            if (memory) DeleteDC(memory);
+            throw std::runtime_error("could not create HUD font atlas");
+        }
+        const auto oldBitmap = SelectObject(memory, bitmap);
+        std::memset(bits, 0, static_cast<std::size_t>(atlasWidth) * atlasHeight * 4);
+        const HFONT font = CreateFontW(-34, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        const auto oldFont = SelectObject(memory, font);
+        SetBkMode(memory, TRANSPARENT);
+        SetTextColor(memory, RGB(255, 255, 255));
+        fontInfo_ = {};
+        fontInfo_.cellWidth = static_cast<float>(cellW);
+        fontInfo_.cellHeight = static_cast<float>(cellH);
+        for (int idx = 0; idx < 95; ++idx) {
+            const wchar_t ch = static_cast<wchar_t>(32 + idx);
+            SIZE size{};
+            GetTextExtentPoint32W(memory, &ch, 1, &size);
+            const int x = (idx % cols) * cellW;
+            const int y = (idx / cols) * cellH;
+            RECT cell{x, y, x + cellW, y + cellH};
+            DrawTextW(memory, &ch, 1, &cell, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOCLIP);
+            auto& glyph = fontInfo_.glyphs[static_cast<std::size_t>(idx)];
+            const float advance = static_cast<float>(std::max<int>(1, size.cx));
+            glyph.advance = advance;
+            glyph.u0 = static_cast<float>(x) / atlasWidth;
+            glyph.v0 = static_cast<float>(y) / atlasHeight;
+            glyph.u1 = static_cast<float>(x + std::min<int>(cellW, static_cast<int>(advance))) / atlasWidth;
+            glyph.v1 = static_cast<float>(y + cellH) / atlasHeight;
+            glyph.valid = true;
+        }
+        SelectObject(memory, oldFont);
+        DeleteObject(font);
+        glGenTextures(1, &fontTexture_);
+        glBindTexture(GL_TEXTURE_2D, fontTexture_);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, atlasWidth, atlasHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, bits);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        SelectObject(memory, oldBitmap);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+    }
+
+    void createShadowTarget() {
+        glGenTextures(1, &shadowTex_);
+        glBindTexture(GL_TEXTURE_2D, shadowTex_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 2048, 2048, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        gl_->GenFramebuffers(1, &shadowFbo_);
+        gl_->BindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
+        gl_->FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadowTex_, 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        if (gl_->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl_->DeleteFramebuffers(1, &shadowFbo_);
+            shadowFbo_ = 0;
+            glDeleteTextures(1, &shadowTex_);
+            shadowTex_ = 0;
+        } else {
+            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+    }
+
+    void destroySceneTarget() {
+        if (!gl_) return;
+        if (sceneDepth_) gl_->DeleteRenderbuffers(1, &sceneDepth_);
+        if (sceneColor_) gl_->DeleteRenderbuffers(1, &sceneColor_);
+        if (sceneFbo_) gl_->DeleteFramebuffers(1, &sceneFbo_);
+        sceneDepth_ = sceneColor_ = sceneFbo_ = 0;
+        sceneCachedW_ = sceneCachedH_ = 0;
+    }
+
+    void ensureSceneTarget() {
+        if (sceneCachedW_ == width_ && sceneCachedH_ == height_) return;
+        destroySceneTarget();
+        sceneCachedW_ = width_;
+        sceneCachedH_ = height_;
+        sceneTargetW_ = width_;
+        sceneTargetH_ = height_;
+        if (ssaaScale_ <= 1.001f) return;
+        gl_->GenFramebuffers(1, &sceneFbo_);
+        gl_->BindFramebuffer(GL_FRAMEBUFFER, sceneFbo_);
+        gl_->GenRenderbuffers(1, &sceneColor_);
+        gl_->BindRenderbuffer(GL_RENDERBUFFER, sceneColor_);
+        gl_->RenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, sceneTargetW_, sceneTargetH_);
+        gl_->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, sceneColor_);
+        gl_->GenRenderbuffers(1, &sceneDepth_);
+        gl_->BindRenderbuffer(GL_RENDERBUFFER, sceneDepth_);
+        gl_->RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, sceneTargetW_, sceneTargetH_);
+        gl_->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sceneDepth_);
+        if (gl_->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
+            destroySceneTarget();
+            sceneCachedW_ = width_;
+            sceneCachedH_ = height_;
+            sceneTargetW_ = width_;
+            sceneTargetH_ = height_;
+        } else {
+            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
     }
 
     GLuint compile(GLenum type, const char* source) {
@@ -970,14 +1371,40 @@ private:
         gl_->BindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
+    MeshInfo uploadMesh(GLuint& vao, GLuint& vbo, const Builder& builder) {
+        if (builder.vertices.empty()) return {};
+        if (!vao) {
+            gl_->GenVertexArrays(1, &vao);
+            gl_->GenBuffers(1, &vbo);
+            configureVao(vao, vbo);
+        }
+        gl_->BindBuffer(GL_ARRAY_BUFFER, vbo);
+        gl_->BufferData(GL_ARRAY_BUFFER, static_cast<std::ptrdiff_t>(builder.vertices.size() * sizeof(Vtx)),
+                        builder.vertices.data(), GL_STATIC_DRAW);
+        gl_->BindBuffer(GL_ARRAY_BUFFER, 0);
+        return {static_cast<GLsizei>(builder.vertices.size())};
+    }
+
+    void drawShadowMesh(GLuint vao, const MeshInfo& mesh, const M4& model, const M4& lightVP) {
+        if (!mesh.count || !vao) return;
+        gl_->BindVertexArray(vao);
+        gl_->UseProgram(depthProgram_);
+        const M4 mvp = lightVP * model;
+        gl_->UniformMatrix4fv(depthMVP_, 1, GL_FALSE, mvp.m);
+        glDrawArrays(GL_TRIANGLES, 0, mesh.count);
+        gl_->BindVertexArray(0);
+    }
+
     void buildStatic(const TrackConfig& trackConfig) {
         Builder b;
-        const Color grass = rgba(0.13f, 0.27f, 0.15f);
-        const Color asphalt = rgba(0.19f, 0.21f, 0.24f);
-        const Color whiteLine = rgba(0.86f, 0.88f, 0.90f);
-        const Color redKerb = rgba(0.74f, 0.10f, 0.10f);
-        const Color whiteKerb = rgba(0.88f, 0.89f, 0.88f);
-        const Color dark = rgba(0.09f, 0.10f, 0.12f);
+        const Color grass = material(0.011f, 0.025f, 0.016f, 0.94f, 0.0f);
+        const Color asphalt = material(0.017f, 0.020f, 0.024f, 0.80f, 0.0f);
+        const Color whiteLine = material(0.50f, 0.52f, 0.55f, 0.52f, 0.0f);
+        const Color redKerb = material(0.40f, 0.028f, 0.026f, 0.55f, 0.0f);
+        const Color whiteKerb = material(0.48f, 0.49f, 0.48f, 0.55f, 0.0f);
+        const Color dark = material(0.022f, 0.026f, 0.033f, 0.42f, 0.55f);
+        const Color barrierConcrete = material(0.13f, 0.14f, 0.15f, 0.88f, 0.0f);
+        const Color barrierStripe = material(0.36f, 0.032f, 0.030f, 0.60f, 0.0f);
         // Large ground plane slightly below the road.
         const float groundSpan = 420.0f;
         b.quad({-groundSpan, -groundSpan, -0.04f}, {groundSpan, -groundSpan, -0.04f},
@@ -1017,6 +1444,19 @@ private:
                 b.quad(roadPoint(a, -inner, 0.03), roadPoint(c, -inner, 0.03),
                        roadPoint(c, -outer, 0.03), roadPoint(a, -outer, 0.03), kerb, true);
             }
+            // Low run-off barrier walls at the physical barrier limit.
+            const double wallOffset = half + trackConfig.barrierRunoff;
+            for (double sign : {-1.0, 1.0}) {
+                const double lateral = sign * wallOffset;
+                const V3 aBottom = roadPoint(a, lateral, 0.0), cBottom = roadPoint(c, lateral, 0.0);
+                const V3 aTop = roadPoint(a, lateral, 0.62), cTop = roadPoint(c, lateral, 0.62);
+                const V3 aInner = roadPoint(a, lateral - sign * 0.42, 0.0), cInner = roadPoint(c, lateral - sign * 0.42, 0.0);
+                const V3 aInnerTop = roadPoint(a, lateral - sign * 0.42, 0.62), cInnerTop = roadPoint(c, lateral - sign * 0.42, 0.62);
+                const Color wall = (i / 5 % 2 == 0) ? barrierConcrete : barrierStripe;
+                b.quad(aInner, cInner, cInnerTop, aInnerTop, wall, false);
+                b.quad(aTop, cTop, cInnerTop, aInnerTop, wall, true);
+                b.quad(aBottom, cBottom, cTop, aTop, wall, false);
+            }
         }
         // Start/finish checkered line.
         const auto start = track.sample(0.0);
@@ -1044,8 +1484,22 @@ private:
         b.box(leftOuter + V3{0, 0, 2.6f}, {0.14f, 0.14f, 2.65f}, dark);
         b.box(rightOuter + V3{0, 0, 2.6f}, {0.14f, 0.14f, 2.65f}, dark);
         const V3 topMid = (leftOuter + rightOuter) * 0.5f + V3{0, 0, 4.9f};
-        const M4 beamRot = M4::identity(); // axis aligned-ish enough for the flat oval start
+        const M4 beamRot = M4::rotZ(std::atan2(left.y, left.x));
         b.box(topMid, {static_cast<float>(half + 1.2), 0.14f, 0.22f}, dark, beamRot);
+        // Checkered header strip on both faces of the start gantry beam.
+        for (int col = 0; col < 12; ++col) {
+            const float t0 = -static_cast<float>(half + 0.9) + col * static_cast<float>(2.0 * (half + 0.9)) / 12.0f;
+            const float t1 = t0 + static_cast<float>(2.0 * (half + 0.9)) / 12.0f;
+            const Color stripe = (col % 2 == 0) ? rgba(0.86f, 0.86f, 0.86f) : rgba(0.05f, 0.05f, 0.055f);
+            for (float face : {-0.145f, 0.145f}) {
+                const V3 off = tangent * face;
+                const V3 p0 = topMid + off + left * t0 + V3{0, 0, -0.12f};
+                const V3 p1 = topMid + off + left * t1 + V3{0, 0, -0.12f};
+                const V3 p2 = topMid + off + left * t1 + V3{0, 0, 0.12f};
+                const V3 p3 = topMid + off + left * t0 + V3{0, 0, 0.12f};
+                b.quad(p0, p1, p2, p3, stripe, false);
+            }
+        }
         // A few distant low-poly trees outside the oval for depth cues.
         const std::array<std::pair<float, float>, 14> trees{{
             {-135.0f, -100.0f}, {-110.0f, -112.0f}, {-70.0f, -118.0f}, {-20.0f, -120.0f},
@@ -1058,138 +1512,20 @@ private:
             b.cylinder({tree.first, tree.second, 2.0f}, {tree.first, tree.second, 5.2f}, 1.5f, 0.0f, 10, rgba(0.09f, 0.26f, 0.12f));
         }
         uploadStatic(b);
-        // Static car body mesh (local coordinates relative to CG).
-        Builder body;
-        buildCarBody(body);
-        bodyMesh_.count = static_cast<GLsizei>(body.vertices.size());
-        GLuint bodyVbo{};
-        gl_->GenBuffers(1, &bodyVbo);
-        gl_->GenVertexArrays(1, &bodyVao_);
-        configureVao(bodyVao_, bodyVbo);
-        gl_->BindBuffer(GL_ARRAY_BUFFER, bodyVbo);
-        gl_->BufferData(GL_ARRAY_BUFFER, static_cast<std::ptrdiff_t>(body.vertices.size() * sizeof(Vtx)),
-                        body.vertices.data(), GL_STATIC_DRAW);
-        gl_->BindBuffer(GL_ARRAY_BUFFER, 0);
-        bodyVbo_ = bodyVbo;
     }
 
-    void addHexa(Builder& b, const V3 corners[8], Color color) {
-        V3 center{};
-        for (int i = 0; i < 8; ++i) center = center + corners[i];
-        center = center * 0.125f;
-        static const int faces[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}};
-        for (const auto& face : faces) {
-            V3 p[4] = {corners[face[0]], corners[face[1]], corners[face[2]], corners[face[3]]};
-            V3 n = unit(cross(p[1] - p[0], p[3] - p[0]));
-            const V3 fc = (p[0] + p[1] + p[2] + p[3]) * 0.25f;
-            if (dot(n, fc - center) < 0) n = -n;
-            for (int idx : {0, 1, 2, 0, 2, 3})
-                b.vertices.push_back({{p[idx].x, p[idx].y, p[idx].z}, {n.x, n.y, n.z}, {color.r, color.g, color.b, color.a}});
-        }
-    }
-
-    void buildCarBody(Builder& b) {
-        const Color paint = rgba(0.68f, 0.045f, 0.065f);
-        const Color paintDark = rgba(0.46f, 0.025f, 0.04f);
-        const Color carbon = rgba(0.055f, 0.06f, 0.07f);
-        const Color glass = rgba(0.055f, 0.09f, 0.12f);
-        const Color chrome = rgba(0.62f, 0.67f, 0.72f);
-        const Color light = rgba(0.96f, 0.95f, 0.88f);
-        const Color tail = rgba(0.95f, 0.08f, 0.08f);
-        // Floor and sills.
-        b.box({0.03f, 0.0f, -0.31f}, {2.02f, 0.86f, 0.065f}, carbon);
-        b.box({0.0f, 0.92f, -0.29f}, {1.35f, 0.055f, 0.08f}, carbon);
-        b.box({0.0f, -0.92f, -0.29f}, {1.35f, 0.055f, 0.08f}, carbon);
-        // Main body hull (hexahedral prism).
-        const V3 hull[8] = {
-            {-2.12f, -0.89f, -0.29f}, {2.16f, -0.89f, -0.29f}, {2.16f, 0.89f, -0.29f}, {-2.12f, 0.89f, -0.29f},
-            {-2.08f, -0.80f, 0.075f}, {1.62f, -0.80f, 0.075f}, {1.62f, 0.80f, 0.075f}, {-2.08f, 0.80f, 0.075f},
-        };
-        addHexa(b, hull, paint);
-        // Tapered front hood/nose.
-        const V3 nose[8] = {
-            {1.20f, -0.84f, -0.28f}, {2.28f, -0.72f, -0.28f}, {2.28f, 0.72f, -0.28f}, {1.20f, 0.84f, -0.28f},
-            {1.20f, -0.81f, 0.09f}, {2.20f, -0.58f, 0.01f}, {2.20f, 0.58f, 0.01f}, {1.20f, 0.81f, 0.09f},
-        };
-        addHexa(b, nose, paint);
-        // Rear engine deck and haunches.
-        const V3 deck[8] = {
-            {-2.16f, -0.87f, -0.28f}, {-0.62f, -0.85f, -0.28f}, {-0.62f, 0.85f, -0.28f}, {-2.16f, 0.87f, -0.28f},
-            {-2.04f, -0.72f, 0.16f}, {-0.62f, -0.76f, 0.17f}, {-0.62f, 0.76f, 0.17f}, {-2.04f, 0.72f, 0.16f},
-        };
-        addHexa(b, deck, paintDark);
-        // Cabin/glasshouse.
-        const V3 cabin[8] = {
-            {-0.64f, -0.78f, 0.075f}, {0.88f, -0.78f, 0.075f}, {0.88f, 0.78f, 0.075f}, {-0.64f, 0.78f, 0.075f},
-            {-0.42f, -0.56f, 0.43f}, {0.10f, -0.52f, 0.42f}, {0.10f, 0.52f, 0.42f}, {-0.42f, 0.56f, 0.43f},
-        };
-        addHexa(b, cabin, glass);
-        // Roof panel and pillars.
-        const V3 roof[8] = {
-            {-0.44f, -0.55f, 0.425f}, {0.12f, -0.51f, 0.415f}, {0.12f, 0.51f, 0.415f}, {-0.44f, 0.55f, 0.425f},
-            {-0.42f, -0.50f, 0.455f}, {0.08f, -0.47f, 0.445f}, {0.08f, 0.47f, 0.445f}, {-0.42f, 0.50f, 0.455f},
-        };
-        addHexa(b, roof, carbon);
-        for (float side : {-1.0f, 1.0f}) {
-            // Side blade / intake behind the door.
-            const V3 sidePanel[8] = {
-                {-0.52f, side * 0.86f, -0.10f}, {0.2f, side * 0.86f, -0.10f}, {0.2f, side * 0.90f, -0.10f}, {-0.52f, side * 0.90f, -0.10f},
-                {-0.52f, side * 0.83f, 0.16f}, {0.2f, side * 0.82f, 0.16f}, {0.2f, side * 0.89f, 0.16f}, {-0.52f, side * 0.87f, 0.16f},
-            };
-            addHexa(b, sidePanel, carbon);
-            // Side intake opening.
-            b.box({-0.62f, side * 0.86f, -0.01f}, {0.055f, 0.035f, 0.13f}, carbon);
-            // Headlight.
-            b.box({2.02f, side * 0.62f, 0.02f}, {0.16f, 0.16f, 0.035f}, light);
-            // Mirror.
-            b.box({0.55f, side * 0.94f, 0.13f}, {0.075f, 0.10f, 0.045f}, paint);
-        }
-        // Front splitter, rear diffuser, spoiler, lights and exhaust tips.
-        b.box({2.18f, 0.0f, -0.285f}, {0.17f, 0.80f, 0.025f}, carbon);
-        b.box({-2.15f, 0.0f, -0.275f}, {0.16f, 0.78f, 0.04f}, carbon);
-        for (int i = -3; i <= 3; ++i)
-            b.box({-2.18f, i * 0.20f, -0.22f}, {0.10f, 0.018f, 0.075f}, carbon);
-        b.box({-1.98f, 0.0f, 0.275f}, {0.18f, 0.77f, 0.025f}, carbon);
-        b.box({-2.10f, 0.0f, 0.265f}, {0.04f, 0.70f, 0.045f}, paintDark);
-        b.box({-2.13f, 0.0f, 0.03f}, {0.025f, 0.58f, 0.035f}, tail);
-        for (float side : {-1.0f, 1.0f}) {
-            b.cylinder({-2.16f, side * 0.27f, -0.18f}, {-2.28f, side * 0.27f, -0.18f}, 0.055f, 0.06f, 10, chrome);
-            b.cylinder({-2.28f, side * 0.27f, -0.18f}, {-2.31f, side * 0.27f, -0.18f}, 0.06f, 0.06f, 10, carbon);
-            b.box({-1.98f, side * 0.84f, -0.17f}, {0.38f, 0.06f, 0.035f}, carbon);
-        }
-        // Engine bay venting / cover shape.
-        b.box({-1.48f, 0.0f, 0.175f}, {0.38f, 0.46f, 0.015f}, carbon);
-        for (int i = 0; i < 4; ++i)
-            b.box({-1.80f + i * 0.20f, 0.0f, 0.183f}, {0.02f, 0.38f, 0.006f}, rgba(0.18f, 0.20f, 0.22f));
-        // Interior: dashboard, seats, steering wheel, center tunnel.
-        b.box({0.52f, 0.0f, 0.18f}, {0.13f, 0.70f, 0.10f}, carbon);
-        b.box({0.0f, 0.0f, 0.09f}, {0.42f, 0.10f, 0.10f}, carbon);
-        for (float side : {-0.36f, 0.36f}) {
-            b.box({-0.22f, side, 0.02f}, {0.16f, 0.20f, 0.15f}, carbon);
-            b.box({-0.43f, side, 0.25f}, {0.06f, 0.19f, 0.24f}, rgba(0.07f, 0.08f, 0.09f));
-        }
-        // Steering wheel rim (left-hand drive, left side = +y).
-        b.cylinder({0.28f, 0.36f, 0.12f}, {0.33f, 0.36f, 0.12f}, 0.016f, 0.016f, 8, carbon);
-        for (int i = 0; i < 12; ++i) {
-            const float t0 = 6.2831853f * i / 12.0f, t1 = 6.2831853f * (i + 1) / 12.0f;
-            const V3 p0{0.33f, 0.36f + 0.165f * std::cos(t0), 0.12f + 0.165f * std::sin(t0)};
-            const V3 p1{0.33f, 0.36f + 0.165f * std::cos(t1), 0.12f + 0.165f * std::sin(t1)};
-            b.cylinder(p0, p1, 0.022f, 0.022f, 6, carbon);
-        }
-    }
-
-    void setupSceneUniforms(V3 eye, const M4& viewProjection) {
-        (void)viewProjection;
+    void setupSceneUniforms(V3 eye, const M4& lightVP, V3 lightDir, bool useShadow) {
         gl_->UseProgram(program_);
-        const V3 light = unit(V3{0.45f, -0.55f, 0.78f});
+        const V3 light = unit(lightDir);
         gl_->Uniform3f(uLight_, light.x, light.y, light.z);
         gl_->Uniform3f(uEye_, eye.x, eye.y, eye.z);
         gl_->Uniform3f(uFogColor_, skyHorizonColor_.x, skyHorizonColor_.y, skyHorizonColor_.z);
-        gl_->Uniform1f(uFogDensity_, 0.0028f);
+        gl_->Uniform1f(uFogDensity_, 0.0020f);
         gl_->Uniform1i(uUnlit_, 0);
+        gl_->Uniform1i(uTextMode_, 0);
+        gl_->Uniform1i(uUseShadow_, useShadow ? 1 : 0);
+        gl_->UniformMatrix4fv(uLightVP_, 1, GL_FALSE, lightVP.m);
     }
-
-    struct MeshInfo { GLsizei count{}; };
 
     void drawMesh(GLuint vao, const MeshInfo& mesh, const M4& model, const M4& vp, float alpha, bool unlit) {
         if (!mesh.count) return;
@@ -1200,6 +1536,7 @@ private:
         gl_->UniformMatrix4fv(uMVP_, 1, GL_FALSE, mvp.m);
         gl_->Uniform1f(uAlpha_, alpha);
         gl_->Uniform1i(uUnlit_, unlit ? 1 : 0);
+        gl_->Uniform1i(uTextMode_, 0);
         glDrawArrays(GL_TRIANGLES, 0, mesh.count);
         gl_->BindVertexArray(0);
     }
@@ -1215,6 +1552,35 @@ private:
         gl_->UniformMatrix4fv(uMVP_, 1, GL_FALSE, mvp.m);
         gl_->Uniform1f(uAlpha_, alpha);
         gl_->Uniform1i(uUnlit_, unlit ? 1 : 0);
+        gl_->Uniform1i(uTextMode_, 0);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(builder.vertices.size()));
+        gl_->BindVertexArray(0);
+    }
+    void drawBatchText(const std::vector<Vtx>& vertices, const M4& model, const M4& vp) {
+        if (vertices.empty()) return;
+        gl_->BindVertexArray(dynamicVao_);
+        gl_->BindBuffer(GL_ARRAY_BUFFER, dynamicVbo_);
+        gl_->BufferData(GL_ARRAY_BUFFER, static_cast<std::ptrdiff_t>(vertices.size() * sizeof(Vtx)),
+                        vertices.data(), GL_DYNAMIC_DRAW);
+        gl_->UseProgram(program_);
+        const M4 mvp = vp * model;
+        gl_->UniformMatrix4fv(uModel_, 1, GL_FALSE, model.m);
+        gl_->UniformMatrix4fv(uMVP_, 1, GL_FALSE, mvp.m);
+        gl_->Uniform1f(uAlpha_, 1.0f);
+        gl_->Uniform1i(uUnlit_, 1);
+        gl_->Uniform1i(uTextMode_, 1);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size()));
+        gl_->BindVertexArray(0);
+    }
+    void drawShadowBatch(const Builder& builder, const M4& model, const M4& lightVP) {
+        if (builder.vertices.empty()) return;
+        gl_->BindVertexArray(dynamicVao_);
+        gl_->BindBuffer(GL_ARRAY_BUFFER, dynamicVbo_);
+        gl_->BufferData(GL_ARRAY_BUFFER, static_cast<std::ptrdiff_t>(builder.vertices.size() * sizeof(Vtx)),
+                        builder.vertices.data(), GL_DYNAMIC_DRAW);
+        gl_->UseProgram(depthProgram_);
+        const M4 mvp = lightVP * model;
+        gl_->UniformMatrix4fv(depthMVP_, 1, GL_FALSE, mvp.m);
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(builder.vertices.size()));
         gl_->BindVertexArray(0);
     }
@@ -1225,19 +1591,17 @@ private:
         auto local = [&](Vec3 v) { return carPos + toV3(q.rotate(v)); };
         Camera result;
         if (camera.mode == 1) {
-            // Cockpit/hood camera just ahead of the windshield so the opaque
-            // procedural shell does not block the road view.
-            const V3 eye = local({0.92, 0.33, 0.25});
-            const V3 forward = toV3(q.rotate({1.0, 0.0, -0.055}));
-            result.eye = eye;
-            result.target = eye + forward;
-            result.up = toV3(q.rotate({0.0, 0.0, 1.0}));
-            result.fov = 1.05f;
+            // Front-quarter inspection view of the exposed drivetrain.
+            result.eye = local({4.6, -2.0, 1.35});
+            result.target = local({-0.25, 0.0, -0.02});
+            result.up = {0, 0, 1};
+            result.fov = 0.92f;
             return result;
         }
         if (camera.mode == 2) {
-            // Free orbit around the car; mouse adjusts yaw/pitch and wheel distance.
-            const V3 target = carPos + V3{0, 0, 0.15f};
+            // Free orbit around the drivetrain; mouse adjusts yaw/pitch and
+            // the wheel adjusts distance.
+            const V3 target = carPos + V3{0, 0, 0.10f};
             const float cp = std::cos(camera.orbitPitch), sp = std::sin(camera.orbitPitch);
             const V3 offset{std::cos(camera.orbitYaw) * cp, std::sin(camera.orbitYaw) * cp, sp};
             result.eye = target + offset * camera.orbitDistance;
@@ -1246,17 +1610,18 @@ private:
             return result;
         }
         if (camera.mode == 3) {
-            // Engine bay / cutaway inspection camera.
-            const V3 target = local({-0.72, 0.0, 0.0});
-            result.eye = local({-1.55, -1.5, 1.05});
+            // Engine bay and gearbox inspection camera.
+            const V3 target = local({-0.78, 0.0, -0.03});
+            result.eye = local({-2.35, -1.55, 1.00});
             result.target = target;
             result.up = {0, 0, 1};
-            result.fov = 0.88f;
+            result.fov = 0.84f;
             return result;
         }
-        // Chase camera with gentle smoothing.
-        const V3 desired = local({-6.2, 0.0, 2.15});
-        const V3 lookTarget = local({1.6, 0.0, 0.60});
+        // Chase camera with gentle smoothing, framed close enough to read the
+        // engine, exhaust, driveline and suspension while driving.
+        const V3 desired = local({-5.4, 0.0, 1.85});
+        const V3 lookTarget = local({0.75, 0.0, 0.30});
         if (!cameraInitialized_) {
             smoothedEye_ = desired;
             smoothedTarget_ = lookTarget;
@@ -1301,57 +1666,225 @@ private:
         }
     }
 
+    void ensureCarStaticMeshes(const VisualEngineInfo& info) {
+        if (carStaticBuilt_ || !info.valid || info.count <= 0) return;
+        Builder carOpaque, carTransparent, wheel, caliper;
+        buildStaticCarParts(info, carOpaque, carTransparent, wheel, caliper);
+        carStaticMesh_ = uploadMesh(carStaticVao_, carStaticVbo_, carOpaque);
+        carStaticTransMesh_ = uploadMesh(carStaticTransVao_, carStaticTransVbo_, carTransparent);
+        wheelMesh_ = uploadMesh(wheelVao_, wheelVbo_, wheel);
+        caliperMesh_ = uploadMesh(caliperVao_, caliperVbo_, caliper);
+        carStaticBuilt_ = true;
+    }
+
+    void buildStaticCarParts(const VisualEngineInfo& info, Builder& carOpaque, Builder& carTransparent,
+                             Builder& wheel, Builder& caliper) {
+        const float radius = static_cast<float>(config_.tire.radius);
+        const float width = 0.27f;
+        const V3 engineOrigin{-0.72f, 0.0f, -0.08f};
+        // --- Open tubular chassis frame (car local) ---
+        {
+            const Color frame = material(0.050f, 0.060f, 0.074f, 0.42f, 0.62f);
+            const Color frameAccent = material(0.42f, 0.045f, 0.035f, 0.38f, 0.40f);
+            const float railY = 0.56f;
+            carOpaque.box({0.02f, railY, -0.285f}, {1.94f, 0.042f, 0.045f}, frame);
+            carOpaque.box({0.02f, -railY, -0.285f}, {1.94f, 0.042f, 0.045f}, frame);
+            carOpaque.box({0.15f, railY + 0.03f, -0.10f}, {1.42f, 0.030f, 0.032f}, frame);
+            carOpaque.box({0.15f, -railY - 0.03f, -0.10f}, {1.42f, 0.030f, 0.032f}, frame);
+            for (float x : {-1.82f, -1.14f, -0.42f, 0.48f, 1.20f, 1.51f, 1.84f}) {
+                carOpaque.box({x, 0.0f, -0.285f}, {0.035f, railY, 0.038f}, frame);
+                carOpaque.box({x, 0.0f, -0.10f}, {0.028f, railY + 0.03f, 0.030f}, frame);
+            }
+            for (float sign : {-1.0f, 1.0f}) {
+                carOpaque.cylinder({-1.78f, sign * railY, -0.285f}, {-1.14f, sign * 0.28f, -0.10f}, 0.022f, 0.022f, 10, frameAccent);
+                carOpaque.cylinder({1.84f, sign * railY, -0.285f}, {1.51f, sign * 0.30f, -0.10f}, 0.022f, 0.022f, 10, frameAccent);
+                carOpaque.cylinder({1.84f, sign * railY, -0.285f}, {1.20f, sign * 0.28f, -0.10f}, 0.020f, 0.020f, 10, frame);
+                carOpaque.cylinder({-0.95f, sign * 0.14f, -0.20f}, {1.32f, sign * 0.14f, -0.20f}, 0.022f, 0.022f, 10, frame);
+            }
+        }
+        if (info.count > 0) {
+            const float bore = 0.0845f;
+            const Color sleeveColor = material(0.48f, 0.54f, 0.60f, 0.22f, 0.88f, 0.24f);
+            for (float sideSign : {-1.0f, 1.0f}) {
+                const float rot = sideSign * 0.5f * static_cast<float>(info.bankAngle * degrees);
+                const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
+                const V3 bankCenter = engineOrigin + axis * 0.15f;
+                carTransparent.box({bankCenter.x, bankCenter.y, bankCenter.z}, {0.19f, 0.075f, 0.12f},
+                    material(0.34f, 0.38f, 0.43f, 0.30f, 0.85f, 0.10f), M4::rotX(rot));
+            }
+            for (int i = 0; i < info.count && i < 16; ++i) {
+                const float rot = static_cast<float>(info.bankAngleCyl[i]);
+                const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
+                const V3 base{engineOrigin.x + static_cast<float>(info.station[i]), engineOrigin.y, engineOrigin.z};
+                carTransparent.cylinder(base + axis * 0.055f, base + axis * 0.245f, bore * 0.52f, bore * 0.52f, 18,
+                                        sleeveColor, false);
+            }
+            const Color intakeMetal = material(0.45f, 0.49f, 0.54f, 0.32f, 0.90f);
+            const Color exhaustMetal = material(0.55f, 0.28f, 0.11f, 0.34f, 0.88f);
+            const Color exhaustHeat = material(0.26f, 0.14f, 0.08f, 0.42f, 0.80f);
+            const Color chrome = material(0.72f, 0.75f, 0.79f, 0.16f, 0.98f);
+            const Color dark = material(0.055f, 0.065f, 0.080f, 0.46f, 0.58f);
+            carOpaque.box({engineOrigin.x, 0.0f, 0.125f}, {0.16f, 0.115f, 0.035f}, intakeMetal);
+            for (int i = 0; i < info.count; ++i) {
+                const float x = engineOrigin.x + static_cast<float>(info.station[i]);
+                const float sideSign = info.bankAngleCyl[i] >= 0 ? 1.0f : -1.0f;
+                carOpaque.cylinder({x, sideSign * 0.04f, 0.15f}, {x, sideSign * 0.075f, 0.205f},
+                                   0.020f, 0.016f, 12, intakeMetal);
+                const V3 start{x, sideSign * 0.16f, 0.02f};
+                const V3 middle{x - 0.04f, sideSign * 0.29f, -0.055f};
+                const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
+                carOpaque.tube({start, middle, collector}, 0.016f, exhaustMetal, 10);
+            }
+            for (float sideSign : {-1.0f, 1.0f}) {
+                const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
+                carOpaque.sphere(collector, 0.044f, exhaustMetal, 14, 8);
+                const V3 p1{-1.34f, sideSign * 0.34f, -0.21f};
+                const V3 p2{-1.66f, sideSign * 0.28f, -0.22f};
+                const V3 p3{-1.78f, sideSign * 0.27f, -0.19f};
+                carOpaque.tube({collector, p1, p2, p3}, 0.032f, exhaustMetal, 12);
+                carOpaque.cylinder({-1.78f, sideSign * 0.27f, -0.19f}, {-2.02f, sideSign * 0.27f, -0.19f},
+                                   0.085f, 0.078f, 18, exhaustHeat);
+                for (float dy : {-0.036f, 0.036f}) {
+                    carOpaque.cylinder({-2.02f, sideSign * 0.27f + dy, -0.19f},
+                                       {-2.16f, sideSign * 0.27f + dy, -0.19f}, 0.033f, 0.035f, 14, chrome);
+                    carOpaque.cylinder({-2.16f, sideSign * 0.27f + dy, -0.19f},
+                                       {-2.17f, sideSign * 0.27f + dy, -0.19f}, 0.026f, 0.026f, 12, dark);
+                }
+            }
+        }
+        // --- Static transaxle/differential casings and propshaft tube ---
+        {
+            const Color casing = material(0.32f, 0.36f, 0.41f, 0.22f, 0.80f, 0.22f);
+            const Color shaftMetal = material(0.36f, 0.40f, 0.45f, 0.30f, 0.90f);
+            carTransparent.box({-1.00f, 0.0f, -0.08f}, {0.13f, 0.21f, 0.20f}, casing);
+            const V3 rearDiff{-1.14f, 0.0f, -0.12f};
+            carOpaque.box(rearDiff, {0.13f, 0.085f, 0.11f}, casing);
+            const V3 frontDiff{static_cast<float>(config_.cgToFront), 0.0f, -0.19f};
+            carOpaque.box(frontDiff, {0.10f, 0.07f, 0.09f}, casing);
+            const V3 propA{-0.88f, 0.0f, -0.16f}, propB{frontDiff.x - 0.09f, 0.0f, -0.19f};
+            carOpaque.cylinder(propA, propB, 0.026f, 0.026f, 12, shaftMetal);
+            carOpaque.sphere((propA + propB) * 0.5f, 0.038f, shaftMetal, 10, 5);
+            carOpaque.sphere(propA, 0.042f, shaftMetal, 10, 5);
+            carOpaque.sphere(propB, 0.044f, shaftMetal, 10, 5);
+        }
+        // --- Cached wheel and brake-caliper local meshes (axis = local Y) ---
+        {
+            const Color tire = material(0.032f, 0.035f, 0.040f, 0.90f, 0.0f);
+            const Color tread = material(0.018f, 0.020f, 0.024f, 0.94f, 0.0f);
+            const Color rim = material(0.60f, 0.64f, 0.69f, 0.24f, 0.95f);
+            const Color rimDark = material(0.10f, 0.115f, 0.135f, 0.42f, 0.72f);
+            const Color disc = material(0.48f, 0.52f, 0.56f, 0.30f, 0.94f);
+            const Color caliperColor = material(0.72f, 0.045f, 0.035f, 0.34f, 0.45f);
+            const Color hubNut = material(0.68f, 0.70f, 0.73f, 0.25f, 0.95f);
+            const std::vector<std::pair<float, float>> tireProfile = {
+                {radius * 0.66f, -width * 0.46f}, {radius * 0.84f, -width * 0.50f},
+                {radius * 0.94f, -width * 0.47f}, {radius * 0.985f, -width * 0.38f},
+                {radius, -width * 0.24f}, {radius, width * 0.24f},
+                {radius * 0.985f, width * 0.38f}, {radius * 0.94f, width * 0.47f},
+                {radius * 0.84f, width * 0.50f}, {radius * 0.66f, width * 0.46f},
+            };
+            wheel.revolveY(tireProfile, 40, tire);
+            wheel.cylinder({0, -width * 0.22f, 0}, {0, -width * 0.17f, 0}, radius * 1.004f, radius * 1.004f, 40, tread, false);
+            wheel.cylinder({0, width * 0.17f, 0}, {0, width * 0.22f, 0}, radius * 1.004f, radius * 1.004f, 40, tread, false);
+            const std::vector<std::pair<float, float>> rimProfile = {
+                {radius * 0.62f, -width * 0.43f}, {radius * 0.68f, -width * 0.48f},
+                {radius * 0.68f, width * 0.48f}, {radius * 0.62f, width * 0.43f},
+            };
+            wheel.revolveY(rimProfile, 36, rim);
+            wheel.cylinder({0, -width * 0.34f, 0}, {0, width * 0.34f, 0}, radius * 0.63f, radius * 0.63f, 30, rimDark, false);
+            for (float faceSign : {-1.0f, 1.0f}) {
+                const std::vector<std::pair<float, float>> faceProfile = {
+                    {radius * 0.61f, faceSign * width * 0.43f}, {radius * 0.68f, faceSign * width * 0.48f},
+                    {radius * 0.58f, faceSign * width * 0.48f}, {radius * 0.55f, faceSign * width * 0.41f},
+                };
+                std::vector<std::pair<float, float>> face = faceProfile;
+                if (faceSign < 0.0f) std::reverse(face.begin(), face.end());
+                wheel.revolveY(face, 36, rim);
+                for (int spoke = 0; spoke < 5; ++spoke) {
+                    const float baseAngle = 6.2831853f * spoke / 5.0f;
+                    for (float offset : {-0.115f, 0.115f}) {
+                        const float a = baseAngle + offset;
+                        const V3 spokeCenter{std::sin(a) * radius * 0.34f, faceSign * width * 0.425f,
+                                             std::cos(a) * radius * 0.34f};
+                        wheel.box(spokeCenter, {0.016f, 0.013f, radius * 0.29f}, rim, M4::rotY(a));
+                    }
+                }
+                wheel.cylinder({0, faceSign * width * 0.39f, 0}, {0, faceSign * width * 0.46f, 0},
+                               radius * 0.19f, radius * 0.16f, 24, rimDark);
+                wheel.cylinder({0, faceSign * width * 0.46f, 0}, {0, faceSign * width * 0.50f, 0},
+                               radius * 0.09f, radius * 0.07f, 20, hubNut);
+                for (int lug = 0; lug < 5; ++lug) {
+                    const float a = 6.2831853f * lug / 5.0f;
+                    const V3 lugCenter{std::sin(a) * radius * 0.135f, faceSign * width * 0.475f,
+                                       std::cos(a) * radius * 0.135f};
+                    wheel.sphere(lugCenter, 0.011f, hubNut, 8, 5);
+                }
+            }
+            const std::vector<std::pair<float, float>> discProfile = {
+                {radius * 0.22f, -0.014f}, {radius * 0.55f, -0.014f},
+                {radius * 0.55f, 0.014f}, {radius * 0.22f, 0.014f},
+            };
+            wheel.revolveY(discProfile, 32, disc);
+            caliper.box({-radius * 0.12f, 0.0f, radius * 0.43f}, {0.075f, 0.090f, 0.055f}, caliperColor);
+        }
+    }
+
     void buildCarDynamic(const FrameState& frame, const M4& carPose, Builder& carOpaque, Builder& carTransparent,
                          Builder& worldOpaque, Builder& worldTransparent) {
         (void)carPose;
+        (void)worldOpaque;
         (void)worldTransparent;
         const VehicleState& vehicle = frame.vehicle;
         const VehicleConfig& cfg = config_;
-        const double engineAngle = frame.engine.angle + frame.engine.omega * 0.004;
+        const double engineAngle = frame.engine.angle;
         const double camIntake = frame.engine.intakeCamOffset;
         const double camExhaust = frame.engine.exhaustCamOffset;
+        const V3 engineOrigin{-0.72f, 0.0f, -0.08f};
 
-        // --- Suspension and wheel-local positions (car local coordinates) ---
         const Quat inverse = vehicle.orientation.conjugate();
         const Vec3 carPos{vehicle.x, vehicle.y, vehicle.z};
-        std::array<Vec3, 4> cornerLocal{};
         std::array<Vec3, 4> wheelCenterWorld{};
         std::array<Vec3, 4> wheelLocal{};
         for (int i = 0; i < 4; ++i) {
             const auto index = static_cast<std::size_t>(i);
             const double lx = i < 2 ? cfg.cgToFront : -cfg.cgToRear;
             const double ly = (i == frontLeft || i == rearLeft) ? 0.5 * cfg.trackWidth : -0.5 * cfg.trackWidth;
-            cornerLocal[index] = {lx, ly, 0.0};
-            const Vec3 mountWorld = carPos + vehicle.orientation.rotate(cornerLocal[index]);
+            const Vec3 corner{lx, ly, 0.0};
+            const Vec3 mountWorld = carPos + vehicle.orientation.rotate(corner);
             wheelCenterWorld[index] = {mountWorld.x, mountWorld.y, vehicle.wheelHeight[index]};
             wheelLocal[index] = inverse.rotate(wheelCenterWorld[index] - carPos);
+            const V3 center = toV3(wheelCenterWorld[index]);
+            const float yaw = static_cast<float>(vehicle.yaw);
+            const float steer = i < 2 ? static_cast<float>(vehicle.steerAngle) : 0.0f;
+            const float camber = static_cast<float>(vehicle.camber[index]);
+            const M4 upright = M4::translation(center) * M4::rotZ(yaw + steer) * M4::rotX(camber);
+            frameUprightTransforms_[index] = upright;
+            frameWheelTransforms_[index] = upright * M4::rotY(static_cast<float>(visualWheelAngle_[index]));
         }
 
-        // --- Engine internals (car local) ---
-        const V3 engineOrigin{-0.72f, 0.0f, -0.08f};
+        // --- Moving engine internals ---
         const auto& info = frame.visual;
         const float crankRadius = static_cast<float>(info.stroke * 0.5);
         if (info.valid && info.count > 0) {
             const float bore = 0.0845f;
             const float rodF = static_cast<float>(info.rod);
-            const float strokeF = static_cast<float>(info.stroke);
-            const Color alloy = rgba(0.56f, 0.61f, 0.66f);
-            const Color steel = rgba(0.36f, 0.40f, 0.45f);
-            const Color dark = rgba(0.10f, 0.11f, 0.13f);
-            const Color bronze = rgba(0.65f, 0.45f, 0.22f);
-            const Color pistonColor = rgba(0.72f, 0.76f, 0.80f);
-            // Crank shaft and counterweights.
+            const Color alloy = material(0.55f, 0.60f, 0.66f, 0.26f, 0.92f);
+            const Color steel = material(0.34f, 0.38f, 0.43f, 0.34f, 0.88f);
+            const Color dark = material(0.055f, 0.065f, 0.080f, 0.46f, 0.58f);
+            const Color bronze = material(0.56f, 0.30f, 0.12f, 0.34f, 0.86f);
+            const Color pistonColor = material(0.72f, 0.76f, 0.81f, 0.20f, 0.96f);
+            const Color red = material(0.65f, 0.045f, 0.035f, 0.35f, 0.30f);
+            const Color shaftMetal = material(0.36f, 0.40f, 0.45f, 0.30f, 0.90f);
+            const Color cvBoot = material(0.045f, 0.050f, 0.058f, 0.75f, 0.0f);
             const float crankX0 = engineOrigin.x - 0.21f, crankX1 = engineOrigin.x + 0.21f;
             carOpaque.cylinder({crankX0, engineOrigin.y, engineOrigin.z}, {crankX1, engineOrigin.y, engineOrigin.z},
-                               0.028f, 0.028f, 12, steel);
+                               0.028f, 0.028f, 14, steel);
             const M4 crankRot = M4::rotX(static_cast<float>(engineAngle));
             for (int i = 0; i < 4; ++i) {
                 const float x = engineOrigin.x - 0.145f + 0.095f * i;
                 carOpaque.box({x, engineOrigin.y, engineOrigin.z}, {0.022f, 0.052f, 0.020f}, steel, crankRot);
             }
             for (int i = 0; i < info.count && i < 16; ++i) {
-                const int bank = static_cast<int>(std::round(info.bankAngleCyl[i] / (info.bankAngle * 0.5 * degrees)));
-                (void)bank;
                 const float rot = static_cast<float>(info.bankAngleCyl[i]);
                 const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
                 const V3 side{0.0f, std::cos(rot), -std::sin(rot)};
@@ -1364,32 +1897,22 @@ private:
                 const float journalAcross = static_cast<float>(across);
                 const V3 pin = base + axis * pinAlong;
                 const V3 crankPin = base + axis * journalAlong + side * journalAcross;
-                // Cylinder liner sleeve (semi-transparent so the piston is visible).
-                carTransparent.cylinder(base + axis * 0.055f, base + axis * 0.245f, bore * 0.52f, bore * 0.52f, 14,
-                                        rgba(0.48f, 0.54f, 0.60f, 0.30f), false);
-                // Piston and connecting rod.
-                carOpaque.cylinder(pin - axis * 0.020f, pin + axis * 0.030f, bore * 0.46f, bore * 0.46f, 12, pistonColor);
-                carOpaque.cylinder(crankPin, pin, 0.011f, 0.011f, 8, alloy);
-                carOpaque.cylinder(crankPin - V3{0.012f, 0, 0}, crankPin + V3{0.012f, 0, 0}, 0.020f, 0.020f, 10, steel);
-                // Camshafts and lobes above each bank.
+                carOpaque.cylinder(pin - axis * 0.020f, pin + axis * 0.030f, bore * 0.46f, bore * 0.46f, 14, pistonColor);
+                carOpaque.cylinder(crankPin, pin, 0.011f, 0.011f, 9, alloy);
+                carOpaque.cylinder(crankPin - V3{0.012f, 0, 0}, crankPin + V3{0.012f, 0, 0}, 0.020f, 0.020f, 12, steel);
                 const V3 camBase = base + axis * 0.275f;
                 for (int cam = -1; cam <= 1; cam += 2) {
                     const auto& timing = cam < 0 ? info.intake : info.exhaust;
                     const double offsetAngle = cam < 0 ? camIntake : camExhaust;
                     const V3 camLine = camBase + side * (static_cast<float>(cam) * bore * 0.25f);
-                    if (i == 0 || (i > 0 && info.phase[i] == info.phase[i])) {
-                        // Draw one short shaft segment per cylinder, rotated by cam phase.
-                        const float camPhase = static_cast<float>(0.5 * (engineAngle - offsetAngle
-                            - (timing.open + timing.close) * 0.5 * degrees));
-                        const V3 lobeOffset = axis * (0.006f * std::cos(camPhase)) + side * (0.006f * std::sin(camPhase));
-                        carOpaque.cylinder(camLine - V3{0.044f, 0, 0} + lobeOffset,
-                                           camLine + V3{0.044f, 0, 0} + lobeOffset, 0.011f, 0.011f, 8, bronze);
-                        carOpaque.cylinder(camLine - V3{0.048f, 0, 0}, camLine + V3{0.048f, 0, 0}, 0.007f, 0.007f, 6, steel);
-                    }
-                    // Valves (2 per cam side, 4 per cylinder) moved by the real valve-lift profile.
+                    const float camPhase = static_cast<float>(0.5 * (engineAngle - offsetAngle
+                        - (timing.open + timing.close) * 0.5 * degrees));
+                    const V3 lobeOffset = axis * (0.006f * std::cos(camPhase)) + side * (0.006f * std::sin(camPhase));
+                    carOpaque.cylinder(camLine - V3{0.044f, 0, 0} + lobeOffset,
+                                       camLine + V3{0.044f, 0, 0} + lobeOffset, 0.011f, 0.011f, 10, bronze);
                     const double localValve = local - offsetAngle;
                     const double t = ((localValve - timing.open * degrees) / ((timing.close - timing.open) * degrees));
-                    double wrapped = t - std::floor(t);
+                    const double wrapped = t - std::floor(t);
                     const double lift = (t >= 0 && t < 1) ? timing.lift * std::max(0.0, std::pow(std::sin(pi * wrapped), 2)) : 0.0;
                     for (int v = 0; v < 2; ++v) {
                         const float sideSign = v == 0 ? -1.0f : 1.0f;
@@ -1403,68 +1926,39 @@ private:
                     }
                 }
             }
-            // Engine bank blocks as translucent silhouettes.
-            for (float sideSign : {-1.0f, 1.0f}) {
-                const float rot = sideSign * 0.5f * static_cast<float>(info.bankAngle * degrees);
-                const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
-                const V3 bankCenter = engineOrigin + axis * 0.15f;
-                carTransparent.box({bankCenter.x, bankCenter.y, bankCenter.z}, {0.185f, 0.070f, 0.115f},
-                                   rgba(0.28f, 0.31f, 0.35f, 0.24f), M4::rotX(rot));
-                carTransparent.box({bankCenter.x, bankCenter.y + axis.y * 0.09f, bankCenter.z + axis.z * 0.09f},
-                                   {0.195f, 0.080f, 0.028f}, rgba(0.40f, 0.44f, 0.48f, 0.26f), M4::rotX(rot));
-            }
-            // Intake plenum in the valley and exhaust runners.
-            carOpaque.box({engineOrigin.x, 0.0f, 0.115f}, {0.16f, 0.12f, 0.035f}, rgba(0.24f, 0.26f, 0.29f));
-            for (float sideSign : {-1.0f, 1.0f}) {
-                carOpaque.cylinder({engineOrigin.x - 0.16f, sideSign * 0.22f, -0.02f},
-                                   {engineOrigin.x - 0.26f, sideSign * 0.30f, -0.15f}, 0.022f, 0.022f, 8, bronze);
-                carOpaque.cylinder({engineOrigin.x - 0.26f, sideSign * 0.30f, -0.15f},
-                                   {-1.95f, sideSign * 0.27f, -0.19f}, 0.024f, 0.026f, 8, bronze);
-            }
-        }
-        // --- Driveline: gearbox, propshaft, differentials, halfshafts ---
-        {
-            const Color casing = rgba(0.30f, 0.33f, 0.37f, 0.22f);
-            const Color gearMetal = rgba(0.65f, 0.68f, 0.72f);
-            const Color shaftMetal = rgba(0.42f, 0.45f, 0.49f);
-            const Color red = rgba(0.82f, 0.18f, 0.12f);
-            // Transaxle casing behind the engine and gear set.
-            carTransparent.box({-1.00f, 0.0f, -0.08f}, {0.13f, 0.21f, 0.20f}, casing);
+            // Flywheel and clutch disc between engine and transaxle.
+            carOpaque.cylinder({-0.91f, 0.0f, -0.08f}, {-0.875f, 0.0f, -0.08f}, 0.115f, 0.115f, 24, steel);
+            carOpaque.box({-0.89f, 0.0f, -0.08f}, {0.018f, 0.10f, 0.020f}, dark, crankRot);
+
+            // Meshing transaxle gears; teeth orbit the gear axis so rotation reads clearly.
             const double ratio = std::abs(frame.totalRatio) > 1e-3 ? std::abs(frame.totalRatio) : 1.0;
-            const double inputGearAngle = engineAngle * 0.8;
-            const double outputGearAngle = engineAngle / std::max(1.0, ratio);
-            // Two meshing gears on parallel shafts, visible in cutaway.
             auto drawGear = [&](float x, float radius, double angle) {
-                carOpaque.cylinder({x - 0.025f, 0.0f, -0.08f + radius * 0.0f}, {x + 0.025f, 0.0f, -0.08f},
-                                   radius, radius, 20, gearMetal);
+                carOpaque.cylinder({x - 0.025f, 0.0f, -0.08f}, {x + 0.025f, 0.0f, -0.08f},
+                                   radius, radius, 20, shaftMetal);
                 const M4 rot = M4::rotX(static_cast<float>(angle));
-                for (int tooth = 0; tooth < 14; ++tooth) {
-                    const float a = 6.2831853f * tooth / 14.0f;
-                    const V3 offset{0.0f, std::cos(a) * radius, std::sin(a) * radius};
-                    carOpaque.box(offset + V3{x, 0.0f, -0.08f}, {0.022f, 0.014f, 0.018f}, gearMetal, rot);
+                for (int tooth = 0; tooth < 10; ++tooth) {
+                    const float a = 6.2831853f * tooth / 10.0f;
+                    const V3 local{0.0f, std::cos(a) * radius, std::sin(a) * radius};
+                    const V3 offset = transformVector(rot, local);
+                    carOpaque.box(offset + V3{x, 0.0f, -0.08f}, {0.022f, 0.014f, 0.018f}, dark, rot);
                 }
                 carOpaque.box({x, 0.0f, -0.08f}, {0.032f, 0.020f, radius * 0.72f}, red, rot);
             };
-            drawGear(-0.955f, 0.085f, inputGearAngle);
-            drawGear(-1.05f, 0.060f, outputGearAngle);
-            // Rear differential housing and halfshafts to rear wheels.
-            const V3 rearDiff{-1.14f, 0.0f, -0.12f};
-            carOpaque.cylinder(rearDiff + V3{0, -0.11f, 0}, rearDiff + V3{0, 0.11f, 0}, 0.105f, 0.105f, 16, shaftMetal);
-            carOpaque.box(rearDiff, {0.13f, 0.085f, 0.11f}, casing);
-            // Front differential and propshaft.
+            drawGear(-0.955f, 0.085f, engineAngle * 0.8);
+            drawGear(-1.05f, 0.060f, engineAngle / std::max(1.0, ratio));
+
+            // Propshaft and halfshaft rotating markers (shaft bodies are static).
             const V3 frontDiff{static_cast<float>(cfg.cgToFront), 0.0f, -0.19f};
-            carOpaque.cylinder(frontDiff + V3{0, -0.09f, 0}, frontDiff + V3{0, 0.09f, 0}, 0.085f, 0.085f, 14, shaftMetal);
-            carOpaque.box(frontDiff, {0.10f, 0.07f, 0.09f}, casing);
             const V3 propA{-0.88f, 0.0f, -0.16f}, propB{frontDiff.x - 0.09f, 0.0f, -0.19f};
-            carOpaque.cylinder(propA, propB, 0.026f, 0.026f, 10, shaftMetal);
             const M4 propRot = M4::rotX(static_cast<float>(engineAngle / std::max(1.0, ratio)));
-            const V3 propMid = (propA + propB) * 0.5f;
-            carOpaque.box(propMid, {length(propB - propA) * 0.45f, 0.032f, 0.010f}, red, propRot);
+            carOpaque.box((propA + propB) * 0.5f, {length(propB - propA) * 0.43f, 0.032f, 0.010f}, red, propRot);
+            const V3 rearDiff{-1.14f, 0.0f, -0.12f};
             auto drawHalfshaft = [&](V3 hub, V3 diffSide, float wheelAngle) {
-                carOpaque.cylinder(diffSide, hub, 0.024f, 0.024f, 8, shaftMetal);
+                carOpaque.cylinder(diffSide, hub, 0.024f, 0.024f, 10, shaftMetal);
+                carOpaque.sphere(diffSide, 0.045f, cvBoot, 10, 5);
+                carOpaque.sphere(hub, 0.043f, cvBoot, 10, 5);
                 const V3 mid = (diffSide + hub) * 0.5f;
-                const M4 rot = M4::rotY(wheelAngle);
-                carOpaque.box(mid, {length(hub - diffSide) * 0.42f, 0.031f, 0.009f}, red, rot);
+                carOpaque.box(mid, {length(hub - diffSide) * 0.42f, 0.031f, 0.010f}, red, M4::rotY(wheelAngle));
             };
             for (int i = 2; i < 4; ++i) {
                 const auto index = static_cast<std::size_t>(i);
@@ -1481,156 +1975,123 @@ private:
                               static_cast<float>(visualWheelAngle_[index]));
             }
         }
-        // --- Suspension arms, dampers, springs and steering links (car local) ---
+        // --- Moving suspension arms, springs, dampers and steering links ---
         {
-            const Color armColor = rgba(0.22f, 0.24f, 0.27f);
-            const Color springColor = rgba(0.92f, 0.66f, 0.10f);
-            const Color damperColor = rgba(0.42f, 0.45f, 0.49f);
+            const Color armColor = material(0.15f, 0.17f, 0.20f, 0.38f, 0.72f);
+            const Color springColor = material(0.86f, 0.52f, 0.035f, 0.32f, 0.55f);
+            const Color damperColor = material(0.40f, 0.44f, 0.49f, 0.25f, 0.92f);
+            const Color jointColor = material(0.50f, 0.36f, 0.14f, 0.32f, 0.88f);
             for (int i = 0; i < 4; ++i) {
                 const auto index = static_cast<std::size_t>(i);
                 const double side = (i == frontLeft || i == rearLeft) ? 1.0 : -1.0;
                 const V3 hub = toV3(wheelLocal[index]);
                 const V3 lowerOuter = hub + V3{0, static_cast<float>(-side) * 0.12f, -0.10f};
                 const V3 upperOuter = hub + V3{0, static_cast<float>(-side) * 0.10f, 0.10f};
-                const float innerY = static_cast<float>(side) * 0.30f;
-                const V3 lowerFront{hub.x + 0.20f, innerY, -0.25f};
-                const V3 lowerRear{hub.x - 0.20f, innerY, -0.25f};
-                const V3 upperFront{hub.x + 0.16f, innerY, 0.02f};
-                const V3 upperRear{hub.x - 0.16f, innerY, 0.02f};
-                carOpaque.cylinder(lowerFront, lowerOuter, 0.018f, 0.018f, 6, armColor);
-                carOpaque.cylinder(lowerRear, lowerOuter, 0.018f, 0.018f, 6, armColor);
-                carOpaque.cylinder(upperFront, upperOuter, 0.016f, 0.016f, 6, armColor);
-                carOpaque.cylinder(upperRear, upperOuter, 0.016f, 0.016f, 6, armColor);
-                // Upright between ball joints and hub.
-                carOpaque.cylinder(lowerOuter, upperOuter, 0.022f, 0.022f, 6, damperColor);
-                // Coilover from lower arm to chassis top mount.
+                const float innerY = static_cast<float>(side) * 0.52f;
+                const V3 lowerFront{hub.x + 0.20f, innerY, -0.255f};
+                const V3 lowerRear{hub.x - 0.20f, innerY, -0.255f};
+                const V3 upperFront{hub.x + 0.16f, innerY, -0.07f};
+                const V3 upperRear{hub.x - 0.16f, innerY, -0.07f};
+                carOpaque.cylinder(lowerFront, lowerOuter, 0.018f, 0.018f, 9, armColor);
+                carOpaque.cylinder(lowerRear, lowerOuter, 0.018f, 0.018f, 9, armColor);
+                carOpaque.cylinder(upperFront, upperOuter, 0.016f, 0.016f, 9, armColor);
+                carOpaque.cylinder(upperRear, upperOuter, 0.016f, 0.016f, 9, armColor);
+                for (V3 joint : {lowerFront, lowerRear, upperFront, upperRear})
+                    carOpaque.sphere(joint, 0.024f, jointColor, 8, 5);
+                carOpaque.cylinder(lowerOuter, upperOuter, 0.023f, 0.023f, 9, damperColor);
+                carOpaque.sphere(lowerOuter, 0.030f, jointColor, 10, 5);
+                carOpaque.sphere(upperOuter, 0.028f, jointColor, 10, 5);
                 const V3 lowerMount = lowerOuter + V3{0, static_cast<float>(side) * 0.10f, 0.025f};
-                const V3 topMount{hub.x, static_cast<float>(side) * 0.62f, -0.02f};
-                carOpaque.cylinder(lowerMount, topMount, 0.026f, 0.026f, 8, damperColor);
-                carOpaque.helix(lowerMount, topMount, 0.046f, 6.0f, springColor, 0.008f, 46);
+                const V3 topMount{hub.x, static_cast<float>(side) * 0.60f, -0.035f};
+                carOpaque.cylinder(lowerMount, topMount, 0.025f, 0.025f, 10, damperColor);
+                carOpaque.cylinder(lowerMount + (topMount - lowerMount) * 0.35f, topMount, 0.010f, 0.010f, 8, jointColor);
+                carOpaque.helix(lowerMount, topMount, 0.047f, 6.0f, springColor, 0.009f, 44);
                 if (i < 2) {
                     const V3 rack{hub.x + 0.10f, static_cast<float>(side) * 0.34f, -0.20f};
-                    carOpaque.cylinder(rack, lowerOuter + V3{0.06f, 0, 0.04f}, 0.015f, 0.015f, 6, armColor);
+                    carOpaque.cylinder(rack, lowerOuter + V3{0.06f, 0, 0.04f}, 0.015f, 0.015f, 8, armColor);
                 }
             }
         }
-        // --- Wheels (world coordinates) ---
-        {
-            const Color tire = rgba(0.045f, 0.047f, 0.052f);
-            const Color rim = rgba(0.64f, 0.68f, 0.72f);
-            const Color rimDark = rgba(0.18f, 0.20f, 0.23f);
-            const Color disc = rgba(0.58f, 0.61f, 0.64f);
-            const Color caliper = rgba(0.82f, 0.16f, 0.10f);
-            for (int i = 0; i < 4; ++i) {
-                const auto index = static_cast<std::size_t>(i);
-                const V3 center = toV3(wheelCenterWorld[index]);
-                const float yaw = static_cast<float>(vehicle.yaw);
-                const float steer = i < 2 ? static_cast<float>(vehicle.steerAngle) : 0.0f;
-                const float camber = static_cast<float>(vehicle.camber[index]);
-                const M4 upright = M4::translation(center) * M4::rotZ(yaw + steer) * M4::rotX(camber);
-                const M4 spin = M4::rotY(static_cast<float>(visualWheelAngle_[index]));
-                const M4 wheelTransform = upright * spin;
-                const float radius = static_cast<float>(cfg.tire.radius);
-                const float width = 0.27f;
-                // Save/apply transform for wheel meshes.
-                const M4 saved = worldOpaque.model;
-                const bool savedIdentity = worldOpaque.identityModel;
-                worldOpaque.setModel(wheelTransform);
-                worldOpaque.cylinder({0, -width * 0.5f, 0}, {0, width * 0.5f, 0}, radius, radius, 24, tire);
-                // Tread grooves as dark rings / sidewall detail.
-                worldOpaque.cylinder({0, -width * 0.52f, 0}, {0, -width * 0.5f, 0}, radius * 0.98f, radius * 0.98f, 24, rgba(0.025f, 0.027f, 0.03f));
-                worldOpaque.cylinder({0, width * 0.5f, 0}, {0, width * 0.52f, 0}, radius * 0.98f, radius * 0.98f, 24, rgba(0.025f, 0.027f, 0.03f));
-                // Rim barrel and spokes.
-                worldOpaque.cylinder({0, -width * 0.43f, 0}, {0, width * 0.43f, 0}, radius * 0.64f, radius * 0.64f, 22, rimDark, false);
-                worldOpaque.cylinder({0, width * 0.40f, 0}, {0, width * 0.46f, 0}, radius * 0.66f, radius * 0.66f, 22, rim);
-                for (int spoke = 0; spoke < 5; ++spoke) {
-                    const float a = 6.2831853f * spoke / 5.0f;
-                    const M4 spokeAlign = M4::rotY(a);
-                    worldOpaque.box({0.0f, width * 0.44f, 0.0f}, {0.022f, 0.012f, radius * 0.64f}, rim, M4::rotY(a));
-                }
-                worldOpaque.cylinder({0, width * 0.42f, 0}, {0, width * 0.48f, 0}, radius * 0.18f, radius * 0.18f, 12, rim);
-                // Brake disc spins with the wheel; caliper is fixed to the upright.
-                worldOpaque.cylinder({0, -0.025f, 0}, {0, 0.015f, 0}, radius * 0.56f, radius * 0.56f, 20, disc);
-                worldOpaque.setModel(upright);
-                worldOpaque.box({0.0f, 0.0f, radius * 0.55f}, {0.07f, 0.09f, 0.055f}, caliper);
-                worldOpaque.model = saved;
-                worldOpaque.identityModel = savedIdentity;
-            }
-        }
+        (void)carTransparent;
     }
 
     void drawHud(const FrameState& frame, const CameraSettings& camera, Builder& b) {
         const float width = static_cast<float>(width_);
         const float height = static_cast<float>(height_);
-        const float sidebar = 336.0f;
+        const float sidebar = 342.0f;
         const float sx = width - sidebar;
-        const float s = 2.0f; // pixel scale for 5x7 font
-        const Color panel{0.045f, 0.06f, 0.075f, 0.86f};
-        const Color white{0.90f, 0.95f, 0.98f, 1.0f};
-        const Color muted{0.55f, 0.64f, 0.72f, 1.0f};
+        const float s = 1.90f; // HUD font scale
+        const float hudSmall = 1.50f;
+        const Color panel{0.035f, 0.048f, 0.062f, 0.88f};
+        const Color white{0.91f, 0.95f, 0.98f, 1.0f};
+        const Color muted{0.58f, 0.66f, 0.73f, 1.0f};
         const Color accent{0.34f, 0.88f, 0.80f, 1.0f};
         const Color amber{0.97f, 0.67f, 0.36f, 1.0f};
         const Color blue{0.43f, 0.67f, 0.96f, 1.0f};
-        const Color barBack{0.16f, 0.22f, 0.28f, 1.0f};
+        const Color barBack{0.13f, 0.18f, 0.23f, 1.0f};
         addRect(b, sx, 0, sidebar, height, panel);
         addRect(b, sx, 0, 2, height, rgba(0.22f, 0.31f, 0.38f, 1.0f));
-        float y = 22.0f;
+        float y = 18.0f;
         auto line = [&](const std::string& label, const std::string& value, Color valueColor) {
-            addText(b, sx + 18, y, s, label, muted);
-            if (!value.empty()) addText(b, sx + sidebar - 18 - textWidth(value, s), y, s, value, valueColor);
-            y += 22.0f;
+            addText(b, fontInfo_, sx + 18, y, s, label, muted);
+            if (!value.empty()) addText(b, fontInfo_, sx + sidebar - 18 - textWidth(fontInfo_, value, s), y, s, value, valueColor);
+            y += 23.0f;
         };
         auto heading = [&](const std::string& text, Color color) {
-            addText(b, sx + 18, y, 2.5f, text, color);
-            y += 30.0f;
+            addText(b, fontInfo_, sx + 18, y, 2.25f, text, color);
+            y += 28.0f;
         };
-        addText(b, sx + 18, y, 3.0f, "KINETRA DRIVE", white);
+        addText(b, fontInfo_, sx + 18, y, 2.8f, "KINETRA DRIVE", white);
         y += 34.0f;
-        addText(b, sx + 18, y, 2.0f, "3D 14-DOF / AWD V8", accent);
+        addText(b, fontInfo_, sx + 18, y, 1.75f, "DRIVELINE VIEW  /  14-DOF AWD V8", accent);
         y += 34.0f;
         // Speed and gear.
-        addText(b, sx + 18, y - 4, 5.0f, fixed(frame.telemetry.speedKmh, 1), white);
-        addText(b, sx + sidebar - 82, y + 18, 2.0f, "KM/H", muted);
-        y += 48.0f;
+        addText(b, fontInfo_, sx + 18, y - 4, 4.8f, fixed(frame.telemetry.speedKmh, 1), white);
+        addText(b, fontInfo_, sx + sidebar - 74, y + 18, 1.75f, "KM/H", muted);
+        y += 50.0f;
         line("GEAR", frame.gear > 0 ? std::to_string(frame.gear)
              : frame.gear == 0 ? std::string("N") : std::string("R"), accent);
         line("RPM", fixed(frame.telemetry.rpm), white);
         addRect(b, sx + 18, y, sidebar - 36, 8, barBack);
         addRect(b, sx + 18, y, (sidebar - 36) * std::clamp(static_cast<float>(frame.telemetry.rpm / 8500.0), 0.0f, 1.0f), 8,
                 frame.telemetry.rpm > 7200 ? amber : accent);
-        y += 20.0f;
+        y += 22.0f;
         auto bar = [&](const std::string& label, double value, Color color) {
-            addText(b, sx + 18, y, s, label, muted);
-            addRect(b, sx + 112, y + 3, sidebar - 132, 9, barBack);
-            addRect(b, sx + 112, y + 3, (sidebar - 132) * std::clamp(static_cast<float>(value), 0.0f, 1.0f), 9, color);
-            y += 22.0f;
+            addText(b, fontInfo_, sx + 18, y, s, label, muted);
+            addRect(b, sx + 108, y + 5, sidebar - 126, 9, barBack);
+            addRect(b, sx + 108, y + 5, (sidebar - 126) * std::clamp(static_cast<float>(value), 0.0f, 1.0f), 9, color);
+            y += 23.0f;
         };
         bar("THR", frame.telemetry.throttle, accent);
         bar("BRK", frame.telemetry.brake, amber);
         bar("CLU", frame.telemetry.clutch, blue);
         // Steer centered bar.
-        addText(b, sx + 18, y, s, "STEER", muted);
-        const float center = sx + 112 + (sidebar - 132) * 0.5f;
-        addRect(b, sx + 112, y + 3, sidebar - 132, 9, barBack);
-        const float steerW = (sidebar - 132) * 0.5f * std::clamp(static_cast<float>(frame.telemetry.steer), -1.0f, 1.0f);
-        addRect(b, std::min(center, center + steerW), y + 3, std::abs(steerW) + 2.0f, 9, blue);
-        y += 32.0f;
+        addText(b, fontInfo_, sx + 18, y, s, "STEER", muted);
+        const float center = sx + 108 + (sidebar - 126) * 0.5f;
+        addRect(b, sx + 108, y + 5, sidebar - 126, 9, barBack);
+        const float steerW = -(sidebar - 126) * 0.5f * std::clamp(static_cast<float>(frame.telemetry.steer), -1.0f, 1.0f);
+        addRect(b, std::min(center, center + steerW), y + 5, std::abs(steerW) + 2.0f, 9, blue);
+        y += 34.0f;
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
-        y += 12.0f;
+        y += 10.0f;
         line("LAP", std::to_string(frame.telemetry.laps), white);
         line("CURRENT", fixed(frame.telemetry.lapTime, 2) + " S", white);
         line("BEST", frame.telemetry.bestLapTime > 0 ? fixed(frame.telemetry.bestLapTime, 2) + " S" : "--", accent);
         line("LAST", frame.telemetry.lastLapTime > 0 ? fixed(frame.telemetry.lastLapTime, 2) + " S" : "--", white);
-        y += 4.0f;
+        y += 2.0f;
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
-        y += 12.0f;
-        addText(b, sx + 18, y, s, frame.telemetry.offTrack ? "OFF TRACK - LOW GRIP" : "TRACK LIMITS OK",
+        y += 10.0f;
+        addText(b, fontInfo_, sx + 18, y, s, frame.telemetry.offTrack ? "OFF TRACK - LOW GRIP" : "TRACK LIMITS OK",
                 frame.telemetry.offTrack ? amber : accent);
-        y += 22.0f;
-        if (frame.telemetry.wrongWay) { addText(b, sx + 18, y, s, "WRONG WAY", amber); y += 22.0f; }
-        if (frame.telemetry.stalled) { addText(b, sx + 18, y, s, "STALLED - PRESS R", amber); y += 22.0f; }
-        else if (!frame.telemetry.engineRunning) { addText(b, sx + 18, y, s, "STARTING ENGINE", muted); y += 22.0f; }
-        else { addText(b, sx + 18, y, s, "ENGINE RUNNING", accent); y += 22.0f; }
+        y += 23.0f;
+        if (frame.telemetry.wrongWay) { addText(b, fontInfo_, sx + 18, y, s, "WRONG WAY", amber); y += 23.0f; }
+        if (frame.telemetry.stalled) { addText(b, fontInfo_, sx + 18, y, s, "STALLED - PRESS R", amber); y += 23.0f; }
+        else if (!frame.telemetry.engineRunning) { addText(b, fontInfo_, sx + 18, y, s, "STARTING ENGINE", muted); y += 23.0f; }
+        else { addText(b, fontInfo_, sx + 18, y, s, "ENGINE RUNNING", accent); y += 23.0f; }
+        // Driver-aid status line.
+        if (frame.telemetry.autoHolding) { addText(b, fontInfo_, sx + 18, y, s, "AUTO HOLD", accent); y += 23.0f; }
+        else if (frame.telemetry.stabilityActive) { addText(b, fontInfo_, sx + 18, y, s, "STABILITY ASSIST ACTIVE", blue); y += 23.0f; }
+        else if (frame.telemetry.barrierContact) { addText(b, fontInfo_, sx + 18, y, s, "BARRIER CONTACT", amber); y += 23.0f; }
         // Physics debug panel: body attitude and per-wheel loads/suspension.
         heading("PHYSICS", muted);
         line("ROLL/PITCH", fixed(frame.vehicle.roll / degrees, 1) + " / " + fixed(frame.vehicle.pitch / degrees, 1) + " DEG", white);
@@ -1644,47 +2105,62 @@ private:
         const double frontDrive = frame.driveline.wheelTorque[0] + frame.driveline.wheelTorque[1];
         const double rearDrive = frame.driveline.wheelTorque[2] + frame.driveline.wheelTorque[3];
         line("DRIVE F/R", fixed(frontDrive, 0) + " / " + fixed(rearDrive, 0) + " NM", white);
-        static const char* cameras[] = {"CHASE", "HOOD", "ORBIT", "ENGINE"};
-        line("CAMERA", std::string(cameras[std::clamp(camera.mode, 0, 3)])
-                 + ((camera.cutaway || camera.mode == 3) ? " CUTAWAY" : ""), white);
+        static const char* cameras[] = {"CHASE", "FRONT", "ORBIT", "ENGINE"};
+        line("CAMERA", cameras[std::clamp(camera.mode, 0, 3)], white);
         // Controls guide.
-        y = std::max(y, 560.0f);
+        y = std::max(y + 4.0f, height - 212.0f);
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
-        y += 12.0f;
-        addText(b, sx + 18, y, 1.75f, "W/S THR/BRK  A/D STEER", muted); y += 19.0f;
-        addText(b, sx + 18, y, 1.75f, "E/Q SHIFT  SPACE HANDBRAKE", muted); y += 19.0f;
-        addText(b, sx + 18, y, 1.75f, "1-4 CAMERA  C CUTAWAY", muted); y += 19.0f;
-        addText(b, sx + 18, y, 1.75f, "R RESET  ESC QUIT  WHEEL ZOOM", muted);
+        y += 10.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S THROTTLE / BRAKE  A/D STEER", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "E/Q SHIFT  SPACE HANDBRAKE", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "1-4 CAMERA  3+DRAG ORBIT", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "WHEEL ZOOM  R RESET  ESC QUIT", muted);
         // Bottom status.
-        const float bottom = height - 76.0f;
-        addText(b, sx + 18, bottom, 1.75f, "FPS " + fixed(frame.fps, 0) + "  PHYS " + fixed(frame.throughput, 2) + "X", muted);
+        const float bottom = height - 88.0f;
+        addText(b, fontInfo_, sx + 18, bottom, hudSmall,
+                "FPS " + fixed(frame.fps, 0) + "  LOW " + fixed(frame.frameMsP99 > 1e-6 ? 1000.0 / frame.frameMsP99 : 0.0, 0)
+                + "  PHYS " + fixed(frame.throughput, 2) + "X", muted);
+        addText(b, fontInfo_, sx + 18, bottom + 19.0f, hudSmall,
+                "FRAME " + fixed(frame.frameMsAvg, 1) + " MS  P99 " + fixed(frame.frameMsP99, 1) + " MS", muted);
         if (frame.audioLatencyMs >= 0)
-            addText(b, sx + 18, bottom + 20.0f, 1.75f,
+            addText(b, fontInfo_, sx + 18, bottom + 38.0f, hudSmall,
                     "AUDIO " + fixed(frame.audioLatencyMs, 0) + " MS  " + std::to_string(frame.audioUnderruns) + " STARVED", muted);
         else
-            addText(b, sx + 18, bottom + 20.0f, 1.75f, "AUDIO DEVICE UNAVAILABLE", muted);
-        addText(b, sx + 18, bottom + 40.0f, 1.75f, "OPENGL 3D  " + fixed(static_cast<double>(width_), 0) + "X" + fixed(static_cast<double>(height_), 0), muted);
+            addText(b, fontInfo_, sx + 18, bottom + 38.0f, hudSmall, "AUDIO DEVICE UNAVAILABLE", muted);
+        addText(b, fontInfo_, sx + 18, bottom + 57.0f, hudSmall,
+                "OPENGL 3D  " + fixed(static_cast<double>(width_), 0) + "X" + fixed(static_cast<double>(height_), 0), muted);
         if (!frame.error.empty())
-            addText(b, sx + 18, height - 110.0f, 1.75f, frame.error, amber);
+            addText(b, fontInfo_, sx + 18, height - 110.0f, hudSmall, frame.error, amber);
     }
 
     HWND window_{};
     HDC dc_{};
     HGLRC context_{};
     std::unique_ptr<GL3> gl_;
-    GLuint program_{}, skyProgram_{};
-    GLint uModel_{}, uMVP_{}, uEye_{}, uLight_{}, uFogColor_{}, uFogDensity_{}, uAlpha_{}, uUnlit_{};
-    GLint skyHorizon_{}, skyZenith_{};
+    GLuint program_{}, skyProgram_{}, depthProgram_{};
+    GLint uModel_{}, uMVP_{}, uLightVP_{}, uEye_{}, uLight_{}, uFogColor_{}, uFogDensity_{};
+    GLint uAlpha_{}, uUnlit_{}, uTextMode_{}, uUseShadow_{}, uShadowMap_{}, uFont_{};
+    GLint skyHorizon_{}, skyZenith_{}, depthMVP_{};
     GLuint staticVao_{}, staticVbo_{}, dynamicVao_{}, dynamicVbo_{}, skyVao_{};
-    GLuint bodyVao_{}, bodyVbo_{};
-    GLsizei bodyCount_{};
-    MeshInfo staticMesh_, bodyMesh_;
+    MeshInfo staticMesh_;
+    GLuint carStaticVao_{}, carStaticVbo_{}, carStaticTransVao_{}, carStaticTransVbo_{};
+    GLuint wheelVao_{}, wheelVbo_{}, caliperVao_{}, caliperVbo_{};
+    MeshInfo carStaticMesh_, carStaticTransMesh_, wheelMesh_, caliperMesh_;
+    bool carStaticBuilt_{};
+    std::array<M4, 4> frameUprightTransforms_{}, frameWheelTransforms_{};
+    FontAtlasInfo fontInfo_;
+    GLuint fontTexture_{};
+    GLuint shadowFbo_{}, shadowTex_{};
+    GLuint sceneFbo_{}, sceneColor_{}, sceneDepth_{};
+    int sceneCachedW_{}, sceneCachedH_{}, sceneTargetW_{}, sceneTargetH_{};
+    const float ssaaScale_{1.5f};
     int width_{1440}, height_{900};
-    const V3 skyHorizonColor_{0.62f, 0.76f, 0.88f};
-    const V3 skyZenithColor_{0.16f, 0.36f, 0.68f};
+    const V3 skyHorizonColor_{0.66f, 0.77f, 0.88f};
+    const V3 skyZenithColor_{0.10f, 0.27f, 0.54f};
     std::unique_ptr<Track> track_;
     VehicleConfig config_;
     std::string driver_;
+    bool vsync_{};
     std::array<double, 4> visualWheelAngle_{};
     bool cameraInitialized_{};
     V3 smoothedEye_{}, smoothedTarget_{};
@@ -1698,7 +2174,6 @@ class DriveApplication {
 public:
     explicit DriveApplication(Options options) : options_(std::move(options)) {
         camera_.mode = options_.camera;
-        camera_.cutaway = options_.cutaway || options_.camera == 3;
     }
 
     int run(HINSTANCE instance, int show) {
@@ -1763,11 +2238,11 @@ public:
             if (!finished_) {
                 tick();
                 if (finished_ && !IsWindow(window_)) break;
+                nextFrame += std::chrono::microseconds(16667);
+                const auto now = Clock::now();
+                if (now - nextFrame > std::chrono::milliseconds(60)) nextFrame = now;
+                if (now < nextFrame) std::this_thread::sleep_until(nextFrame);
             }
-            nextFrame += std::chrono::microseconds(16667);
-            const auto now = Clock::now();
-            if (now - nextFrame > std::chrono::milliseconds(80)) nextFrame = now;
-            if (now < nextFrame) std::this_thread::sleep_until(nextFrame);
         }
         timeEndPeriod(1);
         return exitCode;
@@ -1804,6 +2279,7 @@ public:
             return 0;
         case WM_KILLFOCUS:
             for (auto& key : keys_) key = false;
+            keyboardSteer_ = 0.0;
             syncInput();
             return 0;
         case WM_LBUTTONDOWN:
@@ -1878,15 +2354,8 @@ private:
             if (key == 'E' || key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) input_->shiftUp = true;
             if (key == 'Q' || key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL) input_->shiftDown = true;
             if (key == 'R') input_->reset = true;
-            if (key == 'C') camera_.cutaway = !camera_.cutaway;
-            if (key == 'V') {
-                camera_.mode = (camera_.mode + 1) % 4;
-                if (camera_.mode == 3) camera_.cutaway = true;
-            }
-            if (key >= '1' && key <= '4') {
-                camera_.mode = key - '1';
-                if (camera_.mode == 3) camera_.cutaway = true;
-            }
+            if (key == 'V') camera_.mode = (camera_.mode + 1) % 4;
+            if (key >= '1' && key <= '4') camera_.mode = key - '1';
             if (key == VK_ESCAPE) PostMessageW(window_, WM_CLOSE, 0, 0);
         }
         syncInput();
@@ -1944,12 +2413,11 @@ private:
         pollGamepad();
         const double keyThrottle = keyPressed({'W', VK_UP}) ? 1.0 : 0.0;
         const double keyBrake = keyPressed({'S', VK_DOWN}) ? 1.0 : 0.0;
-        const double keySteer = (keyPressed({'A', VK_LEFT}) ? -1.0 : 0.0) + (keyPressed({'D', VK_RIGHT}) ? 1.0 : 0.0);
         const double keyHandbrake = keyPressed({VK_SPACE}) ? 1.0 : 0.0;
         std::lock_guard lock(input_->mutex);
         input_->throttle = std::max(keyThrottle, static_cast<double>(gamepad_.throttle));
         input_->brake = std::max(keyBrake, static_cast<double>(gamepad_.brake));
-        input_->steer = std::clamp(keySteer + static_cast<double>(gamepad_.steer), -1.0, 1.0);
+        input_->steer = std::clamp(keyboardSteer_ + static_cast<double>(gamepad_.steer), -1.0, 1.0);
         input_->handbrake = std::max(keyHandbrake, static_cast<double>(gamepad_.handbrake));
     }
 
@@ -1958,7 +2426,32 @@ private:
         const auto now = Clock::now();
         const double realDt = std::chrono::duration<double>(now - lastTick_).count();
         lastTick_ = now;
-        fpsAvg_ = fpsAvg_ * 0.92 + (realDt > 1e-6 ? 1.0 / realDt : 0.0) * 0.08;
+        // Keyboard steering is ramped: a tap makes a small correction, holding
+        // the key builds smoothly up to the grip-limited steering request.
+        const double keyTarget = (keyPressed({'A', VK_LEFT}) ? 1.0 : 0.0)
+                               - (keyPressed({'D', VK_RIGHT}) ? 1.0 : 0.0);
+        {
+            const double dt = std::clamp(realDt, 0.0, 0.05);
+            const double rate = keyTarget != 0.0 ? (1.0 / 0.40) : (1.0 / 0.22);
+            keyboardSteer_ += std::clamp(keyTarget - keyboardSteer_, -rate * dt, rate * dt);
+        }
+        frameTimes_[frameTimeIndex_] = realDt;
+        frameTimeIndex_ = (frameTimeIndex_ + 1) % frameTimes_.size();
+        frameTimeCount_ = std::min(frameTimeCount_ + 1, static_cast<int>(frameTimes_.size()));
+        {
+            std::array<double, 240> sorted = frameTimes_;
+            std::sort(sorted.begin(), sorted.begin() + frameTimeCount_);
+            double sum = 0.0;
+            for (int i = 0; i < frameTimeCount_; ++i) sum += sorted[static_cast<std::size_t>(i)];
+            const double average = sum / std::max(1, frameTimeCount_);
+            const int p99Index = std::min(frameTimeCount_ - 1,
+                std::max(0, static_cast<int>(0.99 * static_cast<double>(frameTimeCount_ - 1))));
+            fpsAvg_ = average > 1e-9 ? 1.0 / average : 0.0;
+            frame_.fps = fpsAvg_;
+            frame_.frameMsAvg = average * 1000.0;
+            frame_.frameMsMax = sorted[static_cast<std::size_t>(frameTimeCount_ - 1)] * 1000.0;
+            frame_.frameMsP99 = sorted[static_cast<std::size_t>(p99Index)] * 1000.0;
+        }
         syncInput();
         if (options_.seconds > 0 && !finished_) {
             const double elapsed = std::chrono::duration<double>(now - started_).count();
@@ -1991,12 +2484,12 @@ private:
                 frame_.gear = output_->gear;
                 frame_.totalRatio = output_->totalRatio;
                 frame_.throughput = output_->throughput;
+                frame_.publishTime = output_->publishTime;
                 frame_.ready = true;
                 frame_.surface = track_->surface(frame_.vehicle.x, frame_.vehicle.y);
             }
         }
         frame_.error = error_;
-        frame_.fps = fpsAvg_;
         if (player_) {
             frame_.audioLatencyMs = player_->latencyMs();
             frame_.audioUnderruns = player_->underruns();
@@ -2006,9 +2499,43 @@ private:
         if (renderer_) renderer_->swapBuffers();
     }
 
+    static FrameState extrapolateVisual(FrameState frame, double dt) {
+        if (!(dt > 0.0)) return frame;
+        auto& vehicle = frame.vehicle;
+        const Vec3 worldVelocity = vehicle.orientation.rotate({vehicle.vx, vehicle.vy, vehicle.vz});
+        vehicle.x += worldVelocity.x * dt;
+        vehicle.y += worldVelocity.y * dt;
+        vehicle.z += worldVelocity.z * dt;
+        const Quat omega{0.0, vehicle.rollRate, vehicle.pitchRate, vehicle.yawRate};
+        vehicle.orientation = (vehicle.orientation + (vehicle.orientation * omega) * (0.5 * dt)).normalized();
+        const auto& q = vehicle.orientation;
+        vehicle.roll = std::atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+        vehicle.pitch = std::asin(std::clamp(2.0 * (q.w * q.y - q.z * q.x), -1.0, 1.0));
+        vehicle.yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+        for (int i = 0; i < 4; ++i) {
+            const auto index = static_cast<std::size_t>(i);
+            vehicle.wheelHeight[index] += vehicle.wheelVerticalVelocity[index] * dt;
+        }
+        frame.engine.angle += frame.engine.omega * dt;
+        return frame;
+    }
+
     void renderFrame(double dt) {
         if (!renderer_) return;
-        renderer_->draw(frame_, camera_, dt);
+        const auto now = Clock::now();
+        double visualDt = 0.0;
+        if (frame_.ready && frame_.publishTime.time_since_epoch().count() != 0) {
+            visualDt = std::clamp(std::chrono::duration<double>(now - frame_.publishTime).count(), 0.0, 0.035);
+        }
+        const FrameState visual = extrapolateVisual(frame_, visualDt);
+        const auto begin = Clock::now();
+        renderer_->draw(visual, camera_, dt);
+        const double renderMs = std::chrono::duration<double>(Clock::now() - begin).count() * 1000.0;
+        ++renderSampleCount_;
+        renderMsSum_ += renderMs;
+        renderMsMax_ = std::max(renderMsMax_, renderMs);
+        frame_.renderMsAvg = renderMsSum_ / static_cast<double>(std::max<std::uint64_t>(1, renderSampleCount_));
+        frame_.renderMsMax = renderMsMax_;
     }
 
     void finish() {
@@ -2042,6 +2569,9 @@ private:
             << "\nthrottle=" << frame_.telemetry.throttle
             << "\nbrake=" << frame_.telemetry.brake
             << "\nsteer=" << frame_.telemetry.steer
+            << "\nx_m=" << frame_.vehicle.x
+            << "\ny_m=" << frame_.vehicle.y
+            << "\nyaw_deg=" << frame_.vehicle.yaw / degrees
             << "\ntrack_s=" << frame_.projection.s
             << "\nlateral_m=" << frame_.projection.lateral
             << "\noff_track=" << (frame_.telemetry.offTrack ? 1 : 0)
@@ -2064,12 +2594,26 @@ private:
             << "\ndrive_rear_nm=" << (frame_.driveline.wheelTorque[2] + frame_.driveline.wheelTorque[3])
             << "\nphysics_factor=" << frame_.throughput
             << "\nfps=" << fpsAvg_
+            << "\nfps_1pct_low=" << (frame_.frameMsP99 > 1e-6 ? 1000.0 / frame_.frameMsP99 : 0.0)
+            << "\nframe_ms_avg=" << frame_.frameMsAvg
+            << "\nframe_ms_p99=" << frame_.frameMsP99
+            << "\nframe_ms_max=" << frame_.frameMsMax
+            << "\nrender_cpu_ms_avg=" << frame_.renderMsAvg
+            << "\nrender_cpu_ms_max=" << frame_.renderMsMax
+            << "\nprofile_build_ms=" << (renderer_ ? renderer_->profileBuildMs : 0.0)
+            << "\nprofile_shadow_ms=" << (renderer_ ? renderer_->profileShadowMs : 0.0)
+            << "\nprofile_scene_ms=" << (renderer_ ? renderer_->profileSceneMs : 0.0)
+            << "\nprofile_hud_ms=" << (renderer_ ? renderer_->profileHudMs : 0.0)
+            << "\nvsync=" << (renderer_ ? (renderer_->vsyncEnabled() ? 1 : 0) : 0)
+            << "\nauto_hold=" << (frame_.telemetry.autoHolding ? 1 : 0)
+            << "\nstability_active=" << (frame_.telemetry.stabilityActive ? 1 : 0)
+            << "\nbarrier_contact=" << (frame_.telemetry.barrierContact ? 1 : 0)
             << "\ncamera=" << camera_.mode
-            << "\ncutaway=" << (camera_.cutaway ? 1 : 0)
             << "\naudio_latency_ms=" << (player_ ? player_->latencyMs() : -1)
             << "\naudio_underrun_blocks=" << (player_ ? player_->underruns() : 0)
             << "\naudio_device_queue_drains=" << (player_ ? player_->queueDrains() : 0)
             << "\nframes=" << frameCounter_
+            << "\nwindow_width=" << width_ << "\nwindow_height=" << height_
             << "\nrenderer=" << (renderer_ ? renderer_->driver() : std::string("unavailable"))
             << "\nerror=" << error_ << '\n';
     }
@@ -2102,6 +2646,11 @@ private:
     std::array<bool, 256> keys_{};
     Clock::time_point started_{}, lastTick_{};
     double fpsAvg_{60.0};
+    double keyboardSteer_{};
+    std::array<double, 240> frameTimes_{};
+    int frameTimeIndex_{}, frameTimeCount_{};
+    std::uint64_t renderSampleCount_{};
+    double renderMsSum_{}, renderMsMax_{};
     std::uint64_t frameCounter_{};
     bool finished_{};
     bool dragging_{};
@@ -2125,7 +2674,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             const std::wstring option = argv[i];
             if (option == L"--autopilot") { options.autopilot = true; continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
-            if (option == L"--cutaway") { options.cutaway = true; continue; }
+            if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
             else if (option == L"--log") options.log = argv[++i];
@@ -2138,10 +2687,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             } else if (option == L"--camera") {
                 const std::wstring cam = argv[++i];
                 if (cam == L"chase") options.camera = 0;
-                else if (cam == L"cockpit") options.camera = 1;
+                else if (cam == L"front" || cam == L"cockpit") options.camera = 1;
                 else if (cam == L"orbit") options.camera = 2;
                 else if (cam == L"engine" || cam == L"cutaway") options.camera = 3;
-                else throw std::invalid_argument("expected chase, cockpit, orbit or engine camera");
+                else throw std::invalid_argument("expected chase, front, orbit or engine camera");
             } else if (option == L"--source") {
                 const std::wstring source = argv[++i];
                 if (source == L"runner") options.source = ExhaustSource::runner;
