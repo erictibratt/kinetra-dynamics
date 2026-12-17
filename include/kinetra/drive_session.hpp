@@ -28,6 +28,7 @@ struct DriveOptions {
     bool autoHold{true};            // hold stationary car when throttle is released
     bool idleAssist{true};          // drive-mode idle governor keeps RPM above rough low-RPM band
     double vehicleStep{0.00005};    // s maximum vehicle integration interval (multirate vs engine sub-steps)
+    double seededBestLap{0.0};      // s previous best lap carried from a ghost/timing file; 0 = none
     bool engineProfiling{false};    // detailed per-phase engine timers; adds Clock::now calls per step
 };
 

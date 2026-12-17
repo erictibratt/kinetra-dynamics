@@ -174,10 +174,17 @@ void LapTimer::reset() {
     lastS_ = 0;
     lapStartTime_ = 0;
     currentLapTime_ = 0;
-    bestLapTime_ = 0;
+    bestLapTime_ = seededBestLap_;
     laps_ = 0;
     initialized_ = false;
     timing_ = false;
+}
+
+void LapTimer::seedBestLap(double lapTime) {
+    if (!(std::isfinite(lapTime) && lapTime >= 0.0))
+        throw std::invalid_argument("seeded best lap time must be finite and nonnegative");
+    seededBestLap_ = lapTime;
+    bestLapTime_ = lapTime;
 }
 
 LapTimer::Update LapTimer::update(double time, double s, bool valid) {

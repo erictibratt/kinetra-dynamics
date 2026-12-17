@@ -2,6 +2,7 @@
 #include "kinetra/config.hpp"
 #include "kinetra/drive_session.hpp"
 #include "kinetra/presets.hpp"
+#include "kinetra/replay.hpp"
 #include "kinetra/scenario.hpp"
 
 #include <algorithm>
@@ -93,7 +94,10 @@ void driveTraceHeader(std::ostream& out) {
            "shaft_nm,clutch_torque_nm,clutch_slip_rad_s,wheel_torque_nm,clutch_locked,"
            "z_m,roll_deg,pitch_deg,load_fl_n,load_fr_n,load_rl_n,load_rr_n,"
            "susp_fl_m,susp_fr_m,susp_rl_m,susp_rr_m,"
-           "drive_fl_nm,drive_fr_nm,drive_rl_nm,drive_rr_nm,barrier_contact\n";
+           "drive_fl_nm,drive_fr_nm,drive_rl_nm,drive_rr_nm,barrier_contact,"
+           "steer_angle_deg,lateral_m_s2,lateral_limit_m_s2,front_slip_deg,"
+           "slip_ratio_fl,slip_ratio_fr,slip_ratio_rl,slip_ratio_rr,"
+           "lateral_force_fl_n,lateral_force_fr_n,lateral_force_rl_n,lateral_force_rr_n\n";
 }
 
 void driveTraceRow(std::ostream& out, const DriveSession& session) {
@@ -116,19 +120,33 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
         << vehicle.suspensionCompression[2] << ',' << vehicle.suspensionCompression[3] << ','
         << session.drivelineWheels().wheelTorque[0] << ',' << session.drivelineWheels().wheelTorque[1] << ','
         << session.drivelineWheels().wheelTorque[2] << ',' << session.drivelineWheels().wheelTorque[3] << ','
-        << (telemetry.barrierContact ? 1 : 0) << '\n';
+        << (telemetry.barrierContact ? 1 : 0) << ','
+        << telemetry.steeringAngle / degrees << ',' << telemetry.lateralAcceleration << ','
+        << telemetry.lateralLimit << ',' << telemetry.frontSlipAngle / degrees << ','
+        << vehicle.slipRatio[0] << ',' << vehicle.slipRatio[1] << ',' << vehicle.slipRatio[2] << ',' << vehicle.slipRatio[3] << ','
+        << vehicle.lateralForce[0] << ',' << vehicle.lateralForce[1] << ',' << vehicle.lateralForce[2] << ',' << vehicle.lateralForce[3] << '\n';
 }
 
 int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned threads, bool cuda, bool autopilot,
              bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
              std::filesystem::path irFile, ExhaustSource source, AudioMix mix, int rate, double listener,
-             bool profileEngine) {
+             bool profileEngine, std::filesystem::path recordReplay, std::filesystem::path playReplay,
+             std::filesystem::path ghostFile) {
+    Replay playback;
+    const bool playing = !playReplay.empty();
+    if (playing) playback = loadReplay(playReplay);
+    LapGhost ghost;
+    const bool useGhost = !ghostFile.empty();
+    if (useGhost && std::filesystem::exists(ghostFile)) ghost = loadLapGhost(ghostFile);
     DriveOptions options;
     options.threads = threads;
     options.cuda = cuda;
     options.engineProfiling = profileEngine;
+    options.seededBestLap = ghost.lapTime;
     DriveSession session(std::move(cfg), std::move(preset.driveline), std::move(preset.vehicle),
                          std::move(preset.track), options);
+    std::unique_ptr<LapGhostRecorder> ghostRecorder;
+    if (useGhost) ghostRecorder = std::make_unique<LapGhostRecorder>(ghost);
     std::unique_ptr<Acoustics> mixer;
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
@@ -148,11 +166,10 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     double audioSeconds = 0, audioPeak = 0, squares = 0;
     std::uint64_t audioFrames = 0, clips = 0;
     double nextTrace = 0;
-    while (session.time() < seconds - 1e-12) {
-        DriverInput input = autopilot ? autopilotInput(session) : DriverInput{};
-        const double remaining = seconds - session.time();
-        const double chunk = std::min(0.005, remaining);
-        session.advance(input, chunk, [&](const EngineState& state) {
+    Replay recorded;
+    auto step = [&](const DriverInput& input, double dt, double frameTime) {
+        if (!recordReplay.empty()) recorded.frames.push_back({frameTime, dt, input});
+        session.advance(input, dt, [&](const EngineState& state) {
             if (!mixer) return;
             const auto begin = Clock::now();
             const auto frames = mixer->update(state, mix);
@@ -167,10 +184,26 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
                 if (wav) wav->append(frame);
             }
         });
+        if (ghostRecorder && ghostRecorder->observe(session) && useGhost)
+            saveLapGhost(ghostRecorder->best(), ghostFile);
         if (trace.is_open() && session.time() >= nextTrace) {
             driveTraceRow(trace, session);
             nextTrace += 0.005;
         }
+    };
+    if (playing) {
+        for (const auto& frame : playback.frames) step(frame.input, frame.dt, frame.time);
+    } else {
+        if (!recordReplay.empty()) {
+            recorded.frames.reserve(static_cast<std::size_t>(std::ceil(seconds / 0.005)));
+        }
+        while (session.time() < seconds - 1e-12) {
+            DriverInput input = autopilot ? autopilotInput(session) : DriverInput{};
+            const double remaining = seconds - session.time();
+            const double chunk = std::min(0.005, remaining);
+            step(input, chunk, session.time());
+        }
+        if (!recordReplay.empty()) saveReplay(recorded, recordReplay);
     }
     if (wav) wav->finish();
     if (trace.is_open()) {
@@ -201,6 +234,15 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
                   << " pipe_s=" << profile.pipeSeconds
                   << " cylinder_s=" << profile.cylinderSeconds
                   << " assisted_groups=" << profile.cpuAssistedGroups << '\n';
+    if (!recordReplay.empty())
+        std::cout << "replay_recorded_frames=" << recorded.frames.size()
+                  << " replay_duration_s=" << recorded.duration() << '\n';
+    if (playing)
+        std::cout << "replay_played_frames=" << playback.frames.size()
+                  << " replay_duration_s=" << playback.duration() << '\n';
+    if (ghostRecorder && useGhost)
+        std::cout << "ghost_best_lap_s=" << ghostRecorder->best().lapTime
+                  << " ghost_samples=" << ghostRecorder->best().samples.size() << '\n';
     if (mixer) std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
                          << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
                          << " clipped_frames=" << clips << '\n';
@@ -209,6 +251,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
 
 int run(int argc, char** argv) {
     std::filesystem::path configFile, wavFile, traceFile, irFile, presetFile, writePresetFile;
+    std::filesystem::path recordReplayFile, playReplayFile, ghostFile;
     std::string_view name = "start";
     double seconds = 2.4, fixed = 0, listener = 1.65;
     int rate = 48000;
@@ -224,6 +267,7 @@ int run(int argc, char** argv) {
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
+                         "            [--record-replay FILE] [--play-replay FILE] [--ghost FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
                          "            [--target-rpm RPM --pedal FRACTION] (dyno-hold)\n"
                          "Scenarios:";
@@ -240,6 +284,9 @@ int run(int argc, char** argv) {
         if (key == "--config") configFile = value;
         else if (key == "--preset") presetFile = value;
         else if (key == "--write-preset") writePresetFile = value;
+        else if (key == "--record-replay") recordReplayFile = value;
+        else if (key == "--play-replay") playReplayFile = value;
+        else if (key == "--ghost") ghostFile = value;
         else if (key == "--wav") { wavFile = value; acoustics = true; }
         else if (key == "--trace") traceFile = value;
         else if (key == "--scenario") name = value;
@@ -280,6 +327,12 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("invalid scenario, duration or fixed timestep");
     if (!presetFile.empty() && !drive && writePresetFile.empty())
         throw std::invalid_argument("--preset requires --drive, --autopilot or --write-preset");
+    if ((!recordReplayFile.empty() || !playReplayFile.empty() || !ghostFile.empty()) && !drive)
+        throw std::invalid_argument("replay and ghost options require --drive or --autopilot");
+    if (!recordReplayFile.empty() && !playReplayFile.empty())
+        throw std::invalid_argument("cannot combine --record-replay and --play-replay");
+    if (!playReplayFile.empty() && autopilot)
+        throw std::invalid_argument("cannot combine --play-replay with --autopilot");
     auto preset = presetFile.empty() ? defaultDrivePreset() : loadDrivePreset(presetFile);
     if (!writePresetFile.empty()) {
         saveDrivePreset(preset, writePresetFile);
@@ -288,7 +341,8 @@ int run(int argc, char** argv) {
     auto cfg = loadConfig(configFile.empty() ? defaultConfigPath(argv[0]) : configFile);
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
-                        wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine);
+                        wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine,
+                        recordReplayFile, playReplayFile, ghostFile);
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
         if (!targetRpm || !pedal || *targetRpm <= cfg.idleRpm || *targetRpm >= cfg.limitRpm - 180 ||

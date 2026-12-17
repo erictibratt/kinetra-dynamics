@@ -5,6 +5,7 @@
 #include "kinetra/drive_session.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/pipe.hpp"
+#include "kinetra/replay.hpp"
 #include "kinetra/scenario.hpp"
 #include "kinetra/tire.hpp"
 #include "kinetra/track.hpp"
@@ -1270,9 +1271,17 @@ void driveSession(const EngineConfig& cfg) {
     options.threads = defaultWorkerCount();
     {
         bool invalidStep = false;
+        bool invalidSeed = false;
         try { DriveOptions bad = options; bad.vehicleStep = 0.0; DriveSession rejected(cfg, {}, {}, defaultTrackConfig(), bad); }
         catch (const std::invalid_argument&) { invalidStep = true; }
-        check(invalidStep, "invalid multirate vehicle step rejected");
+        try { DriveOptions bad = options; bad.seededBestLap = -1.0; DriveSession rejected(cfg, {}, {}, defaultTrackConfig(), bad); }
+        catch (const std::invalid_argument&) { invalidSeed = true; }
+        check(invalidStep && invalidSeed, "invalid multirate vehicle step and seeded best lap rejected");
+        DriveOptions seeded = options;
+        seeded.seededBestLap = 42.25;
+        DriveSession seededSession(cfg, {}, {}, defaultTrackConfig(), seeded);
+        check(seededSession.telemetry().bestLapTime == 42.25,
+              "drive session carries seeded best lap");
     }
     DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
     check(session.gear() == 1 && session.targetGear() == 1 && session.telemetry().laps == 0,
@@ -1519,6 +1528,78 @@ void drivePresets(const std::filesystem::path& presetFile) {
     }
 }
 
+void replayAndGhost() {
+    const auto path = std::filesystem::temp_directory_path() / "kinetra-replay-validation.tmp";
+    const auto ghostPath = std::filesystem::temp_directory_path() / "kinetra-ghost-validation.tmp";
+    Replay replay;
+    replay.frames = {
+        {0.0, 0.005, {0.8, 0.0, 0.1, 0.0, 0.0, false, false, false, true}},
+        {0.005, 0.005, {0.0, 0.4, -0.25, 0.1, 0.0, true, false, false, true}},
+        {0.010, 0.010, {0.0, 0.0, 0.0, 0.0, 1.0, false, true, false, false}},
+    };
+    replay.validate();
+    metric("replay duration s", replay.duration());
+    saveReplay(replay, path);
+    const auto loaded = loadReplay(path);
+    check(loaded.frames.size() == replay.frames.size()
+          && loaded.frames[1].input.brake == 0.4
+          && loaded.frames[1].input.shiftUp
+          && loaded.frames[2].input.clutch == 1.0
+          && !loaded.frames[2].input.ignition
+          && loaded.duration() == replay.duration(),
+          "replay file round-trip");
+    std::filesystem::remove(path);
+    auto badReplay = [](std::string_view document) {
+        try { (void)parseReplay(document); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(badReplay("bad_magic\ntime_s,dt_s,throttle,brake,steer,handbrake,clutch,shift_up,shift_down,reset,ignition\n"),
+          "replay rejects wrong magic/header");
+    check(badReplay("kinetra_replay_v1\ntime_s,dt_s,throttle,brake,steer,handbrake,clutch,shift_up,shift_down,reset,ignition\n0,0.01,0,0,0,0,0,0,0,0,1\n0.01,0.01,0.1\n"),
+          "replay rejects wrong column count");
+    check(badReplay("kinetra_replay_v1\ntime_s,dt_s,throttle,brake,steer,handbrake,clutch,shift_up,shift_down,reset,ignition\n0,0.01,0,0,0,0,0,0,0,0,1\n0.02,0.01,0,0,0,0,0,0,0,0,1\n"),
+          "replay rejects noncontiguous timestamps");
+    check(badReplay("kinetra_replay_v1\ntime_s,dt_s,throttle,brake,steer,handbrake,clutch,shift_up,shift_down,reset,ignition\n0,0.01,1.5,0,0,0,0,0,0,0,1\n"),
+          "replay rejects out-of-range input");
+    check(badReplay("kinetra_replay_v1\ntime_s,dt_s,throttle,brake,steer,handbrake,clutch,shift_up,shift_down,reset,ignition\n0,0.01,0,0,0,0,0,2,0,0,1\n"),
+          "replay rejects invalid boolean");
+    check(badReplay("kinetra_replay_v1\ntime_s,dt_s,throttle,brake,steer,handbrake,clutch,shift_up,shift_down,reset,ignition\n0,0,0,0,0,0,0,0,0,0,1\n"),
+          "replay rejects nonpositive timestep");
+
+    LapGhost ghost;
+    ghost.lapTime = 26.25;
+    ghost.samples = {
+        {0.0, 0.0, -70.0, -45.0, 0.0, 20.0, 0.0},
+        {0.05, 0.05, -69.0, -45.0, 0.01, 21.0, 4.0},
+        {0.10, 0.10, -68.0, -45.0, 0.02, 22.0, 5.0},
+    };
+    ghost.validate();
+    saveLapGhost(ghost, ghostPath);
+    const auto loadedGhost = loadLapGhost(ghostPath);
+    check(loadedGhost.lapTime == ghost.lapTime && loadedGhost.samples.size() == 3
+          && loadedGhost.samples[2].x == -68.0 && loadedGhost.samples[2].lateralAcceleration == 5.0,
+          "ghost file round-trip");
+    std::filesystem::remove(ghostPath);
+    auto badGhost = [](std::string_view document) {
+        try { (void)parseLapGhost(document); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(badGhost("kinetra_ghost_v1\nlap_time_s,0\ntime_s,lap_time_s,x_m,y_m,yaw_rad,speed_m_s,lateral_m_s2\n0,0,0,0,0,0,0\n"),
+          "ghost rejects zero lap time");
+    check(badGhost("kinetra_ghost_v1\nlap_time_s,10\ntime_s,lap_time_s,x_m,y_m,yaw_rad,speed_m_s,lateral_m_s2\n0.2,0.1,0,0,0,0,0\n0.1,0.2,0,0,0,0,0\n"),
+          "ghost rejects unordered samples");
+    LapTimer timer(100.0);
+    timer.seedBestLap(12.5);
+    timer.reset();
+    check(timer.bestLapTime() == 12.5, "lap timer preserves seeded best through reset");
+    bool invalidSeed = false;
+    try { timer.seedBestLap(-1.0); }
+    catch (const std::invalid_argument&) { invalidSeed = true; }
+    check(invalidSeed, "lap timer rejects invalid seeded best");
+}
+
 void engineOperations(EngineConfig cfg,bool cuda) {
     cfg.crossover=cuda?2:0;
     Engine engine(cfg);
@@ -1633,6 +1714,7 @@ int main(int argc, char** argv) {
             driveline(loadConfig(argv[1]));
             vehicle();
             trackTest();
+            replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
             driveSession(loadConfig(argv[1]));
             geometryFlow();

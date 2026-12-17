@@ -1,6 +1,7 @@
 #include "kinetra/config.hpp"
 #include "kinetra/drive_session.hpp"
 #include "kinetra/presets.hpp"
+#include "kinetra/replay.hpp"
 #include "win_audio.hpp"
 
 #ifndef NOMINMAX
@@ -760,7 +761,7 @@ struct VisualEngineInfo {
 };
 
 struct Options {
-    std::filesystem::path config, preset, log, capture, ir;
+    std::filesystem::path config, preset, ghost, log, capture, ir;
     double seconds{};
     unsigned threads{};
     bool autopilot{};
@@ -849,11 +850,16 @@ private:
     void run(std::stop_token stop) {
         try {
             auto config = loadConfig(options_.config);
+            LapGhost ghost;
+            const bool useGhost = !options_.ghost.empty();
+            if (useGhost && std::filesystem::exists(options_.ghost)) ghost = loadLapGhost(options_.ghost);
             DriveOptions driveOptions;
             driveOptions.threads = options_.threads;
             driveOptions.cuda = options_.cuda;
+            driveOptions.seededBestLap = ghost.lapTime;
             DriveSession session(std::move(config), std::move(preset_.driveline), std::move(preset_.vehicle),
                                  std::move(preset_.track), driveOptions);
+            LapGhostRecorder ghostRecorder(ghost);
             VisualEngineInfo visual;
             visual.valid = true;
             visual.count = session.engine().state().cylinderCount;
@@ -921,6 +927,8 @@ private:
                     session.advance(input, chunk, [&](const EngineState& state) {
                         stateRing_.push(state);
                     });
+                    if (useGhost && ghostRecorder.observe(session))
+                        saveLapGhost(ghostRecorder.best(), options_.ghost);
                 }
                 const auto publishNow = Clock::now();
                 const double publishInterval = std::chrono::duration<double>(publishNow - lastPublish).count();
@@ -2750,6 +2758,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
             else if (option == L"--preset") options.preset = argv[++i];
+            else if (option == L"--ghost") options.ghost = argv[++i];
             else if (option == L"--log") options.log = argv[++i];
             else if (option == L"--capture") options.capture = argv[++i];
             else if (option == L"--ir") options.ir = argv[++i];

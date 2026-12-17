@@ -73,7 +73,8 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
           && options_.steeringSmoothing > 0 && options_.steeringAssistLimit > 0
           && options_.steeringGripMargin > 0 && options_.steeringGripMargin <= 1.0
           && options_.steeringUndersteerGradient >= 0 && options_.steeringUndersteerGradient < 0.02
-          && options_.vehicleStep >= 1.0 / 30000.0 && options_.vehicleStep <= 0.005))
+          && options_.vehicleStep >= 1.0 / 30000.0 && options_.vehicleStep <= 0.005
+          && std::isfinite(options_.seededBestLap) && options_.seededBestLap >= 0.0))
         throw std::invalid_argument("invalid drive options");
     engine_ = std::make_unique<Engine>(std::move(engineConfig));
     if (options_.threads > 0) engine_->setThreadCount(options_.threads);
@@ -99,6 +100,7 @@ void DriveSession::reset() {
     surfaceRefY_ = initial.y;
     vehicle_.reset(initial);
     lapTimer_.reset();
+    lapTimer_.seedBestLap(options_.seededBestLap);
     lapTimer_.update(engine_->state().time, projection_.s, true);
     gear_ = 1;
     targetGear_ = 1;

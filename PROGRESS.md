@@ -36,6 +36,8 @@
 
 - Vehicle-dynamics calibration checks added (priority 3): weight share 43.02/56.98 and ride frequencies 2.106/1.990 Hz checks; cornering friction-limit band (`1.123 g` = 97.7% of µ=1.15) and left/right symmetry (`1.61e-14`); braking distance 20.27 m from 20 m/s (~1.01 g mean); vehicle timestep convergence (1 ms vs 0.25 ms: 2.2e-4 lateral, 2.5e-4 yaw); analytical downforce normal-load check (661.5 N, 6.2e-7 relative error); invalid `vehicleStep` rejection. Calibration status and remaining measurement gaps documented in VALIDATION.md.
 
+- Extended CLI telemetry/replay/ghost checkpoint added (priority 4): 53-column drive trace (new steer angle, lateral acceleration/limit, front slip, per-wheel slip ratios/lateral forces); deterministic fixed-step input replay CSV (`--record-replay`/`--play-replay`, 400-frame 2 s replay trace SHA-256 identical); best-lap ghost trajectory CSV (`--ghost`) with 20 Hz samples, `LapGhostRecorder`, seeded `LapTimer`/`DriveOptions::seededBestLap`; CLI and desktop ghost load/seed/save. Verified 32 s headless lap 26.0276 s ghost 521 samples/62,086 bytes, subsequent run seeded best `26.02755731` with 0 laps; desktop 3 s ghost run physics 0.99955×, best seeded, 0 starved, no error. CPU 2/2 (`validation` 16.07 s, `engine_operations` 6.63 s); replay/ghost validation and rejection tests added.
+
 ## Still open
 
 - Drive refinements: JSON vehicle/track/driveline presets, recorded replay files, measured calibration/tuning of provisional parameters, tire thermal/wear model, physical gamepad verification, optional tire/road audio, human listening of low-RPM idle after the governor change and long-session memory profiling remain. See `CAR_SIM_PLAN.md` and `DRIVELINE_PLAN.md`.

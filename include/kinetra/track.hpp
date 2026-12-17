@@ -84,6 +84,8 @@ public:
 
     Update update(double time, double s, bool valid);
     void reset();
+    // Seed a best lap from an existing timing/ghost record. reset() keeps it.
+    void seedBestLap(double lapTime);
     [[nodiscard]] int lapCount() const { return laps_; }
     [[nodiscard]] double currentLapTime() const { return currentLapTime_; }
     [[nodiscard]] double bestLapTime() const { return bestLapTime_; }
@@ -95,6 +97,7 @@ private:
     double currentLapTime_{};
     double bestLapTime_{};
     int laps_{};
+    double seededBestLap_{};
     bool initialized_{};
     bool timing_{};
 };
