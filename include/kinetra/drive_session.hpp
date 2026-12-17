@@ -17,8 +17,9 @@ struct DriveOptions {
     double clutchEngageTime{0.22};  // s ramp at full demand
     double clutchReleaseTime{0.05}; // s ramp
     double steeringSmoothing{0.08}; // s time constant
-    double steeringAssistLimit{7.0}; // m/s^2 upper lateral acceleration target at speed
-    double steeringGripMargin{0.72}; // fraction of current tire grip usable by steering assist
+    double steeringAssistLimit{12.0}; // m/s^2 upper lateral acceleration target at speed
+    double steeringGripMargin{0.92}; // fraction of current tire grip usable by steering assist
+    double steeringUndersteerGradient{0.0020}; // rad/(m/s^2) steering compensation for tire slip
     unsigned threads{};             // 0 keeps engine defaults
     bool cuda{};
     bool tractionControl{true};
@@ -46,6 +47,10 @@ struct DriveTelemetry {
     double lateral{}, trackDistance{};
     double lapTime{}, bestLapTime{}, lastLapTime{};
     double z{}, roll{}, pitch{};
+    double steeringAngle{};       // rad, actual front wheel angle applied to tires
+    double lateralAcceleration{}; // m/s^2, body-frame lateral specific force
+    double frontSlipAngle{};      // rad, max absolute front relaxed slip angle
+    double lateralLimit{};        // m/s^2, current steering-assist lateral target
     std::array<double, 4> wheelSlipRatio{};
     std::array<double, 4> normalLoad{};
     std::array<double, 4> suspensionCompression{};
@@ -90,6 +95,7 @@ public:
     [[nodiscard]] bool shifting() const { return shiftTimer_ > 0; }
     [[nodiscard]] double clutchEngagement() const { return clutch_; }
     [[nodiscard]] bool offTrack() const { return !track_.onTrack(projection_.lateral); }
+    [[nodiscard]] double steeringLateralLimit() const { return lateralLimit_; }
 
 private:
     void updateTransmission(const DriverInput& input, bool shiftUp, bool shiftDown, double dt);
@@ -115,6 +121,7 @@ private:
     double steeringState_{};
     double throttleDemand_{}, brakeDemand_{}, steerDemand_{};
     double engineThrottleCommand_{};
+    double lateralLimit_{9.0};
     double clutch_{};
     double shiftTimer_{};
     double revCutTimer_{};

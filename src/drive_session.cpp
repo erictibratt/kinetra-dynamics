@@ -71,7 +71,8 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
     track_.config().validate();
     if (!(options_.shiftTime > 0 && options_.clutchEngageTime > 0 && options_.clutchReleaseTime > 0
           && options_.steeringSmoothing > 0 && options_.steeringAssistLimit > 0
-          && options_.steeringGripMargin > 0 && options_.steeringGripMargin <= 1.0))
+          && options_.steeringGripMargin > 0 && options_.steeringGripMargin <= 1.0
+          && options_.steeringUndersteerGradient >= 0 && options_.steeringUndersteerGradient < 0.02))
         throw std::invalid_argument("invalid drive options");
     engine_ = std::make_unique<Engine>(std::move(engineConfig));
     if (options_.threads > 0) engine_->setThreadCount(options_.threads);
@@ -106,6 +107,7 @@ void DriveSession::reset() {
     steeringState_ = 0;
     throttleDemand_ = brakeDemand_ = steerDemand_ = 0;
     engineThrottleCommand_ = 0;
+    lateralLimit_ = options_.steeringAssistLimit;
     previousEngineStep_ = 1e-5;
     trackTimer_ = 0;
     lastLapTime_ = 0;
@@ -325,14 +327,20 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         const double gripReserve = std::sqrt(std::max(0.15, 1.0 - longitudinalUse * longitudinalUse));
         const double lateralLimit = std::min(options_.steeringAssistLimit,
                                               gripCapacity * options_.steeringGripMargin * gripReserve);
+        lateralLimit_ = lateralLimit;
+        // Bicycle steering angle plus an understeer-gradient term that supplies
+        // the front tire slip angle needed to actually develop the requested
+        // lateral acceleration.
+        const double understeerFactor = 1.0 + options_.steeringUndersteerGradient
+            * updatedSpeed * updatedSpeed / vehicle_.config().wheelbase();
         double assist = std::min(1.0,
-            lateralLimit * vehicle_.config().wheelbase()
+            lateralLimit * understeerFactor * vehicle_.config().wheelbase()
             / std::max(25.0, updatedSpeed * updatedSpeed) / vehicle_.config().maxSteerAngle);
         const double frontSlip = std::max(std::abs(vehicle_.state().slipAngle[frontLeft]),
                                           std::abs(vehicle_.state().slipAngle[frontRight]));
         const double peakFrontSlip = vehicle_.config().tire.peakSlipAngle;
-        if (frontSlip > 0.75 * peakFrontSlip) {
-            assist *= std::clamp(1.0 - (frontSlip - 0.75 * peakFrontSlip) / (0.5 * peakFrontSlip), 0.55, 1.0);
+        if (frontSlip > 0.95 * peakFrontSlip) {
+            assist *= std::clamp(1.0 - (frontSlip - 0.95 * peakFrontSlip) / (0.8 * peakFrontSlip), 0.75, 1.0);
         }
         assist = std::clamp(assist, 0.0, 1.0);
         const double steerTarget = steerInput * assist;
@@ -353,21 +361,26 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         std::array<double, 4> escBrakeTorque{};
         stabilityActive_ = false;
         if (options_.stabilityAssist && !autoHolding_ && vehicle_.state().vx > 4.0) {
-            double desiredYawRate = vehicle_.state().vx * std::tan(steeringState_) / vehicle_.config().wheelbase();
-            const double maxYawRate = gripCapacity * options_.steeringGripMargin / std::max(vehicle_.state().vx, 2.0);
+            const double escVx = vehicle_.state().vx;
+            const double effectiveWheelbase = vehicle_.config().wheelbase()
+                + options_.steeringUndersteerGradient * escVx * escVx;
+            double desiredYawRate = escVx * std::tan(steeringState_) / std::max(effectiveWheelbase, 0.5);
+            const double maxYawRate = gripCapacity * options_.steeringGripMargin / std::max(escVx, 2.0);
             desiredYawRate = std::clamp(desiredYawRate, -maxYawRate, maxYawRate);
             const double yawError = desiredYawRate - vehicle_.state().yawRate;
             if (std::abs(yawError) > 0.14) {
                 const double magnitude = std::clamp((std::abs(yawError) - 0.14) / 1.0, 0.0, 1.0);
-                const double torque = 3800.0 * magnitude;
+                const double torque = 3500.0 * magnitude;
                 // Braking the left wheels adds positive (left) yaw moment and
                 // braking the right wheels adds negative (right) yaw moment.
+                // Keep most of the braking on the rear inner wheel so the
+                // front tires retain lateral grip.
                 if (yawError > 0.0) {
-                    escBrakeTorque[frontLeft] = 0.30 * torque;
-                    escBrakeTorque[rearLeft] = 0.70 * torque;
+                    escBrakeTorque[frontLeft] = 0.15 * torque;
+                    escBrakeTorque[rearLeft] = 0.85 * torque;
                 } else {
-                    escBrakeTorque[frontRight] = 0.30 * torque;
-                    escBrakeTorque[rearRight] = 0.70 * torque;
+                    escBrakeTorque[frontRight] = 0.15 * torque;
+                    escBrakeTorque[rearRight] = 0.85 * torque;
                 }
                 stabilityActive_ = torque > 1.0;
             }
@@ -416,6 +429,11 @@ DriveTelemetry DriveSession::telemetry() const {
     result.z = vehicle.z;
     result.roll = vehicle.roll;
     result.pitch = vehicle.pitch;
+    result.steeringAngle = vehicle.steerAngle;
+    result.lateralAcceleration = vehicle.ay;
+    result.frontSlipAngle = std::max(std::abs(vehicle.slipAngle[frontLeft]),
+                                     std::abs(vehicle.slipAngle[frontRight]));
+    result.lateralLimit = lateralLimit_;
     for (int i = 0; i < 4; ++i) {
         const auto index = static_cast<std::size_t>(i);
         result.wheelSlipRatio[index] = vehicle.slipRatio[index];
@@ -454,10 +472,15 @@ DriverInput autopilotInput(const DriveSession& session) {
     const double dy = target.y - state.y;
     const double cosine = std::cos(state.yaw);
     const double sine = std::sin(state.yaw);
-    const double forward = cosine * dx + sine * dy;
     const double left = -sine * dx + cosine * dy;
-    const double desiredAngle = std::atan2(left, std::max(1.0, forward));
-    input.steer = std::clamp(desiredAngle / session.vehicle().config().maxSteerAngle, -1.0, 1.0);
+    // Pure-pursuit curvature -> desired lateral acceleration. The steering
+    // assist maps a full steering request onto its current lateral target, so
+    // the normalized request is desired lateral acceleration / limit.
+    const double distanceSquared = std::max(1.0, dx * dx + dy * dy);
+    const double curvature = 2.0 * left / distanceSquared;
+    const double desiredLateralAcceleration = speed * speed * curvature;
+    const double lateralLimit = std::max(1.0, session.steeringLateralLimit());
+    input.steer = std::clamp(desiredLateralAcceleration / lateralLimit, -1.0, 1.0);
 
     double targetSpeed = 34.0;
     for (double distance : {0.0, 10.0, 20.0, 35.0, 55.0, 80.0}) {
@@ -466,9 +489,9 @@ DriverInput autopilotInput(const DriveSession& session) {
         const auto after = track.sample(at + 6.0);
         const double cross = std::abs(before.tangentX * after.tangentY - before.tangentY * after.tangentX);
         const double dot = before.tangentX * after.tangentX + before.tangentY * after.tangentY;
-        const double curvature = std::atan2(cross, dot) / 12.0;
-        const double cornerSpeed = curvature > 1e-5
-            ? std::min(34.0, std::sqrt(4.2 / curvature))
+        const double pathCurvature = std::atan2(cross, dot) / 12.0;
+        const double cornerSpeed = pathCurvature > 1e-5
+            ? std::min(34.0, std::sqrt(9.2 / pathCurvature))
             : 34.0;
         const double allowed = std::sqrt(cornerSpeed * cornerSpeed + 2.0 * 6.0 * distance);
         targetSpeed = std::min(targetSpeed, allowed);

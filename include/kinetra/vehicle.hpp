@@ -41,8 +41,8 @@ struct VehicleConfig {
     double suspensionStiffnessRear{65000.0};
     double suspensionDampingFront{4000.0};    // N s/m per corner
     double suspensionDampingRear{4500.0};
-    double antiRollStiffnessFront{12000.0};   // N/m per compression difference across axle
-    double antiRollStiffnessRear{9000.0};
+    double antiRollStiffnessFront{8000.0};    // N/m per compression difference across axle
+    double antiRollStiffnessRear{13000.0};
     double tireVerticalStiffness{220000.0};   // N/m per tire
     double tireVerticalDamping{500.0};        // N s/m per tire
     double maxSuspensionCompression{0.07};    // m travel before bump stop

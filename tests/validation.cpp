@@ -1273,12 +1273,19 @@ void driveSession(const EngineConfig& cfg) {
     const double startS = session.projection().s;
     double progressed = startS;
     double maxLateral = 0;
+    double maxAutopilotLat = 0;
+    double speedAtPeakLat = 0;
     bool anyOffTrack = false;
     for (int i = 0; i < 700; ++i) {
         const auto input = autopilotInput(session);
         session.advance(input, 0.01, onState);
         maxLateral = std::max(maxLateral, std::abs(session.projection().lateral));
         anyOffTrack = anyOffTrack || session.offTrack();
+        const auto t = session.telemetry();
+        if (std::abs(t.lateralAcceleration) > maxAutopilotLat) {
+            maxAutopilotLat = std::abs(t.lateralAcceleration);
+            speedAtPeakLat = t.speedKmh;
+        }
     }
     const auto driven = session.telemetry();
     double advance = session.projection().s - startS;
@@ -1286,9 +1293,15 @@ void driveSession(const EngineConfig& cfg) {
     metric("drive autopilot advance m", advance);
     metric("drive autopilot max lateral m", maxLateral);
     metric("drive autopilot speed km/h", driven.speedKmh);
-    check(std::isfinite(driven.speed) && std::isfinite(driven.rpm) && !anyOffTrack,
+    metric("drive autopilot lateral acceleration m/s2", driven.lateralAcceleration);
+    metric("drive autopilot max lateral acceleration m/s2", maxAutopilotLat);
+    metric("drive autopilot speed at peak lateral km/h", speedAtPeakLat);
+    metric("drive autopilot actual steer angle deg", driven.steeringAngle / degrees);
+    check(std::isfinite(driven.speed) && std::isfinite(driven.rpm) && !anyOffTrack
+          && std::isfinite(driven.lateralAcceleration) && std::isfinite(driven.steeringAngle),
           "drive autopilot stays on track with finite telemetry");
-    check(advance > 90.0 && maxLateral < 7.0, "drive autopilot makes corner progress");
+    check(advance > 90.0 && maxLateral < 7.0 && maxAutopilotLat > 9.0,
+          "drive autopilot makes corner progress with strong lateral grip");
     check(!session.engine().profile().retries, "drive autopilot stability");
 
     // Reset through the input flag restores vehicle/lap state while the engine keeps running.

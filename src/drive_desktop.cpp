@@ -2095,6 +2095,9 @@ private:
         // Physics debug panel: body attitude and per-wheel loads/suspension.
         heading("PHYSICS", muted);
         line("ROLL/PITCH", fixed(frame.vehicle.roll / degrees, 1) + " / " + fixed(frame.vehicle.pitch / degrees, 1) + " DEG", white);
+        line("STEER/AY", fixed(frame.telemetry.steeringAngle / degrees, 1) + " DEG / "
+             + fixed(frame.telemetry.lateralAcceleration, 1) + " MS2", white);
+        line("F.SLIP", fixed(frame.telemetry.frontSlipAngle / degrees, 1) + " DEG", white);
         std::string loads = "FL " + fixed(frame.vehicle.normalLoad[0] / 1000.0, 1) + " FR " + fixed(frame.vehicle.normalLoad[1] / 1000.0, 1);
         std::string loads2 = "RL " + fixed(frame.vehicle.normalLoad[2] / 1000.0, 1) + " RR " + fixed(frame.vehicle.normalLoad[3] / 1000.0, 1);
         line("LOAD KN", loads, white);
@@ -2108,7 +2111,7 @@ private:
         static const char* cameras[] = {"CHASE", "FRONT", "ORBIT", "ENGINE"};
         line("CAMERA", cameras[std::clamp(camera.mode, 0, 3)], white);
         // Controls guide.
-        y = std::max(y + 4.0f, height - 212.0f);
+        y = std::max(y + 2.0f, height - 236.0f);
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
         y += 10.0f;
         addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S THROTTLE / BRAKE  A/D STEER", muted); y += 19.0f;
@@ -2582,6 +2585,10 @@ private:
             << "\nz_m=" << frame_.vehicle.z
             << "\nroll_deg=" << frame_.vehicle.roll / degrees
             << "\npitch_deg=" << frame_.vehicle.pitch / degrees
+            << "\nsteer_angle_deg=" << frame_.telemetry.steeringAngle / degrees
+            << "\nlateral_m_s2=" << frame_.telemetry.lateralAcceleration
+            << "\nlateral_limit_m_s2=" << frame_.telemetry.lateralLimit
+            << "\nfront_slip_deg=" << frame_.telemetry.frontSlipAngle / degrees
             << "\nload_fl_n=" << frame_.vehicle.normalLoad[0]
             << "\nload_fr_n=" << frame_.vehicle.normalLoad[1]
             << "\nload_rl_n=" << frame_.vehicle.normalLoad[2]
