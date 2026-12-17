@@ -31,7 +31,8 @@ User-confirmed priorities and scope (2026-12-17):
 - `driveline.hpp/cpp`: existing clutch/gearbox core plus `coupleWheels` for AWD/RWD/FWD torque split, centre differential and front/rear LSD transfer.
 - `track.hpp/cpp`: 3D centerline (x, y, z, banking), 3D arc length, surface plane height/normal/grip query.
 - `drive_session.hpp/cpp`: integrated engine + driveline + 3D vehicle + track; surface plane query at the vehicle, per-wheel drive torques and extended telemetry; automatic starter/clutch/shift, TC/ABS, steering assist, autopilot.
-- `src/cli.cpp`: headless `--drive` trace with roll/pitch/height, wheel loads, suspension travel and per-wheel drive torque.
+- `src/cli.cpp`: headless `--drive` trace with roll/pitch/height, wheel loads, suspension travel and per-wheel drive torque; `--preset FILE`, `--write-preset FILE`, `--profile`.
+- `include/kinetra/presets.hpp`, `src/presets.cpp`: declarative validated JSON for `vehicle`, `tire`, `suspension`, `driveline` and `track`; `configs/r8-oval.json` full default preset, partial overrides, optional explicit centerline/banking; shared by CLI and desktop renderer.
 - Desktop: replace the GDI top-down app with an OpenGL 3D app (`kinetra_drive.exe`): worker-threaded `DriveSession` + `Acoustics`/`WavePlayer`, snapshot publication/extrapolation, exposed chassis/drivetrain/engine/exhaust/suspension/wheel meshes (no closed body), chase/front/orbit/engine cameras, PBR/shadow/SSAA rendering, HUD, keyboard and XInput gamepad, `--autopilot --capture --log` smoke mode.
 
 ## Phases

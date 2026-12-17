@@ -3,6 +3,7 @@
 #include "kinetra/audio_probe.hpp"
 #include "kinetra/driveline.hpp"
 #include "kinetra/drive_session.hpp"
+#include "kinetra/presets.hpp"
 #include "kinetra/pipe.hpp"
 #include "kinetra/scenario.hpp"
 #include "kinetra/tire.hpp"
@@ -1390,6 +1391,69 @@ void driveSession(const EngineConfig& cfg) {
           "drive session runs on elevated banked 3D surface");
 }
 
+void drivePresets(const std::filesystem::path& presetFile) {
+    const auto defaults = defaultDrivePreset();
+    defaults.validate();
+    const auto roundTrip = parseDrivePreset(drivePresetJson(defaults));
+    check(roundTrip.vehicle.mass == defaults.vehicle.mass
+          && roundTrip.vehicle.tire.peakFriction == defaults.vehicle.tire.peakFriction
+          && roundTrip.vehicle.antiRollStiffnessRear == defaults.vehicle.antiRollStiffnessRear
+          && roundTrip.driveline.layout == defaults.driveline.layout
+          && roundTrip.driveline.gearRatios == defaults.driveline.gearRatios
+          && roundTrip.track.width == defaults.track.width
+          && roundTrip.track.centerline.size() == defaults.track.centerline.size(),
+          "drive preset JSON round-trip");
+    const auto overridePreset = parseDrivePreset(R"({
+        "vehicle": {"mass_kg": 1400.0, "cg_height_m": 0.42},
+        "tire": {"peak_friction": 1.22, "load_sensitivity": 0.055},
+        "suspension": {"anti_roll_rear_n_m": 15000.0, "spring_rate_front_n_m": 50000.0},
+        "driveline": {"layout": "rwd", "front_torque_share": 0.0,
+                      "gear_ratios": [3.2, 2.1, 1.55, 1.2, 0.98, 0.82]},
+        "track": {"width_m": 13.5, "surface_grip": 0.95, "off_track_grip": 0.5,
+                  "barrier_runoff_m": 9.0,
+                  "centerline": [[0, 0, 0, 0], [50, 0, 1, 0.02],
+                                 [50, 40, 2, 0.05], [0, 40, 1, 0]]}
+    })");
+    check(overridePreset.vehicle.mass == 1400.0 && overridePreset.vehicle.cgHeight == 0.42
+          && overridePreset.vehicle.tire.peakFriction == 1.22
+          && overridePreset.vehicle.tire.loadSensitivity == 0.055
+          && overridePreset.vehicle.antiRollStiffnessRear == 15000.0
+          && overridePreset.vehicle.suspensionStiffnessFront == 50000.0
+          && overridePreset.driveline.layout == DriveLayout::rearWheelDrive
+          && overridePreset.driveline.gearRatios[0] == 3.2
+          && overridePreset.track.width == 13.5
+          && overridePreset.track.barrierRunoff == 9.0
+          && overridePreset.track.centerline.size() == 4
+          && overridePreset.track.centerline[2].z == 2.0
+          && overridePreset.track.centerline[2].banking == 0.05,
+          "drive preset partial override and explicit centerline");
+    check(defaultDrivePreset().track.centerline.size() > 100,
+          "omitted preset centerline keeps procedural oval");
+    auto throwsInvalid = [](std::string_view document) {
+        try { (void)parseDrivePreset(document); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(throwsInvalid(R"({"vehicle": {"unknown_key": 1}})"), "preset rejects unknown key");
+    check(throwsInvalid(R"({"vehicle": {"mass_kg": "heavy"}})"), "preset rejects wrong type");
+    check(throwsInvalid(R"({"vehicle": {"mass_kg": -1}})"), "preset rejects invalid vehicle mass");
+    check(throwsInvalid(R"({"driveline": {"layout": "xwd"}})"), "preset rejects invalid layout");
+    check(throwsInvalid(R"({"driveline": {"gear_ratios": [1, 2]}})"), "preset rejects wrong gear count");
+    check(throwsInvalid(R"({"tire": {"peak_friction": 0}})"), "preset rejects invalid tire");
+    check(throwsInvalid(R"({"track": {"centerline": [[0,0],[1,0],[2,0]]}})"),
+          "preset rejects degenerate track");
+    check(throwsInvalid(R"({"vehicle": )"), "preset rejects malformed JSON");
+    check(throwsInvalid(R"({"vehicle": {},})"), "preset rejects trailing comma");
+    if (!presetFile.empty()) {
+        const auto onDisk = loadDrivePreset(presetFile);
+        metric("preset file centerline points", static_cast<double>(onDisk.track.centerline.size()));
+        check(onDisk.vehicle.mass == defaults.vehicle.mass
+              && onDisk.track.centerline.size() == defaults.track.centerline.size()
+              && onDisk.driveline.layout == defaults.driveline.layout,
+              "default r8-oval preset loads");
+    }
+}
+
 void engineOperations(EngineConfig cfg,bool cuda) {
     cfg.crossover=cuda?2:0;
     Engine engine(cfg);
@@ -1504,6 +1568,7 @@ int main(int argc, char** argv) {
             driveline(loadConfig(argv[1]));
             vehicle();
             trackTest();
+            drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
             driveSession(loadConfig(argv[1]));
             geometryFlow();
             expansion();

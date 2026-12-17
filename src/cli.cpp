@@ -1,6 +1,7 @@
 #include "kinetra/audio.hpp"
 #include "kinetra/config.hpp"
 #include "kinetra/drive_session.hpp"
+#include "kinetra/presets.hpp"
 #include "kinetra/scenario.hpp"
 
 #include <algorithm>
@@ -118,7 +119,7 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
         << (telemetry.barrierContact ? 1 : 0) << '\n';
 }
 
-int runDrive(EngineConfig cfg, double seconds, unsigned threads, bool cuda, bool autopilot,
+int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned threads, bool cuda, bool autopilot,
              bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
              std::filesystem::path irFile, ExhaustSource source, AudioMix mix, int rate, double listener,
              bool profileEngine) {
@@ -126,7 +127,8 @@ int runDrive(EngineConfig cfg, double seconds, unsigned threads, bool cuda, bool
     options.threads = threads;
     options.cuda = cuda;
     options.engineProfiling = profileEngine;
-    DriveSession session(std::move(cfg), {}, {}, defaultTrackConfig(), options);
+    DriveSession session(std::move(cfg), std::move(preset.driveline), std::move(preset.vehicle),
+                         std::move(preset.track), options);
     std::unique_ptr<Acoustics> mixer;
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
@@ -206,7 +208,7 @@ int runDrive(EngineConfig cfg, double seconds, unsigned threads, bool cuda, bool
 }
 
 int run(int argc, char** argv) {
-    std::filesystem::path configFile, wavFile, traceFile, irFile;
+    std::filesystem::path configFile, wavFile, traceFile, irFile, presetFile, writePresetFile;
     std::string_view name = "start";
     double seconds = 2.4, fixed = 0, listener = 1.65;
     int rate = 48000;
@@ -221,7 +223,7 @@ int run(int argc, char** argv) {
             std::cout << "kinetra_cli [--config FILE] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
-                         "            [--drive] [--autopilot] [--profile]\n"
+                         "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
                          "            [--target-rpm RPM --pedal FRACTION] (dyno-hold)\n"
                          "Scenarios:";
@@ -236,6 +238,8 @@ int run(int argc, char** argv) {
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
+        else if (key == "--preset") presetFile = value;
+        else if (key == "--write-preset") writePresetFile = value;
         else if (key == "--wav") { wavFile = value; acoustics = true; }
         else if (key == "--trace") traceFile = value;
         else if (key == "--scenario") name = value;
@@ -274,9 +278,16 @@ int run(int argc, char** argv) {
     }
     if (!validScenario(name) || !(seconds > 0 && seconds < 600) || fixed < 0)
         throw std::invalid_argument("invalid scenario, duration or fixed timestep");
+    if (!presetFile.empty() && !drive && writePresetFile.empty())
+        throw std::invalid_argument("--preset requires --drive, --autopilot or --write-preset");
+    auto preset = presetFile.empty() ? defaultDrivePreset() : loadDrivePreset(presetFile);
+    if (!writePresetFile.empty()) {
+        saveDrivePreset(preset, writePresetFile);
+        return 0;
+    }
     auto cfg = loadConfig(configFile.empty() ? defaultConfigPath(argv[0]) : configFile);
     if (drive)
-        return runDrive(std::move(cfg), seconds, threads, cuda, autopilot, acoustics,
+        return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
                         wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine);
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {

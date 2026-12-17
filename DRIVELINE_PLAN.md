@@ -61,8 +61,8 @@ Engine interface: keep `Control::brake` for dynamometer scenarios; add signed `C
 |---|---|---|
 | 0 | Interface and module boundaries; engine load port | Implemented and tested |
 | 1 | Driveline core: clutch, gearbox, final drive, brake output, reflected inertia and losses; unit tests | Implemented and tested |
-| 2 | Four-wheel tires + planar chassis + load transfer + JSON vehicle config | Core tire/vehicle/load-transfer/brakes implemented and tested; JSON vehicle config pending |
-| 3 | Track model, projection/lap logic, headless drive CLI/replay | Track core, lap timer and `DriveSession` integration implemented and tested; headless `--drive`/`--autopilot` CLI with trace, WAV and audio implemented; track JSON config and replay files pending |
+| 2 | Four-wheel tires + planar chassis + load transfer + JSON vehicle config | Core tire/vehicle/load-transfer/brakes implemented and tested; validated JSON vehicle/tire/suspension/driveline presets implemented (`presets.hpp/cpp`, `configs/r8-oval.json`, CLI/desktop `--preset`) |
+| 3 | Track model, projection/lap logic, headless drive CLI/replay | Track core, lap timer and `DriveSession` integration implemented and tested; headless `--drive`/`--autopilot` CLI with trace, WAV and audio implemented; JSON track preset with optional centerline/banking implemented; recorded replay files pending |
 | 4 | Desktop drive view, procedural car/track, HUD, controls, audio integration | OpenGL 3D `kinetra_drive.exe` implemented and verified: exposed chassis/drivetrain view (no closed car body), animated engine/exhaust/transaxle/propshaft/differentials/suspension/wheels/brakes/steering, PBR/shadow/SSAA rendering, crisp HUD, chase/front/orbit/engine cameras, keyboard/mouse/XInput, live audio, auto-hold/grip-aware steering/ESC, autopilot/capture/log smoke mode |
 | 5 | AWD/LSD, suspension/elevation/kerbs, driver aids, tire/road audio, ghost/AI | 14-DOF 3D chassis, spring/damper/bump-stop/ARB suspension, kinematic camber/bump steer, AWD with centre/front/rear LSD, 3D banked/elevated track model with run-off barrier response, TC/ABS/auto shift implemented; tire/road audio, kerbs geometry and ghost/AI pending |
 

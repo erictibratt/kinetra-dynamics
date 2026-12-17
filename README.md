@@ -20,10 +20,12 @@ For scripted smoke tests and headless driving, use:
 ./scripts/drive3d_smoke.ps1 -Exe out/kinetra_drive.exe -Seconds 5 -Threads 10
 ./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 45 --threads 10 --capture captures/drive.bmp --log captures/drive.txt
 ./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 4 --threads 10 --camera engine --capture captures/engine.bmp --log captures/engine.txt
-./out/kinetra_cli.exe --config configs/v8.json --drive --autopilot --seconds 45 --threads 10 --trace captures/drive.csv --audio --wav captures/drive.wav
+./out/kinetra_cli.exe --config configs/v8.json --drive --autopilot --seconds 45 --threads 10 --preset configs/r8-oval.json --trace captures/drive.csv --audio --wav captures/drive.wav
 ```
 
 The desktop drive app uses OpenGL 3.3+ (tested on OpenGL 4.6 NVIDIA) for the 3D scene and the shared WaveOut playback module for engine audio; `--ir FILE.wav` and `--source runner|tailpipe` select the exhaust conditioning source as in the engine bench. `--camera` accepts `chase`, `front` (legacy alias `cockpit`), `orbit` and `engine`; the old `--cutaway` flag is accepted for compatibility but the car shell is no longer drawn. The `CAR_SIM_PLAN.md` document records the physics-first 3D car-simulator design and phase status.
+
+Vehicle, tire, suspension, driveline and track parameters are declarative JSON presets. `configs/r8-oval.json` is the full default preset; `--preset FILE` selects one in both `kinetra_drive.exe` and `kinetra_cli --drive`, and `kinetra_cli --write-preset FILE` writes the current/default preset for editing. Fields are optional and override only the corresponding defaults; unknown keys, wrong types, invalid combinations and the wrong number of gear ratios are rejected with explicit errors. The JSON sections are `vehicle`, `tire`, `suspension`, `driveline` (including `"layout": "awd"|"rwd"|"fwd"` and six `gear_ratios`) and `track` (width, grip, run-off, optional `centerline` entries `[x_m, y_m, z_m, banking_rad]` or objects with `x_m`/`y_m`/`z_m`/`banking_rad`; omitting `centerline` keeps the procedural oval). CLI headless driving also accepts `--profile` for per-phase engine timing.
 
 ## Build on Windows
 

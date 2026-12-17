@@ -38,6 +38,12 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - Latest 3D desktop verification: installed `out/kinetra_drive.exe` 45 s autopilot lap 26.0076 s, 0.999985× physics, 59.99 FPS average (p99 18.36 ms), render CPU 2.37 ms, 0 starved audio blocks, OpenGL 4.6 NVIDIA; sustained oval corners ~74–75 km/h, entry up to 86 km/h; `scripts/drive3d_smoke.ps1` chase/front/orbit/engine pass at ~60 FPS with 0 starved blocks.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
+## Declarative drive presets checkpoint (2026-12-18)
+
+- Added `include/kinetra/presets.hpp` / `src/presets.cpp`: dependency-free JSON parser, partial overrides, explicit errors and validation for `DrivePreset` (`vehicle`, `tire`, `suspension`, `driveline`, `track`; six gear ratios; `awd`/`rwd`/`fwd` layouts; optional explicit `centerline` rows `[x_m,y_m,z_m,banking_rad]` or objects; omitted centerline keeps the procedural oval). `configs/r8-oval.json` is the generated full default preset (140 centerline points).
+- CLI: `--preset FILE` for `--drive`/`--autopilot`, `--write-preset FILE` to export defaults or an edited preset; help updated. Desktop: `--preset FILE` loads the shared `DrivePreset` into both the `DriveSession` and the renderer/track geometry so custom centerlines/banking/width match physics and drawing.
+- Validation: default JSON round-trip, partial overrides (RWD, custom centerline, tire/ARB/gears/width), on-disk `configs/r8-oval.json`, and malformed/unknown-key/wrong-type/range/gear-count/zero-track rejection tests added. Default vs `--preset configs/r8-oval.json` 2 s drive traces are byte-identical (`preset_trace_parity=True`). CPU tests 2/2 (`validation` 15.93 s, `engine_operations` 6.72 s); engine zero-load parity unchanged.
+
 ## Realtime margin, multirate vehicle and async audio checkpoint (2026-12-17)
 
 - **Engine hot-path cleanup preserving byte-identical zero-load parity:** exact in-range shortcut in `wrap()` (saves 32 `fmod` reductions per engine stage), cached cylinder phases between coupling/thermo passes, and `DriveOptions::engineProfiling` (default false; `kinetra_cli --drive --profile` enables detailed engine phase timers). `DriveSession` no longer forces per-step `Clock::now` profiling.
