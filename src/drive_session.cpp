@@ -28,6 +28,18 @@ struct GearboxProfile {
     double overrideHoldSeconds{0.0};
 };
 
+constexpr double lightThrottleUpshiftRpm = 4800.0;
+constexpr double fullThrottleUpshiftSpanRpm = 2600.0;
+constexpr double sportThrottleStart = 0.15;
+constexpr double comfortUpshiftRpm = 6200.0;
+// Full-throttle upshift ceiling below the configured limiter. The engine is
+// unloaded while the shift timer runs and revs continue to rise from trapped
+// charge/combustion before the rev cut and clutch re-engagement. Reserve an
+// 8% limiter margin plus 9000 RPM/s of shift-time rise allowance so the request
+// and the engaged gear stay clear of the limiter for every engine preset.
+constexpr double limiterUpshiftMarginFraction = 0.08;
+constexpr double shiftRpmRiseAllowance = 9000.0; // RPM per second of shift time
+
 constexpr GearboxProfile gearboxProfile(GearboxType type) {
     switch (type) {
     case GearboxType::dct:
@@ -77,6 +89,21 @@ bool parseGearbox(std::string_view id, GearboxType& result) {
         }
     }
     return false;
+}
+
+double automaticUpshiftThresholdRpm(const EngineConfig& engineConfig, GearboxType gearbox,
+                                     const DriveOptions& options, double throttle) {
+    const auto profile = gearboxProfile(gearbox);
+    const double limiterMarginRpm = engineConfig.limitRpm * limiterUpshiftMarginFraction
+                                  + shiftRpmRiseAllowance * profile.shiftTime;
+    const double limiterCeilingRpm = engineConfig.limitRpm - limiterMarginRpm;
+    const double throttleFraction = std::clamp(
+        (throttle - sportThrottleStart) / (1.0 - sportThrottleStart), 0.0, 1.0);
+    const double requestedRpm = options.sportShift
+        ? std::min(options.sportUpshiftRpm,
+                   lightThrottleUpshiftRpm + fullThrottleUpshiftSpanRpm * throttleFraction)
+        : comfortUpshiftRpm;
+    return std::min(requestedRpm, limiterCeilingRpm);
 }
 
 TrackConfig defaultTrackConfig() {
@@ -290,10 +317,8 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
             const double predicted = predictedEngineRpm(speed, gear_);
             const bool locked = speed > 2.0 && clutch_ > 0.99 && drivelineOutput_.locked
                 && std::abs(drivelineOutput_.slip) < 2.0;
-            const double upshiftRpm = options_.sportShift
-                ? std::min(options_.sportUpshiftRpm,
-                           4800.0 + 2600.0 * std::clamp((input.throttle - 0.15) / 0.85, 0.0, 1.0))
-                : 6200.0;
+            const double upshiftRpm = automaticUpshiftThresholdRpm(
+                engine_->config(), options_.gearbox, options_, input.throttle);
             const double brakeDownshiftRpm = options_.sportShift ? options_.sportDownshiftRpm : 1850.0;
             if (locked) {
                 if (input.throttle > 0.15 && rpm > upshiftRpm
