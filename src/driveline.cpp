@@ -1,7 +1,9 @@
 #include "kinetra/driveline.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <string>
 
 namespace kinetra {
 namespace {
@@ -10,7 +12,50 @@ void requireFinite(double value, std::string_view name) {
     if (!std::isfinite(value)) throw std::invalid_argument(std::string(name) + " must be finite");
 }
 
+std::string normalizedLayoutName(std::string_view name) {
+    std::string normalized;
+    normalized.reserve(name.size());
+    for (const char ch : name)
+        normalized.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    return normalized;
+}
+
 } // namespace
+
+std::string_view driveLayoutId(DriveLayout layout) {
+    for (const auto& preset : driveLayoutPresets)
+        if (preset.layout == layout) return preset.id;
+    return "awd";
+}
+
+std::string_view driveLayoutLabel(DriveLayout layout) {
+    for (const auto& preset : driveLayoutPresets)
+        if (preset.layout == layout) return preset.label;
+    return "AWD";
+}
+
+bool parseDriveLayout(std::string_view name, DriveLayout& result) {
+    const auto normalized = normalizedLayoutName(name);
+    for (const auto& preset : driveLayoutPresets) {
+        if (normalized == preset.id) {
+            result = preset.layout;
+            return true;
+        }
+    }
+    if (normalized == "all-wheel-drive" || normalized == "allwheeldrive" || normalized == "4wd") {
+        result = DriveLayout::allWheelDrive;
+        return true;
+    }
+    if (normalized == "rear-wheel-drive" || normalized == "rearwheeldrive") {
+        result = DriveLayout::rearWheelDrive;
+        return true;
+    }
+    if (normalized == "front-wheel-drive" || normalized == "frontwheeldrive") {
+        result = DriveLayout::frontWheelDrive;
+        return true;
+    }
+    return false;
+}
 
 double DrivelineConfig::totalRatio(int gear) const {
     if (gear == 0) return 0;

@@ -1238,6 +1238,10 @@ constexpr float trackButtonX = 18.0f;
 constexpr float trackButtonY = 304.0f;
 constexpr float trackButtonWidth = 282.0f;
 constexpr float trackButtonHeight = 46.0f;
+constexpr float drivelineButtonX = 18.0f;
+constexpr float drivelineButtonY = 360.0f;
+constexpr float drivelineButtonWidth = 282.0f;
+constexpr float drivelineButtonHeight = 46.0f;
 
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
@@ -1254,6 +1258,8 @@ struct Options {
     bool gearboxExplicit{};
     TrackId track{TrackId::oval};
     bool trackExplicit{};
+    DriveLayout driveline{DriveLayout::allWheelDrive};
+    bool drivelineExplicit{};
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
     ExhaustSource source{ExhaustSource::runner};
 };
@@ -1692,6 +1698,7 @@ public:
         ghostAvailable_ = false;
     }
     void setTrackChoiceLabel(std::string label) { trackChoiceLabel_ = std::move(label); }
+    void setDrivelineChoiceLabel(std::string label) { drivelineChoiceLabel_ = std::move(label); }
     void setGhost(LapGhost ghost) {
         ghost_ = std::move(ghost);
         ghostAvailable_ = !ghost_.samples.empty();
@@ -3679,6 +3686,14 @@ private:
         const std::string trackHint = "CLICK / F3";
         addText(b, fontInfo_, trackButtonX + trackButtonWidth - 10.0f - textWidth(fontInfo_, trackHint, 1.25f),
                 trackButtonY + 25.0f, 1.25f, trackHint, muted);
+        // Clickable driveline AWD/RWD/FWD selector beneath the track selector.
+        addRect(b, drivelineButtonX, drivelineButtonY, drivelineButtonWidth, drivelineButtonHeight, panel);
+        addRect(b, drivelineButtonX, drivelineButtonY, drivelineButtonWidth, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+        addText(b, fontInfo_, drivelineButtonX + 12.0f, drivelineButtonY + 7.0f, 1.25f, "DRIVELINE", muted);
+        addText(b, fontInfo_, drivelineButtonX + 12.0f, drivelineButtonY + 23.0f, 1.75f, drivelineChoiceLabel_, accent);
+        const std::string drivelineHint = "CLICK / F4";
+        addText(b, fontInfo_, drivelineButtonX + drivelineButtonWidth - 10.0f - textWidth(fontInfo_, drivelineHint, 1.25f),
+                drivelineButtonY + 25.0f, 1.25f, drivelineHint, muted);
         if (dynoVisible_) drawDynoChart(frame, b);
         if (gaugesVisible_) drawGaugeCluster(frame, b);
         // Modern glass HUD track map in the lower-left corner of the main viewport.
@@ -3706,7 +3721,7 @@ private:
         const std::string engineLabel = engineLabelFor(frame.visual);
         const bool compactLabel = engineLabel == "INLINE-6" || engineLabel == "BOXER-6" || engineLabel == "INLINE-4";
         addText(b, fontInfo_, sx + 18, y, (compactLabel ? 1.52f : 1.75f) * layoutK,
-                "DRIVELINE VIEW  /  14-DOF AWD " + engineLabel, accent);
+                "DRIVELINE VIEW  /  14-DOF " + std::string(driveLayoutLabel(frame.visual.layout)) + " " + engineLabel, accent);
         y += 34.0f * layoutK;
         // Speed and gear.
         addText(b, fontInfo_, sx + 18, y - 4.0f * layoutK, 4.8f * layoutK, fixed(frame.telemetry.speedKmh, 1), white);
@@ -3791,7 +3806,7 @@ private:
         else if (gearboxType_ == GearboxType::automatic) shiftGuide = "AUTO SHIFT";
         addText(b, fontInfo_, sx + 18, guideLine, hudSmall, shiftGuide, muted); guideLine += 19.0f;
         addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "SPACE HANDBRAKE  R REV  BKSP RESET", muted); guideLine += 19.0f;
-        addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "G DYNO  H GAUGES  F1/F2 SELECT", muted);
+        addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "G DYNO  H GAUGES  F1-F4 SELECT", muted);
         // Bottom status.
         const float bottom = height - 88.0f;
         addText(b, fontInfo_, sx + 18, bottom, hudSmall,
@@ -3861,6 +3876,7 @@ private:
     std::string driver_;
     std::string engineChoiceLabel_{"V8"};
     std::string trackChoiceLabel_{"OVAL"};
+    std::string drivelineChoiceLabel_{"AWD"};
     GearboxType gearboxType_{GearboxType::dct};
     std::string gearboxChoiceLabel_{"DCT"};
     DynoView dynoView_;
@@ -4010,6 +4026,7 @@ public:
         if (options_.threads == 0) options_.threads = defaultWorkerCount();
         drivePreset_ = options_.preset.empty() ? defaultDrivePreset() : loadDrivePreset(options_.preset);
         if (options_.trackExplicit) applyTrackPreset(drivePreset_, executablePath_, options_.track);
+        if (options_.drivelineExplicit) applyDriveLayout(drivePreset_, options_.driveline);
         trackChoice_ = 0;
         trackChoiceId_ = std::string(trackPresets.front().idName);
         trackChoiceName_ = std::string(trackPresets.front().label);
@@ -4102,6 +4119,7 @@ public:
             dynoButtonPressed_ = false;
             gaugeButtonPressed_ = false;
             trackButtonPressed_ = false;
+            drivelineButtonPressed_ = false;
             syncInput();
             return 0;
         case WM_LBUTTONDOWN: {
@@ -4133,8 +4151,13 @@ public:
                     trackButtonPressed_ = true;
                     return 0;
                 }
+                if (mx >= static_cast<int>(drivelineButtonX) && mx <= static_cast<int>(drivelineButtonX + drivelineButtonWidth)
+                    && my >= static_cast<int>(drivelineButtonY) && my <= static_cast<int>(drivelineButtonY + drivelineButtonHeight)) {
+                    drivelineButtonPressed_ = true;
+                    return 0;
+                }
             }
-            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = trackButtonPressed_ = false;
+            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = trackButtonPressed_ = drivelineButtonPressed_ = false;
             dragging_ = true;
             lastMouseX_ = mx;
             lastMouseY_ = my;
@@ -4143,14 +4166,15 @@ public:
         }
         case WM_LBUTTONUP: {
             if (engineButtonPressed_ || gearboxButtonPressed_ || dynoButtonPressed_
-                || gaugeButtonPressed_ || trackButtonPressed_) {
+                || gaugeButtonPressed_ || trackButtonPressed_ || drivelineButtonPressed_) {
                 const bool enginePressed = engineButtonPressed_;
                 const bool gearboxPressed = gearboxButtonPressed_;
                 const bool dynoPressed = dynoButtonPressed_;
                 const bool gaugePressed = gaugeButtonPressed_;
                 const bool trackPressed = trackButtonPressed_;
+                const bool drivelinePressed = drivelineButtonPressed_;
                 engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_
-                    = gaugeButtonPressed_ = trackButtonPressed_ = false;
+                    = gaugeButtonPressed_ = trackButtonPressed_ = drivelineButtonPressed_ = false;
                 const int mx = static_cast<int>(GET_X_LPARAM(lp));
                 const int my = static_cast<int>(GET_Y_LPARAM(lp));
                 if (enginePressed
@@ -4173,6 +4197,10 @@ public:
                     && mx >= static_cast<int>(trackButtonX) && mx <= static_cast<int>(trackButtonX + trackButtonWidth)
                     && my >= static_cast<int>(trackButtonY) && my <= static_cast<int>(trackButtonY + trackButtonHeight))
                     openTrackMenu(mx, my);
+                else if (drivelinePressed
+                    && mx >= static_cast<int>(drivelineButtonX) && mx <= static_cast<int>(drivelineButtonX + drivelineButtonWidth)
+                    && my >= static_cast<int>(drivelineButtonY) && my <= static_cast<int>(drivelineButtonY + drivelineButtonHeight))
+                    openDrivelineMenu(mx, my);
                 return 0;
             }
             dragging_ = false;
@@ -4231,6 +4259,7 @@ private:
                 if (!ghost_.samples.empty()) renderer_->setGhost(ghost_);
                 renderer_->setEngineChoiceLabel(engineChoiceName_);
                 renderer_->setTrackChoiceLabel(trackChoiceName_);
+                renderer_->setDrivelineChoiceLabel(std::string(driveLayoutLabel(drivePreset_.driveline.layout)));
                 renderer_->setGearboxChoice(options_.gearbox);
                 renderer_->setDynoVisible(dynoVisible_);
                 renderer_->setGaugesVisible(gaugesVisible_);
@@ -4276,6 +4305,7 @@ private:
         try { player_ = std::make_unique<WavePlayer>(*audio_, 0, 256); }
         catch (...) { player_.reset(); }
         frame_ = FrameState{};
+        frame_.visual.layout = drivePreset_.driveline.layout;
         error_.clear();
         keys_.fill(false);
         keyboardSteer_ = 0.0;
@@ -4518,6 +4548,57 @@ private:
         chooseGearbox((gearboxChoice_ + 1) % static_cast<int>(gearboxPresets.size()));
     }
 
+    int currentDriveLayoutIndex() const {
+        for (std::size_t i = 0; i < driveLayoutPresets.size(); ++i)
+            if (driveLayoutPresets[i].layout == drivePreset_.driveline.layout) return static_cast<int>(i);
+        return 0;
+    }
+
+    void chooseDriveLayout(int index) {
+        if (!options_.capture.empty() || finished_) return;
+        if (index < 0 || index >= static_cast<int>(driveLayoutPresets.size())) return;
+        const auto& preset = driveLayoutPresets[static_cast<std::size_t>(index)];
+        try {
+            DrivePreset next = drivePreset_;
+            applyDriveLayout(next, preset.layout);
+            drivePreset_ = std::move(next);
+        } catch (const std::exception& cause) {
+            error_ = cause.what();
+            return;
+        }
+        options_.driveline = preset.layout;
+        options_.drivelineExplicit = true;
+        startEngineSession();
+        if (renderer_) {
+            renderer_->resetEngineVisual();
+            renderer_->setDrivelineChoiceLabel(std::string(preset.label));
+        }
+    }
+
+    void cycleDriveLayout() {
+        if (!options_.capture.empty() || finished_) return;
+        chooseDriveLayout((currentDriveLayoutIndex() + 1) % static_cast<int>(driveLayoutPresets.size()));
+    }
+
+    void openDrivelineMenu(int clientX, int clientY) {
+        if (!options_.capture.empty() || finished_) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        const int current = currentDriveLayoutIndex();
+        for (std::size_t i = 0; i < driveLayoutPresets.size(); ++i) {
+            const auto& preset = driveLayoutPresets[i];
+            const std::wstring name(preset.label.begin(), preset.label.end());
+            const UINT flags = MF_STRING | (static_cast<int>(i) == current ? MF_CHECKED : 0);
+            AppendMenuW(menu, flags, static_cast<UINT>(i + 1), name.c_str());
+        }
+        POINT at{clientX, clientY};
+        ClientToScreen(window_, &at);
+        SetForegroundWindow(window_);
+        const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, window_, nullptr);
+        DestroyMenu(menu);
+        if (chosen > 0) chooseDriveLayout(chosen - 1);
+    }
+
     void chooseTrack(int index) {
         if (!options_.capture.empty() || finished_) return;
         if (index < 0 || index >= static_cast<int>(trackPresets.size())) return;
@@ -4624,6 +4705,11 @@ private:
         if (first && key == VK_F3) {
             keys_[static_cast<std::size_t>(key)] = false;
             cycleTrack();
+            return;
+        }
+        if (first && key == VK_F4) {
+            keys_[static_cast<std::size_t>(key)] = false;
+            cycleDriveLayout();
             return;
         }
         if (first && key == 'G') {
@@ -4890,6 +4976,7 @@ private:
             << "scenario=drive3d autopilot=" << (options_.autopilot ? 1 : 0)
             << "\nengine_preset=" << engineChoiceId_
             << "\ngearbox=" << gearboxId(options_.gearbox)
+            << "\ndriveline_layout=" << driveLayoutId(drivePreset_.driveline.layout)
             << "\ntrack=" << trackChoiceId_
             << "\ntrack_length_m=" << trackLength_
             << "\nbackend=opengl\nthreads=" << options_.threads
@@ -5068,6 +5155,7 @@ private:
     bool dynoButtonPressed_{};
     bool gaugeButtonPressed_{};
     bool trackButtonPressed_{};
+    bool drivelineButtonPressed_{};
     bool dynoVisible_{true};
     bool gaugesVisible_{true};
     std::mutex dynoMutex_;
@@ -5135,6 +5223,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 if (!parseTrackId(narrow, options.track))
                     throw std::invalid_argument("expected track oval, gp or drag");
                 options.trackExplicit = true;
+            }
+            else if (option == L"--driveline" || option == L"--layout") {
+                const std::wstring value = argv[++i];
+                std::string narrow;
+                narrow.reserve(value.size());
+                for (wchar_t ch : value) narrow.push_back(static_cast<char>(ch));
+                if (!parseDriveLayout(narrow, options.driveline))
+                    throw std::invalid_argument("expected driveline awd, rwd or fwd");
+                options.drivelineExplicit = true;
             }
             else if (option == L"--quality" || option == L"--graphics-quality") {
                 const std::wstring value = argv[++i];
