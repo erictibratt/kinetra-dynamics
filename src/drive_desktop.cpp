@@ -329,6 +329,8 @@ layout(location=4) in vec2 aMaterial;
 uniform mat4 uModel;
 uniform mat4 uMVP;
 uniform mat4 uLightVP;
+uniform vec3 uContactNormal;
+uniform float uContactOffset;
 out vec3 vWorld;
 out vec3 vNormal;
 out vec4 vColor;
@@ -337,15 +339,17 @@ out float vRough;
 out float vMetal;
 out vec4 vLightPos;
 void main() {
-    vec4 world = uModel * vec4(aPos, 1.0);
+    float penetration = min(0.0, dot(uContactNormal,aPos)+uContactOffset);
+    vec3 position = aPos-uContactNormal*penetration/max(dot(uContactNormal,uContactNormal),0.000001);
+    vec4 world = uModel * vec4(position, 1.0);
     vWorld = world.xyz;
-    vNormal = mat3(uModel) * aNormal;
+    vNormal = transpose(inverse(mat3(uModel))) * (penetration<0.0 ? -uContactNormal : aNormal);
     vColor = aColor;
     vUv = aUv;
     vRough = aMaterial.x;
     vMetal = aMaterial.y;
     vLightPos = uLightVP * world;
-    gl_Position = uMVP * vec4(aPos, 1.0);
+    gl_Position = uMVP * vec4(position, 1.0);
 }
 )GLSL";
 
@@ -374,7 +378,7 @@ float shadowVisibility(vec3 n) {
     vec3 p = vLightPos.xyz / vLightPos.w * 0.5 + 0.5;
     if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0) return 1.0;
     float ndl = max(dot(normalize(uLightDir), n), 0.0);
-    float bias = max(0.00055, 0.0018 * (1.0 - ndl));
+    float bias = max(0.00028, 0.00105 * (1.0 - ndl));
     const vec2 texel = vec2(1.0 / 2048.0);
     float sum = 0.0;
     for (int x = -2; x <= 2; ++x)
@@ -426,7 +430,8 @@ void main() {
     vec3 diffuse = base * (1.0 - metal);
     float nv = max(dot(n, v), 0.0);
     vec3 illuminated = diffuse * environment(n) * 0.32;
-    illuminated += environment(reflect(-v, n)) * fresnel(nv, f0) * (1.0 - 0.60 * rough);
+    vec3 reflected = mix(environment(reflect(-v, n)), vec3(0.16, 0.20, 0.26), rough * rough);
+    illuminated += reflected * fresnel(nv, f0) * (1.0 - 0.75 * rough);
     illuminated += directLight(n, v, l, diffuse, f0, vec3(5.4, 5.0, 4.4), rough)
                  * shadowVisibility(n);
     // Cool fill light from the opposite side to keep dark mechanical parts readable.
@@ -441,7 +446,13 @@ void main() {
 const char* depthVertexShader = R"GLSL(#version 330 core
 layout(location=0) in vec3 aPos;
 uniform mat4 uMVP;
-void main() { gl_Position = uMVP * vec4(aPos, 1.0); }
+uniform vec3 uContactNormal;
+uniform float uContactOffset;
+void main() {
+    vec3 position = aPos-uContactNormal*min(0.0,dot(uContactNormal,aPos)+uContactOffset)
+        /max(dot(uContactNormal,uContactNormal),0.000001);
+    gl_Position=uMVP*vec4(position,1.0);
+}
 )GLSL";
 
 const char* depthFragmentShader = R"GLSL(#version 330 core
@@ -564,14 +575,70 @@ struct Builder {
                 vertex(pc, n, color); vertex(pa, n, color); vertex(pd, n, color);
             }
         };
-        face(0, 1, 2, 3);
-        face(4, 7, 6, 5);
-        face(0, 4, 5, 1);
-        face(1, 5, 6, 2);
-        face(2, 6, 7, 3);
-        face(3, 7, 4, 0);
+        face(3, 2, 1, 0);
+        face(5, 6, 7, 4);
+        face(1, 5, 4, 0);
+        face(2, 6, 5, 1);
+        face(3, 7, 6, 2);
+        face(0, 4, 7, 3);
         model = saved;
         identityModel = savedIdentity;
+    }
+    // Chamfered rectangular extrusion with closed ends and outward face normals.
+    void beam(V3 a, V3 b, float width, float height, float bevel, Color color) {
+        const V3 axis = unit(b - a);
+        const V3 lateral = unit(cross(std::abs(axis.z) > 0.92f ? V3{0, 1, 0} : V3{0, 0, 1}, axis));
+        const V3 vertical = cross(axis, lateral);
+        const float w = width * 0.5f, h = height * 0.5f;
+        const float c = std::min({bevel, w * 0.4f, h * 0.4f});
+        const std::array<std::pair<float,float>,8> profile{{
+            {-w+c,-h},{w-c,-h},{w,-h+c},{w,h-c},
+            {w-c,h},{-w+c,h},{-w,h-c},{-w,-h+c}}};
+        const auto point = [&](V3 origin, std::size_t i) {
+            return origin + lateral * profile[i].first + vertical * profile[i].second;
+        };
+        for (std::size_t i=0; i<profile.size(); ++i) {
+            const std::size_t j=(i+1)%profile.size();
+            quad(point(a,i),point(a,j),point(b,j),point(b,i),color);
+            tri(a,point(a,j),point(a,i),color);
+            tri(b,point(b,i),point(b,j),color);
+        }
+    }
+
+    // Swept round tubing. Parallel-transport the section along a cubic route
+    // so the bends share continuous normals instead of overlapping spheres.
+    void smoothTube(const std::vector<V3>& points, float radius, Color color, int sides=14) {
+        if (points.size()<2) return;
+        std::vector<V3> curve;
+        for (std::size_t i=0; i+1<points.size(); ++i) {
+            const V3 a=points[i?i-1:i], b=points[i], c=points[i+1],
+                     d=points[std::min(i+2,points.size()-1)];
+            for (int j=0; j<8; ++j) {
+                const float t=j/8.0f, t2=t*t, t3=t2*t;
+                curve.push_back((b*2+(c-a)*t+(a*2-b*5+c*4-d)*t2+
+                                 (-a+b*3-c*3+d)*t3)*0.5f);
+            }
+        }
+        curve.push_back(points.back());
+        std::vector<V3> radial;
+        V3 side{};
+        for (std::size_t i=0; i<curve.size(); ++i) {
+            const V3 tangent=unit(curve[std::min(i+1,curve.size()-1)]-curve[i?i-1:i]);
+            side=i?unit(side-tangent*dot(side,tangent)):
+                unit(cross(tangent,std::abs(tangent.z)>0.9f?V3{1,0,0}:V3{0,0,1}));
+            const V3 binormal=cross(tangent,side);
+            for (int j=0; j<sides; ++j) {
+                const float a=6.283185307f*j/sides;
+                radial.push_back(side*std::cos(a)+binormal*std::sin(a));
+            }
+        }
+        for (std::size_t i=0; i+1<curve.size(); ++i) for (int j=0; j<sides; ++j) {
+            const int k=(j+1)%sides;
+            const auto v=[&](std::size_t r,int q) {
+                const V3 n=radial[r*sides+q]; vertex(curve[r]+n*radius,n,color);
+            };
+            v(i,j); v(i,k); v(i+1,k); v(i,j); v(i+1,k); v(i+1,j);
+        }
     }
     void cylinder(V3 a, V3 b, float r0, float r1, int segments, Color color, bool caps = true) {
         const V3 axis = b - a;
@@ -677,8 +744,8 @@ struct Builder {
                 const V3 p00 = point(r0, y0, a0), p01 = point(r0, y0, a1);
                 const V3 p10 = point(r1, y1, a0), p11 = point(r1, y1, a1);
                 const V3 n0 = normal(a0), n1 = normal(a1);
-                vertex(p00, n0, color); vertex(p01, n1, color); vertex(p11, n1, color);
-                vertex(p00, n0, color); vertex(p11, n1, color); vertex(p10, n0, color);
+                vertex(p00, n0, color); vertex(p11, n1, color); vertex(p01, n1, color);
+                vertex(p00, n0, color); vertex(p10, n0, color); vertex(p11, n1, color);
             }
         }
     }
@@ -770,7 +837,12 @@ std::string fixed(double value, int decimals = 0) {
 struct VisualEngineInfo {
     bool valid{};
     int count{};
-    double stroke{}, rod{}, bankAngle{}, bore{0.0845};
+    double stroke{}, rod{}, bankAngle{}, bore{0.0845}, finalDrive{3.73};
+    DriveLayout layout{DriveLayout::allWheelDrive};
+    int intakeBranches{1}, intakePlenums{1};
+    double intakeDiameter{0.043}, exhaustDiameter{0.039}, throttleDiameter{0.079}, airboxDiameter{0.083};
+    double tailDiameter{0.062}, mufflerLength{0.26}, mufflerDiameter{0.108}, collectorVolume{0.0011};
+    double resonatorLength{0.14}, resonatorDiameter{0.024}, crossover{}, crossoverDiameter{0.044};
     ValveTiming intake{}, exhaust{};
     std::array<double, 16> station{}, bankAngleCyl{}, phase{};
     std::array<int, 16> cylinderBank{};
@@ -909,6 +981,23 @@ private:
             visual.rod = session.engine().config().rod;
             visual.bankAngle = session.engine().config().bankAngle;
             visual.bore = session.engine().config().bore;
+            visual.finalDrive=session.driveline().config().finalDrive;
+            visual.layout=session.driveline().config().layout;
+            const auto& engineConfig=session.engine().config();
+            visual.intakeBranches=engineConfig.intakeBranches();
+            visual.intakePlenums=engineConfig.intakePlenums();
+            visual.intakeDiameter=engineConfig.intakeDiameter;
+            visual.exhaustDiameter=engineConfig.exhaustDiameter;
+            visual.throttleDiameter=engineConfig.throttleDiameter;
+            visual.airboxDiameter=engineConfig.airboxDiameter;
+            visual.tailDiameter=engineConfig.tailDiameter;
+            visual.mufflerLength=engineConfig.mufflerLength;
+            visual.mufflerDiameter=engineConfig.mufflerDiameter;
+            visual.collectorVolume=engineConfig.collectorVolume;
+            visual.resonatorLength=engineConfig.resonatorLength;
+            visual.resonatorDiameter=engineConfig.resonatorDiameter;
+            visual.crossover=engineConfig.crossover;
+            visual.crossoverDiameter=engineConfig.crossoverDiameter;
             visual.intake = session.engine().config().intake;
             visual.exhaust = session.engine().config().exhaust;
             const auto layout = geometry(session.engine().config());
@@ -1058,7 +1147,7 @@ struct CameraSettings {
     int mode{};
     float orbitYaw{2.35f};
     float orbitPitch{0.30f};
-    float orbitDistance{6.4f};
+    float orbitDistance{5.8f};
 };
 
 class Renderer {
@@ -1114,12 +1203,16 @@ public:
         uAlpha_ = gl_->GetUniformLocation(program_, "uAlpha");
         uUnlit_ = gl_->GetUniformLocation(program_, "uUnlit");
         uTextMode_ = gl_->GetUniformLocation(program_, "uTextMode");
+        uContactNormal_=gl_->GetUniformLocation(program_,"uContactNormal");
+        uContactOffset_=gl_->GetUniformLocation(program_,"uContactOffset");
         uUseShadow_ = gl_->GetUniformLocation(program_, "uUseShadow");
         uShadowMap_ = gl_->GetUniformLocation(program_, "uShadowMap");
         uFont_ = gl_->GetUniformLocation(program_, "uFont");
         skyHorizon_ = gl_->GetUniformLocation(skyProgram_, "uHorizon");
         skyZenith_ = gl_->GetUniformLocation(skyProgram_, "uZenith");
         depthMVP_ = gl_->GetUniformLocation(depthProgram_, "uMVP");
+        depthContactNormal_=gl_->GetUniformLocation(depthProgram_,"uContactNormal");
+        depthContactOffset_=gl_->GetUniformLocation(depthProgram_,"uContactOffset");
         gl_->GenVertexArrays(1, &staticVao_);
         gl_->GenBuffers(1, &staticVbo_);
         gl_->GenVertexArrays(1, &dynamicVao_);
@@ -1173,9 +1266,9 @@ public:
             if (skyVao_) gl_->DeleteVertexArrays(1, &skyVao_);
             if (staticVbo_) gl_->DeleteBuffers(1, &staticVbo_);
             if (dynamicVbo_) gl_->DeleteBuffers(1, &dynamicVbo_);
-            for (GLuint vao : {carStaticVao_, carStaticTransVao_, wheelVao_, caliperVao_})
+            for (GLuint vao : {carStaticVao_, carStaticTransVao_, wheelVao_, tireVao_, caliperVao_})
                 if (vao) gl_->DeleteVertexArrays(1, &vao);
-            for (GLuint vbo : {carStaticVbo_, carStaticTransVbo_, wheelVbo_, caliperVbo_})
+            for (GLuint vbo : {carStaticVbo_, carStaticTransVbo_, wheelVbo_, tireVbo_, caliperVbo_})
                 if (vbo) gl_->DeleteBuffers(1, &vbo);
             if (program_) gl_->DeleteProgram(program_);
             if (skyProgram_) gl_->DeleteProgram(skyProgram_);
@@ -1266,7 +1359,8 @@ public:
         ensureSceneTarget();
         Camera c = makeCamera(frame, camera);
         const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
-        const M4 projection = M4::perspective(c.fov, aspect, 0.08f, 450.0f);
+        M4 projection = M4::perspective(c.fov, aspect, 0.08f, 450.0f);
+        if(camera.mode!=0) projection.m[8]+=std::min(0.30f,342.0f/static_cast<float>(width_));
         const M4 view = M4::lookAt(c.eye, c.target, c.up);
         const M4 viewProjection = projection * view;
         const V3 carPosition{static_cast<float>(frame.vehicle.x), static_cast<float>(frame.vehicle.y), static_cast<float>(frame.vehicle.z)};
@@ -1284,7 +1378,7 @@ public:
         const V3 lightDir = unit(V3{0.45f, -0.55f, 0.78f});
         const V3 shadowCenter = carPosition + V3{0, 0, 0.15f};
         const M4 lightView = M4::lookAt(shadowCenter + lightDir * 26.0f, shadowCenter, V3{0, 0, 1});
-        const M4 lightProjection = M4::ortho3D(-7.0f, 7.0f, -7.0f, 7.0f, 1.0f, 60.0f);
+        const M4 lightProjection = M4::ortho3D(-5.0f, 5.0f, -5.0f, 5.0f, 18.0f, 36.0f);
         const M4 lightVP = lightProjection * lightView;
         if (shadowFbo_) {
             gl_->BindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
@@ -1296,7 +1390,9 @@ public:
             gl_->UseProgram(depthProgram_);
             drawShadowMesh(carStaticVao_, carStaticMesh_, carPose, lightVP);
             for (int i = 0; i < 4; ++i) {
-                drawShadowMesh(wheelVao_, wheelMesh_, frameWheelTransforms_[static_cast<std::size_t>(i)], lightVP);
+                const auto index=static_cast<std::size_t>(i);
+                drawShadowMesh(wheelVao_, wheelMesh_, frameWheelTransforms_[index], lightVP);
+                drawShadowMesh(tireVao_,tireMesh_,frameWheelTransforms_[index],lightVP,contactNormal_[index],contactOffset_[index]);
                 drawShadowMesh(caliperVao_, caliperMesh_, frameUprightTransforms_[static_cast<std::size_t>(i)], lightVP);
             }
             drawShadowBatch(carOpaque, carPose, lightVP);
@@ -1335,7 +1431,9 @@ public:
         drawMesh(staticVao_, staticMesh_, M4::identity(), viewProjection, 1.0f, false);
         drawMesh(carStaticVao_, carStaticMesh_, carPose, viewProjection, 1.0f, false);
         for (int i = 0; i < 4; ++i) {
-            drawMesh(wheelVao_, wheelMesh_, frameWheelTransforms_[static_cast<std::size_t>(i)], viewProjection, 1.0f, false);
+            const auto index=static_cast<std::size_t>(i);
+            drawMesh(wheelVao_, wheelMesh_, frameWheelTransforms_[index], viewProjection, 1.0f, false);
+            drawMesh(tireVao_,tireMesh_,frameWheelTransforms_[index],viewProjection,1.0f,false,contactNormal_[index],contactOffset_[index]);
             drawMesh(caliperVao_, caliperMesh_, frameUprightTransforms_[static_cast<std::size_t>(i)], viewProjection, 1.0f, false);
         }
         drawBatch(carOpaque, carPose, viewProjection, 1.0f, false);
@@ -1416,6 +1514,7 @@ public:
     bool vsyncEnabled() const { return vsync_; }
     std::size_t skidVertexCount() const { return skidMarks_.vertices.size(); }
     double profileBuildMs{}, profileShadowMs{}, profileSceneMs{}, profileHudMs{};
+    double wheelCenterError{}, wheelSteerError{}, wheelCamberError{};
 
 private:
     struct Camera { V3 eye, target, up; float fov{1.03f}; };
@@ -1616,12 +1715,15 @@ private:
         return {static_cast<GLsizei>(builder.vertices.size())};
     }
 
-    void drawShadowMesh(GLuint vao, const MeshInfo& mesh, const M4& model, const M4& lightVP) {
+    void drawShadowMesh(GLuint vao, const MeshInfo& mesh, const M4& model, const M4& lightVP,
+                        V3 contact={},float offset=0) {
         if (!mesh.count || !vao) return;
         gl_->BindVertexArray(vao);
         gl_->UseProgram(depthProgram_);
         const M4 mvp = lightVP * model;
         gl_->UniformMatrix4fv(depthMVP_, 1, GL_FALSE, mvp.m);
+        gl_->Uniform3f(depthContactNormal_,contact.x,contact.y,contact.z);
+        gl_->Uniform1f(depthContactOffset_,offset);
         glDrawArrays(GL_TRIANGLES, 0, mesh.count);
         gl_->BindVertexArray(0);
     }
@@ -1758,13 +1860,16 @@ private:
         gl_->UniformMatrix4fv(uLightVP_, 1, GL_FALSE, lightVP.m);
     }
 
-    void drawMesh(GLuint vao, const MeshInfo& mesh, const M4& model, const M4& vp, float alpha, bool unlit) {
+    void drawMesh(GLuint vao, const MeshInfo& mesh, const M4& model, const M4& vp, float alpha, bool unlit,
+                  V3 contact={},float offset=0) {
         if (!mesh.count) return;
         gl_->BindVertexArray(vao);
         gl_->UseProgram(program_);
         const M4 mvp = vp * model;
         gl_->UniformMatrix4fv(uModel_, 1, GL_FALSE, model.m);
         gl_->UniformMatrix4fv(uMVP_, 1, GL_FALSE, mvp.m);
+        gl_->Uniform3f(uContactNormal_,contact.x,contact.y,contact.z);
+        gl_->Uniform1f(uContactOffset_,offset);
         gl_->Uniform1f(uAlpha_, alpha);
         gl_->Uniform1i(uUnlit_, unlit ? 1 : 0);
         gl_->Uniform1i(uTextMode_, 0);
@@ -1843,7 +1948,7 @@ private:
         if (camera.mode == 3) {
             // Engine bay and gearbox inspection camera.
             const V3 target = local({-0.78, 0.0, -0.03});
-            result.eye = local({-2.35, -1.55, 1.00});
+            result.eye = local({-2.65, -1.75, 1.17});
             result.target = target;
             result.up = {0, 0, 1};
             result.fov = 0.84f;
@@ -1965,39 +2070,111 @@ private:
 
     void ensureCarStaticMeshes(const VisualEngineInfo& info) {
         if (carStaticBuilt_ || !info.valid || info.count <= 0) return;
-        Builder carOpaque, carTransparent, wheel, caliper;
-        buildStaticCarParts(info, carOpaque, carTransparent, wheel, caliper);
+        Builder carOpaque, carTransparent, wheel, tireMesh, caliper;
+        buildStaticCarParts(info, carOpaque, carTransparent, wheel, tireMesh, caliper);
         carStaticMesh_ = uploadMesh(carStaticVao_, carStaticVbo_, carOpaque);
         carStaticTransMesh_ = uploadMesh(carStaticTransVao_, carStaticTransVbo_, carTransparent);
         wheelMesh_ = uploadMesh(wheelVao_, wheelVbo_, wheel);
+        tireMesh_ = uploadMesh(tireVao_, tireVbo_, tireMesh);
         caliperMesh_ = uploadMesh(caliperVao_, caliperVbo_, caliper);
         carStaticBuilt_ = true;
     }
 
+    V3 engineMount(const VisualEngineInfo& info) const {
+        float rearStation=0;
+        for (int i=0;i<info.count;++i) rearStation=std::min(rearStation,static_cast<float>(info.station[i]));
+        return {-static_cast<float>(config_.cgToRear)+0.30f-rearStation,0,-0.08f};
+    }
+    V3 axleDifferential(int axle) const {
+        return {static_cast<float>(axle==0?config_.cgToFront:-config_.cgToRear),0,-0.12f};
+    }
+    float pivotY() const { return static_cast<float>(config_.trackWidth)*0.29f; }
+
     void buildStaticCarParts(const VisualEngineInfo& info, Builder& carOpaque, Builder& carTransparent,
-                             Builder& wheel, Builder& caliper) {
+                             Builder& wheel, Builder& tireMesh, Builder& caliper) {
+        (void)carTransparent;
         const float radius = static_cast<float>(config_.tire.radius);
         const float width = 0.27f;
-        const V3 engineOrigin{-0.72f, 0.0f, -0.08f};
-        // --- Open tubular chassis frame (car local) ---
+        const V3 engineOrigin=engineMount(info);
+        // Aluminum space-frame structure: sill sections, bulkheads, cradles and cast suspension nodes.
         {
-            const Color frame = material(0.050f, 0.060f, 0.074f, 0.42f, 0.62f);
-            const Color frameAccent = material(0.42f, 0.045f, 0.035f, 0.38f, 0.40f);
-            const float railY = 0.56f;
-            carOpaque.box({0.02f, railY, -0.285f}, {1.94f, 0.042f, 0.045f}, frame);
-            carOpaque.box({0.02f, -railY, -0.285f}, {1.94f, 0.042f, 0.045f}, frame);
-            carOpaque.box({0.15f, railY + 0.03f, -0.10f}, {1.42f, 0.030f, 0.032f}, frame);
-            carOpaque.box({0.15f, -railY - 0.03f, -0.10f}, {1.42f, 0.030f, 0.032f}, frame);
-            for (float x : {-1.82f, -1.14f, -0.42f, 0.48f, 1.20f, 1.51f, 1.84f}) {
-                carOpaque.box({x, 0.0f, -0.285f}, {0.035f, railY, 0.038f}, frame);
-                carOpaque.box({x, 0.0f, -0.10f}, {0.028f, railY + 0.03f, 0.030f}, frame);
+            const float f=static_cast<float>(config_.cgToFront), r=-static_cast<float>(config_.cgToRear);
+            const float p=pivotY(), sill=static_cast<float>(config_.trackWidth)*0.39f;
+            const Color alloy=material(0.43f,0.47f,0.49f,0.45f,0.84f);
+            const Color cast=material(0.30f,0.33f,0.35f,0.52f,0.78f);
+            const Color floor=material(0.21f,0.24f,0.26f,0.58f,0.7f);
+            const Color bolt=material(0.16f,0.18f,0.19f,0.32f,0.92f);
+            float forwardStation=0;
+            for(int i=0;i<info.count;++i) forwardStation=std::max(forwardStation,static_cast<float>(info.station[i]));
+            const float firewall=std::max(r+0.93f,engineOrigin.x+forwardStation+0.37f), toe=f-0.60f;
+            for(float sign:{-1.0f,1.0f}) {
+                const float y=sign*sill, inner=sign*p;
+                carOpaque.beam({firewall,y,-0.29f},{toe,y,-0.29f},0.14f,0.16f,0.018f,alloy);
+                carOpaque.beam({firewall,y,-0.19f},{toe,y,-0.19f},0.12f,0.065f,0.012f,alloy);
+                // Open door apertures and firewall towers retain the cabin load paths.
+                carOpaque.beam({toe,y,-0.23f},{toe-0.23f,y,0.28f},0.095f,0.080f,0.012f,alloy);
+                carOpaque.beam({firewall,y,-0.23f},{firewall-0.04f,y,0.34f},0.10f,0.084f,0.012f,alloy);
+                carOpaque.beam({toe-0.23f,y,0.28f},{firewall-0.04f,y,0.34f},0.060f,0.065f,0.010f,alloy);
+                carOpaque.beam({firewall,y,-0.29f},{r,sign*(p+0.055f),-0.27f},0.085f,0.10f,0.014f,alloy);
+                carOpaque.beam({toe,y,-0.29f},{f,inner,-0.27f},0.085f,0.10f,0.014f,alloy);
+                for(float axle:{f,r}) {
+                    const float outerEnd=axle+(axle>0?0.80f:-0.83f);
+                    carOpaque.beam({axle,inner,-0.27f},{outerEnd,sign*0.43f,-0.23f},0.085f,0.085f,0.012f,alloy);
+                    carOpaque.beam({axle-0.23f,inner,-0.27f},{axle+0.23f,inner,-0.27f},0.090f,0.09f,0.012f,cast);
+                    carOpaque.beam({axle-0.18f,inner,-0.04f},{axle+0.18f,inner,-0.04f},0.083f,0.075f,0.012f,cast);
+                    for(float dx:{-0.20f,0.20f}) {
+                        carOpaque.beam({axle+dx,inner,-0.27f},{axle+dx*0.8f,inner,-0.04f},0.065f,0.066f,0.012f,cast);
+                        carOpaque.beam({axle+dx*0.8f,inner,-0.04f},{axle,inner,0.115f},0.065f,0.054f,0.010f,cast);
+                        carOpaque.cylinder({axle+dx,inner-0.035f,-0.235f},{axle+dx,inner+0.035f,-0.235f},0.014f,0.014f,8,bolt);
+                    }
+                    carOpaque.cylinder({axle,inner,0.095f},{axle,inner,0.135f},0.068f,0.056f,18,cast);
+                    carOpaque.beam({axle,inner,0.105f},{axle+(axle>0?-0.43f:0.43f),y,-0.19f},0.058f,0.060f,0.010f,alloy);
+                }
+                carOpaque.box({(firewall+toe)*0.5f,y*0.55f,-0.335f},{(toe-firewall)*0.5f,0.17f,0.013f},floor);
             }
-            for (float sign : {-1.0f, 1.0f}) {
-                carOpaque.cylinder({-1.78f, sign * railY, -0.285f}, {-1.14f, sign * 0.28f, -0.10f}, 0.022f, 0.022f, 10, frameAccent);
-                carOpaque.cylinder({1.84f, sign * railY, -0.285f}, {1.51f, sign * 0.30f, -0.10f}, 0.022f, 0.022f, 10, frameAccent);
-                carOpaque.cylinder({1.84f, sign * railY, -0.285f}, {1.20f, sign * 0.28f, -0.10f}, 0.020f, 0.020f, 10, frame);
-                carOpaque.cylinder({-0.95f, sign * 0.14f, -0.20f}, {1.32f, sign * 0.14f, -0.20f}, 0.022f, 0.022f, 10, frame);
+            for(float x:{f+0.80f,r-0.83f,f-0.27f,r-0.26f,firewall,toe}) {
+                carOpaque.beam({x,-p,-0.27f},{x,p,-0.27f},0.075f,0.085f,0.012f,alloy);
             }
+            carOpaque.beam({firewall,-sill,0.20f},{firewall,sill,0.20f},0.070f,0.085f,0.012f,alloy);
+            carOpaque.beam({toe,-sill,0.13f},{toe,sill,0.13f},0.070f,0.065f,0.012f,alloy);
+            // The documented three front heat exchangers fill the otherwise open crash bay.
+            // Their coolant circuit is a packaging model; the engine's wall heat model is independent.
+            const Color core=material(0.10f,0.12f,0.13f,0.75f,0.48f);
+            const Color fin=material(0.28f,0.31f,0.33f,0.54f,0.68f);
+            const Color hose=material(0.025f,0.028f,0.032f,0.87f,0.0f);
+            const auto radiator=[&](float x,float y,float halfWidth,float bottom,float top) {
+                const float h=(top-bottom)*0.5f, z=(top+bottom)*0.5f;
+                carOpaque.box({x,y,z},{0.035f,halfWidth,h},core);
+                for(float side:{-1.f,1.f}) {
+                    carOpaque.beam({x,y+side*halfWidth,bottom},{x,y+side*halfWidth,top},0.08f,0.035f,0.006f,alloy);
+                    carOpaque.beam({x,y-halfWidth,z+side*h},{x,y+halfWidth,z+side*h},0.025f,0.025f,0.004f,alloy);
+                }
+                for(int row=1;row<20;++row) {
+                    const float fz=bottom+(top-bottom)*row/20.f;
+                    carOpaque.box({x+0.037f,y,fz},{0.003f,halfWidth-0.018f,0.0016f},fin);
+                }
+                carOpaque.beam({x,y-halfWidth*0.72f,bottom},{x,y-halfWidth*0.72f,-0.27f},0.030f,0.030f,0.006f,cast);
+                carOpaque.beam({x,y+halfWidth*0.72f,bottom},{x,y+halfWidth*0.72f,-0.27f},0.030f,0.030f,0.006f,cast);
+            };
+            for(float x:{f+0.39f,f+0.52f})
+                carOpaque.beam({x,-0.45f,-0.27f},{x,0.45f,-0.27f},0.055f,0.065f,0.009f,alloy);
+            radiator(f+0.52f,0,0.21f,-0.20f,0.015f);
+            for(float sign:{-1.f,1.f}) {
+                radiator(f+0.39f,sign*0.40f,0.145f,-0.19f,0.095f);
+                const V3 port{f+0.35f,sign*0.28f,-0.13f};
+                carOpaque.smoothTube({port,{f+0.14f,sign*0.29f,-0.22f},
+                    {toe,sign*0.22f,-0.26f},{firewall,sign*0.22f,-0.26f},
+                    {engineOrigin.x+0.13f,sign*0.10f,engineOrigin.z-0.015f}},0.016f,hose,12);
+                carOpaque.smoothTube({{f+0.48f,sign*0.19f,-0.14f},port},0.012f,hose,12);
+                // Engine and gearbox mount brackets transfer loads into the rear cradle.
+                const float mountX=engineOrigin.x+0.09f;
+                const float mountT=std::clamp((mountX-firewall)/(r-firewall),0.f,1.f);
+                const float mountY=sign*std::lerp(sill,p+0.055f,mountT);
+                carOpaque.beam({mountX,sign*0.09f,engineOrigin.z-0.07f},
+                    {mountX,mountY,-0.27f},0.047f,0.044f,0.008f,cast);
+                carOpaque.cylinder({r-0.25f,sign*0.13f,-0.255f},{r-0.25f,sign*0.13f,-0.17f},0.038f,0.032f,16,hose);
+            }
+
         }
         if (info.count > 0) {
             const float bore = static_cast<float>(info.bore > 0.0 ? info.bore : 0.0845);
@@ -2011,127 +2188,211 @@ private:
                 }
             }
             const float inlineLength = maxStation - minStation + 0.16f;
-            const Color sleeveColor = material(0.48f, 0.54f, 0.60f, 0.22f, 0.88f, 0.24f);
-            if (inlineLayout) {
-                carTransparent.box({engineOrigin.x, engineOrigin.y, engineOrigin.z + 0.15f},
-                    {std::max(0.19f, inlineLength), 0.15f, 0.12f},
-                    material(0.34f, 0.38f, 0.43f, 0.30f, 0.85f, 0.10f));
-            } else {
-                for (float sideSign : {-1.0f, 1.0f}) {
-                    const float rot = sideSign * 0.5f * static_cast<float>(info.bankAngle * degrees);
-                    const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
-                    const V3 bankCenter = engineOrigin + axis * 0.15f;
-                    carTransparent.box({bankCenter.x, bankCenter.y, bankCenter.z}, {0.19f, 0.075f, 0.12f},
-                        material(0.34f, 0.38f, 0.43f, 0.30f, 0.85f, 0.10f), M4::rotX(rot));
+            const float deck=static_cast<float>(info.rod+0.5*info.stroke)+0.028f;
+            const Color cast=material(0.39f,0.42f,0.44f,0.49f,0.83f);
+            const Color machined=material(0.56f,0.60f,0.62f,0.27f,0.92f);
+            const Color gasket=material(0.075f,0.08f,0.085f,0.64f,0.12f);
+            const float x0=engineOrigin.x+minStation-0.045f, x1=engineOrigin.x+maxStation+0.045f;
+            carOpaque.beam({x0,0,engineOrigin.z-0.073f},{x1,0,engineOrigin.z-0.073f},0.14f,0.056f,0.012f,cast);
+            // Sectioned crankcase, ribs and cylinder head rails preserve a window into the moving assembly.
+            for(int i=0;i<info.count;++i) {
+                const float rot=static_cast<float>(info.bankAngleCyl[i]);
+                const V3 axis{0,std::sin(rot),std::cos(rot)}, side{0,std::cos(rot),-std::sin(rot)};
+                const V3 base{engineOrigin.x+static_cast<float>(info.station[i]),0,engineOrigin.z};
+                const M4 bank=M4::rotX(-rot);
+                carOpaque.box(base+axis*(deck+0.022f),{bore*0.51f,bore*0.73f,0.018f},cast,bank);
+                carOpaque.box(base+axis*(deck+0.002f),{bore*0.51f,bore*0.72f,0.003f},gasket,bank);
+                for(float sign:{-1.f,1.f}) {
+                    const V3 edge=base+side*(sign*bore*0.58f);
+                    carOpaque.beam(edge+axis*0.07f,edge+axis*(deck-0.008f),0.018f,0.018f,0.005f,cast);
+                    carOpaque.cylinder(edge+axis*(deck+0.037f),edge+axis*(deck+0.047f),0.008f,0.008f,8,machined);
+                    carOpaque.beam(edge+axis*(deck+0.045f)+V3{-bore*0.47f,0,0},
+                                   edge+axis*(deck+0.045f)+V3{bore*0.47f,0,0},0.021f,0.024f,0.005f,cast);
                 }
-            }
-            for (int i = 0; i < info.count && i < 16; ++i) {
-                const float rot = static_cast<float>(info.bankAngleCyl[i]);
-                const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
-                const V3 base{engineOrigin.x + static_cast<float>(info.station[i]), engineOrigin.y, engineOrigin.z};
-                carTransparent.cylinder(base + axis * 0.055f, base + axis * 0.245f, bore * 0.52f, bore * 0.52f, 18,
-                                        sleeveColor, false);
+                // Visible machined deck collar; hollow cross-section instead of a solid cylinder.
+                carOpaque.cylinder(base+axis*(deck-0.022f),base+axis*(deck-0.004f),bore*0.53f,bore*0.53f,24,machined,false);
             }
             const Color intakeMetal = material(0.45f, 0.49f, 0.54f, 0.32f, 0.90f);
-            const Color exhaustMetal = material(0.55f, 0.28f, 0.11f, 0.34f, 0.88f);
-            const Color exhaustHeat = material(0.26f, 0.14f, 0.08f, 0.42f, 0.80f);
+            const Color exhaustMetal = material(0.48f,0.36f,0.23f,0.37f,0.88f);
+            const Color exhaustHeat = material(0.39f,0.35f,0.30f,0.48f,0.82f);
             const Color chrome = material(0.72f, 0.75f, 0.79f, 0.16f, 0.98f);
             const Color dark = material(0.055f, 0.065f, 0.080f, 0.46f, 0.58f);
-            carOpaque.box({engineOrigin.x, 0.0f, 0.125f},
-                          {inlineLayout ? std::max(0.16f, inlineLength * 0.88f) : 0.16f, 0.115f, 0.035f}, intakeMetal);
-            for (int i = 0; i < info.count; ++i) {
-                const float x = engineOrigin.x + static_cast<float>(info.station[i]);
-                const float sideSign = inlineLayout
-                    ? (info.cylinderBank[i] == 0 ? -1.0f : 1.0f)
-                    : (info.bankAngleCyl[i] >= 0 ? 1.0f : -1.0f);
-                if (inlineLayout) {
-                    carOpaque.cylinder({x, 0.0f, 0.15f}, {x, 0.0f, 0.205f},
-                                       0.020f, 0.016f, 12, intakeMetal);
-                    const V3 start{x, sideSign * 0.11f, 0.02f};
-                    const V3 middle{x - 0.04f, sideSign * 0.27f, -0.055f};
-                    const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
-                    carOpaque.tube({start, middle, collector}, 0.016f, exhaustMetal, 10);
-                } else {
-                    carOpaque.cylinder({x, sideSign * 0.04f, 0.15f}, {x, sideSign * 0.075f, 0.205f},
-                                       0.020f, 0.016f, 12, intakeMetal);
-                    const V3 start{x, sideSign * 0.16f, 0.02f};
-                    const V3 middle{x - 0.04f, sideSign * 0.29f, -0.055f};
-                    const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
-                    carOpaque.tube({start, middle, collector}, 0.016f, exhaustMetal, 10);
+            const bool opposed=std::abs(info.bankAngle)>150.0;
+            const float plenumZ=engineOrigin.z+(opposed?0.23f:deck+0.12f);
+            const float lengthX=std::max(0.24f,inlineLength);
+            for(int plenum=0;plenum<info.intakePlenums;++plenum) {
+                const float y=info.intakePlenums==1?0.f:(plenum==0?-0.051f:0.051f);
+                const float width=info.intakePlenums==1?0.18f:0.086f;
+                carOpaque.beam({engineOrigin.x-lengthX*0.5f,y,plenumZ},
+                               {engineOrigin.x+lengthX*0.5f,y,plenumZ},width,0.070f,0.016f,dark);
+            }
+            const float intakeRadius=static_cast<float>(info.intakeDiameter*0.5+0.0015);
+            const float headerRadius=static_cast<float>(info.exhaustDiameter*0.5+0.0015);
+            const float throatRadius=static_cast<float>(info.throttleDiameter*0.5+0.0025);
+            const float airboxRadius=static_cast<float>(info.airboxDiameter*0.5+0.0015);
+            for(int branch=0;branch<info.intakeBranches;++branch) {
+                const float sign=info.intakeBranches==1?1.f:(branch==0?-1.f:1.f);
+                const V3 throttle{engineOrigin.x+lengthX*0.5f,info.intakeBranches==1?0.f:sign*0.055f,plenumZ};
+                carOpaque.cylinder(throttle,throttle+V3{0.055f,0,0},throatRadius,throatRadius,24,intakeMetal,false);
+                const V3 boxPort{engineOrigin.x+lengthX*0.5f+0.14f,sign*0.26f,plenumZ-0.07f};
+                carOpaque.smoothTube({throttle+V3{0.055f,0,0},throttle+V3{0.12f,sign*0.045f,0.015f},boxPort},airboxRadius,dark);
+                carOpaque.beam(boxPort,boxPort+V3{0,sign*0.18f,0},0.19f,0.10f,0.020f,dark);
+                carOpaque.beam(boxPort+V3{0,sign*0.13f,-0.05f},
+                    {boxPort.x,sign*pivotY(),-0.23f},0.025f,0.025f,0.005f,intakeMetal);
+            }
+            for (int i=0;i<info.count;++i) {
+                const float rot=static_cast<float>(info.bankAngleCyl[i]);
+                const V3 axis{0,std::sin(rot),std::cos(rot)};
+                const float sign=inlineLayout?(info.cylinderBank[i]==0?-1.f:1.f):(rot>=0?1.f:-1.f);
+                const V3 base{engineOrigin.x+static_cast<float>(info.station[i]),0,engineOrigin.z};
+                const V3 head=base+axis*(deck+0.025f);
+                const V3 intake=head+V3{0,-sign*0.025f,0.028f};
+                carOpaque.smoothTube({intake,intake+V3{0,-sign*0.025f,0.05f},
+                    {base.x,sign*0.075f,plenumZ}},intakeRadius,intakeMetal);
+                const V3 port=head+V3{0,sign*0.055f,-0.022f};
+                carOpaque.cylinder(port-V3{0,sign*0.012f,0},port+V3{0,sign*0.010f,0},headerRadius+0.007f,headerRadius+0.007f,16,exhaustMetal);
+                const V3 collector{engineOrigin.x-0.10f,sign*0.36f,-0.15f};
+                carOpaque.smoothTube({port,port+V3{-0.025f,sign*0.065f,-0.035f},
+                    {base.x-0.06f,sign*0.34f,-0.08f},collector},headerRadius,exhaustMetal);
+            }
+            const float rear=-static_cast<float>(config_.cgToRear);
+            const float end=rear-0.88f, start=end-static_cast<float>(info.mufflerLength);
+            const float tailRadius=static_cast<float>(info.tailDiameter*0.5+0.0015);
+            const float mufflerRadius=static_cast<float>(info.mufflerDiameter*0.5+0.003);
+            const float collectorRadius=static_cast<float>(std::sqrt(info.collectorVolume/(pi*0.15)));
+            for(float sign:{-1.f,1.f}) {
+                const V3 collector{engineOrigin.x-0.10f,sign*0.36f,-0.15f};
+                carOpaque.cylinder(collector+V3{0.07f,0,0},collector-V3{0.08f,0,0},
+                                   collectorRadius,tailRadius,24,exhaustMetal);
+                const V3 p1{rear-0.20f,sign*0.34f,-0.21f};
+                const V3 p2{start+0.12f,sign*0.28f,-0.22f};
+                const V3 p3{start,sign*0.27f,-0.19f};
+                carOpaque.smoothTube({collector,p1,p2,p3},tailRadius,exhaustMetal,20);
+                const V3 resonatorEnd=p1+unit(V3{-0.70f,-sign*0.55f,0.45f})*static_cast<float>(info.resonatorLength);
+                const float branchRadius=static_cast<float>(info.resonatorDiameter*0.5+0.0015);
+                carOpaque.cylinder(p1,resonatorEnd,branchRadius,branchRadius,14,exhaustHeat);
+                carOpaque.cylinder(p3,{end,sign*0.27f,-0.19f},mufflerRadius,mufflerRadius,28,exhaustHeat);
+                for(float x:{start+0.04f,end-0.04f}) {
+                    carOpaque.cylinder({x-0.008f,sign*0.27f,-0.19f},{x+0.008f,sign*0.27f,-0.19f},
+                                       mufflerRadius+0.002f,mufflerRadius+0.002f,28,intakeMetal,false);
+                    carOpaque.beam({x,sign*(0.27f+mufflerRadius),-0.19f},{x,sign*0.45f,-0.23f},
+                                   0.023f,0.022f,0.004f,intakeMetal);
+                }
+                // Two visual outlets per collector preserve the combined tail flow area.
+                const float tipRadius=static_cast<float>(info.tailDiameter*0.5/std::sqrt(2.0))+0.0015f;
+                for(float dy:{-tipRadius,tipRadius}) {
+                    const V3 mouth{end-0.15f,sign*0.27f+dy,-0.19f};
+                    const V3 stem{end,sign*0.27f+dy,-0.19f};
+                    carOpaque.cylinder(stem,mouth,tipRadius,tipRadius,24,chrome,false);
+                    carOpaque.cylinder(mouth,mouth-V3{0.005f,0,0},tipRadius,tipRadius-0.003f,24,chrome,false);
+                    carOpaque.cylinder(mouth-V3{0.005f,0,0},mouth+V3{0.07f,0,0},tipRadius-0.003f,tipRadius-0.004f,24,dark,false);
                 }
             }
-            for (float sideSign : {-1.0f, 1.0f}) {
-                const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
-                carOpaque.sphere(collector, 0.044f, exhaustMetal, 14, 8);
-                const V3 p1{-1.34f, sideSign * 0.34f, -0.21f};
-                const V3 p2{-1.66f, sideSign * 0.28f, -0.22f};
-                const V3 p3{-1.78f, sideSign * 0.27f, -0.19f};
-                carOpaque.tube({collector, p1, p2, p3}, 0.032f, exhaustMetal, 12);
-                carOpaque.cylinder({-1.78f, sideSign * 0.27f, -0.19f}, {-2.02f, sideSign * 0.27f, -0.19f},
-                                   0.085f, 0.078f, 18, exhaustHeat);
-                for (float dy : {-0.036f, 0.036f}) {
-                    carOpaque.cylinder({-2.02f, sideSign * 0.27f + dy, -0.19f},
-                                       {-2.16f, sideSign * 0.27f + dy, -0.19f}, 0.033f, 0.035f, 14, chrome);
-                    carOpaque.cylinder({-2.16f, sideSign * 0.27f + dy, -0.19f},
-                                       {-2.17f, sideSign * 0.27f + dy, -0.19f}, 0.026f, 0.026f, 12, dark);
+            if(info.crossover>0) {
+                const float x=start+0.12f, rad=static_cast<float>(info.crossoverDiameter*0.5+0.0015);
+                if(info.crossover<1.5) {
+                    carOpaque.cylinder({x,-0.28f,-0.22f},{x,0.28f,-0.22f},rad,rad,18,exhaustMetal);
+                } else {
+                    for(float sign:{-1.f,1.f})
+                        carOpaque.smoothTube({{x+0.07f,sign*0.28f,-0.22f},{x,0,-0.22f},
+                                              {x-0.07f,-sign*0.28f,-0.22f}},rad,exhaustMetal,16);
                 }
             }
         }
-        // --- Static transaxle/differential casings and propshaft tube ---
+        // Rear transaxle, front final drive and forward shaft, with cast ribs and flange joints.
         {
-            const Color casing = material(0.32f, 0.36f, 0.41f, 0.22f, 0.80f, 0.22f);
-            const Color shaftMetal = material(0.36f, 0.40f, 0.45f, 0.30f, 0.90f);
-            carTransparent.box({-1.00f, 0.0f, -0.08f}, {0.13f, 0.21f, 0.20f}, casing);
-            const V3 rearDiff{-1.14f, 0.0f, -0.12f};
-            carOpaque.box(rearDiff, {0.13f, 0.085f, 0.11f}, casing);
-            const V3 frontDiff{static_cast<float>(config_.cgToFront), 0.0f, -0.19f};
-            carOpaque.box(frontDiff, {0.10f, 0.07f, 0.09f}, casing);
-            const V3 propA{-0.88f, 0.0f, -0.16f}, propB{frontDiff.x - 0.09f, 0.0f, -0.19f};
-            carOpaque.cylinder(propA, propB, 0.026f, 0.026f, 12, shaftMetal);
-            carOpaque.sphere((propA + propB) * 0.5f, 0.038f, shaftMetal, 10, 5);
-            carOpaque.sphere(propA, 0.042f, shaftMetal, 10, 5);
-            carOpaque.sphere(propB, 0.044f, shaftMetal, 10, 5);
+            const Color cast=material(0.34f,0.37f,0.40f,0.48f,0.79f);
+            const Color steel=material(0.23f,0.25f,0.28f,0.30f,0.92f);
+            const V3 rear=axleDifferential(1), front=axleDifferential(0);
+            const V3 bell=rear+V3{0.20f,0,0.04f};
+            carOpaque.cylinder(bell+V3{0.055f,0,0},bell-V3{0.09f,0,0},0.142f,0.105f,28,cast,false);
+            carOpaque.beam(rear+V3{-0.35f,0,0.035f},rear+V3{0.12f,0,0.035f},0.25f,0.23f,0.032f,cast);
+            for(int k=0;k<6;++k) {
+                const float x=rear.x-0.30f+0.065f*k;
+                carOpaque.beam({x,-0.13f,rear.z+0.14f},{x,0.13f,rear.z+0.14f},0.018f,0.018f,0.004f,cast);
+            }
+            for(int axle=0;axle<2;++axle) {
+                if((axle==0&&info.layout==DriveLayout::rearWheelDrive)||
+                   (axle==1&&info.layout==DriveLayout::frontWheelDrive)) continue;
+                const V3 diff=axle==0?front:rear;
+                carOpaque.cylinder(diff-V3{0,0.12f,0},diff+V3{0,0.12f,0},0.092f,0.092f,20,cast);
+                for(float sign:{-1.f,1.f}) {
+                    carOpaque.cylinder(diff+V3{0,sign*0.10f,0},diff+V3{0,sign*0.16f,0},0.055f,0.040f,16,steel);
+                }
+            }
+            carOpaque.beam(front-V3{0.15f,0,0},front+V3{0.11f,0,0},0.13f,0.15f,0.025f,cast);
+            carOpaque.cylinder(front+V3{0.12f,-0.34f,-0.04f},front+V3{0.12f,0.34f,-0.04f},0.026f,0.026f,16,steel);
+            carOpaque.cylinder(rear+V3{-0.11f,-0.34f,-0.04f},rear+V3{-0.11f,0.34f,-0.04f},0.018f,0.018f,14,cast);
+            const V3 a=rear+V3{0.08f,0.16f,-0.08f}, b{rear.x+0.88f,0.16f,-0.20f},
+                     c{rear.x+1.12f,0,-0.20f}, d=front+V3{-0.10f,0,-0.04f};
+            if(info.layout!=DriveLayout::rearWheelDrive) {
+                for(auto pair:{std::pair{a,b},std::pair{b,c},std::pair{c,d}})
+                    carOpaque.cylinder(pair.first,pair.second,0.025f,0.025f,16,steel);
+                for(V3 joint:{a,b,c,d}) carOpaque.sphere(joint,0.036f,cast,12,7);
+            }
         }
         // --- Cached wheel and brake-caliper local meshes (axis = local Y) ---
         {
-            const Color tire = material(0.032f, 0.035f, 0.040f, 0.90f, 0.0f);
-            const Color tread = material(0.018f, 0.020f, 0.024f, 0.94f, 0.0f);
+            const Color tire = material(0.013f, 0.015f, 0.018f, 0.97f, 0.0f);
             const Color rim = material(0.60f, 0.64f, 0.69f, 0.24f, 0.95f);
             const Color rimDark = material(0.10f, 0.115f, 0.135f, 0.42f, 0.72f);
             const Color disc = material(0.48f, 0.52f, 0.56f, 0.30f, 0.94f);
             const Color caliperColor = material(0.72f, 0.045f, 0.035f, 0.34f, 0.45f);
             const Color hubNut = material(0.68f, 0.70f, 0.73f, 0.25f, 0.95f);
-            const std::vector<std::pair<float, float>> tireProfile = {
-                {radius * 0.66f, -width * 0.46f}, {radius * 0.84f, -width * 0.50f},
-                {radius * 0.94f, -width * 0.47f}, {radius * 0.985f, -width * 0.38f},
-                {radius, -width * 0.24f}, {radius, width * 0.24f},
-                {radius * 0.985f, width * 0.38f}, {radius * 0.94f, width * 0.47f},
-                {radius * 0.84f, width * 0.50f}, {radius * 0.66f, width * 0.46f},
+            const std::vector<std::pair<float,float>> tireProfile={
+                {radius*0.70f,-width*0.43f},{radius*0.82f,-width*0.48f},{radius*0.91f,-width*0.50f},
+                {radius*0.965f,-width*0.46f},{radius*0.99f,-width*0.37f},{radius,-width*0.29f},
+                {radius,-width*0.23f},{radius-0.0035f,-width*0.21f},{radius-0.0035f,-width*0.18f},{radius,-width*0.16f},
+                {radius,-width*0.045f},{radius-0.0035f,-width*0.025f},{radius-0.0035f,width*0.025f},{radius,width*0.045f},
+                {radius,width*0.16f},{radius-0.0035f,width*0.18f},{radius-0.0035f,width*0.21f},{radius,width*0.23f},
+                {radius,width*0.29f},{radius*0.99f,width*0.37f},{radius*0.965f,width*0.46f},
+                {radius*0.91f,width*0.50f},{radius*0.82f,width*0.48f},{radius*0.70f,width*0.43f}};
+            // One continuous tread surface: slots are actual shallow radial recesses.
+            constexpr int sections=168;
+            const auto tireVertex=[&](std::size_t row,int segment) {
+                const auto [r,y]=tireProfile[row];
+                const float angle=6.283185307f*segment/sections;
+                const float axial=std::abs(y)/width;
+                const float shoulder=std::clamp((axial-0.21f)*25,0.f,1.f)*std::clamp((0.42f-axial)*20,0.f,1.f);
+                const float phase=segment/4.f-axial*1.9f;
+                const float groove=std::max(0.f,1.f-std::abs(phase-std::round(phase))*4.f);
+                const float rr=r-0.003f*shoulder*groove;
+                return V3{rr*std::cos(angle),y,rr*std::sin(angle)};
             };
-            wheel.revolveY(tireProfile, 40, tire);
-            wheel.cylinder({0, -width * 0.22f, 0}, {0, -width * 0.17f, 0}, radius * 1.004f, radius * 1.004f, 40, tread, false);
-            wheel.cylinder({0, width * 0.17f, 0}, {0, width * 0.22f, 0}, radius * 1.004f, radius * 1.004f, 40, tread, false);
+            const auto tireNormal=[&](std::size_t row,int segment) {
+                const V3 across=tireVertex(std::min(row+1,tireProfile.size()-1),segment)
+                    -tireVertex(row?row-1:row,segment);
+                const V3 around=tireVertex(row,segment+1)-tireVertex(row,segment-1);
+                return unit(cross(across,around));
+            };
+            for(std::size_t row=0;row+1<tireProfile.size();++row) for(int j=0;j<sections;++j) {
+                const auto v=[&](std::size_t r,int q) {
+                    tireMesh.vertex(tireVertex(r,q),tireNormal(r,q),tire);
+                };
+                v(row,j); v(row+1,j); v(row+1,j+1); v(row,j); v(row+1,j+1); v(row,j+1);
+            }
             const std::vector<std::pair<float, float>> rimProfile = {
-                {radius * 0.62f, -width * 0.43f}, {radius * 0.68f, -width * 0.48f},
-                {radius * 0.68f, width * 0.48f}, {radius * 0.62f, width * 0.43f},
+                {radius * 0.62f, -width * 0.43f}, {radius * 0.71f, -width * 0.48f},
+                {radius * 0.71f, width * 0.48f}, {radius * 0.62f, width * 0.43f},
             };
-            wheel.revolveY(rimProfile, 36, rim);
+            wheel.revolveY(rimProfile, 64, rim);
             wheel.cylinder({0, -width * 0.34f, 0}, {0, width * 0.34f, 0}, radius * 0.63f, radius * 0.63f, 30, rimDark, false);
             for (float faceSign : {-1.0f, 1.0f}) {
                 const std::vector<std::pair<float, float>> faceProfile = {
-                    {radius * 0.61f, faceSign * width * 0.43f}, {radius * 0.68f, faceSign * width * 0.48f},
+                    {radius * 0.61f, faceSign * width * 0.43f}, {radius * 0.71f, faceSign * width * 0.48f},
                     {radius * 0.58f, faceSign * width * 0.48f}, {radius * 0.55f, faceSign * width * 0.41f},
                 };
                 std::vector<std::pair<float, float>> face = faceProfile;
                 if (faceSign < 0.0f) std::reverse(face.begin(), face.end());
-                wheel.revolveY(face, 36, rim);
+                wheel.revolveY(face, 64, rim);
                 for (int spoke = 0; spoke < 5; ++spoke) {
                     const float baseAngle = 6.2831853f * spoke / 5.0f;
                     for (float offset : {-0.115f, 0.115f}) {
                         const float a = baseAngle + offset;
                         const V3 spokeCenter{std::sin(a) * radius * 0.34f, faceSign * width * 0.425f,
                                              std::cos(a) * radius * 0.34f};
-                        wheel.box(spokeCenter, {0.016f, 0.013f, radius * 0.29f}, rim, M4::rotY(a));
+                        const V3 d{std::sin(a),0,std::cos(a)};
+                        wheel.beam(spokeCenter-d*radius*0.24f,spokeCenter+d*radius*0.32f,0.033f,0.028f,0.006f,rim);
                     }
                 }
                 wheel.cylinder({0, faceSign * width * 0.39f, 0}, {0, faceSign * width * 0.46f, 0},
@@ -2145,12 +2406,23 @@ private:
                     wheel.sphere(lugCenter, 0.011f, hubNut, 8, 5);
                 }
             }
-            const std::vector<std::pair<float, float>> discProfile = {
-                {radius * 0.22f, -0.014f}, {radius * 0.55f, -0.014f},
-                {radius * 0.55f, 0.014f}, {radius * 0.22f, 0.014f},
-            };
-            wheel.revolveY(discProfile, 32, disc);
-            caliper.box({-radius * 0.12f, 0.0f, radius * 0.43f}, {0.075f, 0.090f, 0.055f}, caliperColor);
+            for(float center:{-0.012f,0.012f}) {
+                wheel.revolveY({{radius*0.22f,center-0.004f},{radius*0.55f,center-0.004f},
+                    {radius*0.55f,center+0.004f},{radius*0.22f,center+0.004f}},64,disc);
+            }
+            wheel.cylinder({0,-0.024f,0},{0,0.024f,0},radius*0.24f,radius*0.24f,32,rimDark);
+            for(int j=0;j<20;++j) {
+                const float a=6.283185307f*j/20;
+                const V3 d{std::cos(a),0,std::sin(a)};
+                wheel.beam(d*radius*0.39f,d*radius*0.54f,0.010f,0.016f,0.002f,disc);
+            }
+            caliper.beam({-radius*0.29f,0,radius*0.45f},{radius*0.08f,0,radius*0.45f},0.088f,0.062f,0.012f,caliperColor);
+            for(float sign:{-1.f,1.f}) {
+                caliper.beam({-radius*0.29f,sign*0.045f,radius*0.40f},{radius*0.08f,sign*0.045f,radius*0.40f},
+                             0.030f,0.078f,0.008f,caliperColor);
+                for(float x:{-radius*0.22f,-radius*0.04f})
+                    caliper.cylinder({x,sign*0.045f,radius*0.40f},{x,sign*0.064f,radius*0.40f},0.025f,0.022f,12,caliperColor);
+            }
         }
     }
 
@@ -2164,12 +2436,13 @@ private:
         const double engineAngle = frame.engine.angle;
         const double camIntake = frame.engine.intakeCamOffset;
         const double camExhaust = frame.engine.exhaustCamOffset;
-        const V3 engineOrigin{-0.72f, 0.0f, -0.08f};
+        const auto& info = frame.visual;
+        const V3 engineOrigin=engineMount(info);
 
         const Quat inverse = vehicle.orientation.conjugate();
         const Vec3 carPos{vehicle.x, vehicle.y, vehicle.z};
         std::array<Vec3, 4> wheelCenterWorld{};
-        std::array<Vec3, 4> wheelLocal{};
+        wheelCenterError=wheelSteerError=wheelCamberError=0;
         for (int i = 0; i < 4; ++i) {
             const auto index = static_cast<std::size_t>(i);
             const double lx = i < 2 ? cfg.cgToFront : -cfg.cgToRear;
@@ -2177,22 +2450,42 @@ private:
             const Vec3 corner{lx, ly, 0.0};
             const Vec3 mountWorld = carPos + vehicle.orientation.rotate(corner);
             wheelCenterWorld[index] = {mountWorld.x, mountWorld.y, vehicle.wheelHeight[index]};
-            wheelLocal[index] = inverse.rotate(wheelCenterWorld[index] - carPos);
             const V3 center = toV3(wheelCenterWorld[index]);
-            const float yaw = static_cast<float>(vehicle.yaw);
-            const float steer = i < 2 ? static_cast<float>(vehicle.steerAngle) : 0.0f;
-            const float camber = static_cast<float>(vehicle.camber[index]);
-            const M4 upright = M4::translation(center) * M4::rotZ(yaw + steer) * M4::rotX(camber);
-            frameUprightTransforms_[index] = upright;
-            frameWheelTransforms_[index] = upright * M4::rotY(static_cast<float>(visualWheelAngle_[index]));
+            const Vec3 surfaceNormal=normalized(Vec3{frame.surface.normalX,frame.surface.normalY,frame.surface.normalZ});
+            const Vec3 forward=vehicle.orientation.rotate({1,0,0});
+            const Vec3 tangent=normalized(forward-surfaceNormal*dot(forward,surfaceNormal));
+            const Vec3 heading=Quat::fromAxisAngle(surfaceNormal,vehicle.wheelSteerAngle[index]).rotate(tangent);
+            const Vec3 lateral=normalized(cross(surfaceNormal,heading));
+            const double camber=vehicle.camber[index];
+            const V3 x=toV3(heading), y=toV3(lateral*std::cos(camber)-surfaceNormal*std::sin(camber)),
+                     z=toV3(surfaceNormal*std::cos(camber)+lateral*std::sin(camber));
+            M4 upright=M4::translation(center);
+            for(int col=0;col<3;++col) {
+                const V3 axis=col==0?x:col==1?y:z;
+                upright.m[col*4]=axis.x; upright.m[col*4+1]=axis.y; upright.m[col*4+2]=axis.z;
+            }
+            frameUprightTransforms_[index]=upright;
+            const V3 measured=transformPoint(upright,{0,0,0});
+            wheelCenterError=std::max(wheelCenterError,length(Vec3{measured.x,measured.y,measured.z}-wheelCenterWorld[index]));
+            const V3 actualHeading=transformVector(upright,{1,0,0}), actualUp=transformVector(upright,{0,0,1});
+            const double realizedSteer=std::atan2(dot(actualHeading,toV3(cross(surfaceNormal,tangent))),dot(actualHeading,toV3(tangent)));
+            const double realizedCamber=std::asin(std::clamp(static_cast<double>(dot(actualUp,toV3(lateral))),-1.0,1.0));
+            wheelSteerError=std::max(wheelSteerError,std::abs(realizedSteer-vehicle.wheelSteerAngle[index]));
+            wheelCamberError=std::max(wheelCamberError,std::abs(realizedCamber-camber));
+            const float tireWidth=i<2?0.235f:0.295f;
+            const M4 spin=upright*M4::rotY(static_cast<float>(visualWheelAngle_[index]))*M4::scale({1,tireWidth/0.27f,1});
+            frameWheelTransforms_[index]=spin;
+            const V3 n=toV3(surfaceNormal);
+            contactNormal_[index]={dot(transformVector(spin,{1,0,0}),n),
+                dot(transformVector(spin,{0,1,0}),n),dot(transformVector(spin,{0,0,1}),n)};
+            contactOffset_[index]=dot(n,center-V3{static_cast<float>(vehicle.x),static_cast<float>(vehicle.y),
+                                    static_cast<float>(frame.surface.height)});
         }
 
         // --- Moving engine internals ---
-        const auto& info = frame.visual;
         const float crankRadius = static_cast<float>(info.stroke * 0.5);
         if (info.valid && info.count > 0) {
             const float bore = static_cast<float>(info.bore > 0.0 ? info.bore : 0.0845);
-            const bool inlineLayout = std::abs(info.bankAngle) < 1e-6;
             float minStation = 0.0f, maxStation = 0.0f;
             for (int i = 0; i < info.count && i < 16; ++i) {
                 if (i == 0) minStation = maxStation = static_cast<float>(info.station[i]);
@@ -2202,6 +2495,7 @@ private:
                 }
             }
             const float rodF = static_cast<float>(info.rod);
+            const float deck=rodF+crankRadius+0.028f;
             const Color alloy = material(0.55f, 0.60f, 0.66f, 0.26f, 0.92f);
             const Color steel = material(0.34f, 0.38f, 0.43f, 0.34f, 0.88f);
             const Color dark = material(0.055f, 0.065f, 0.080f, 0.46f, 0.58f);
@@ -2215,17 +2509,6 @@ private:
             carOpaque.cylinder({crankX0, engineOrigin.y, engineOrigin.z}, {crankX1, engineOrigin.y, engineOrigin.z},
                                0.028f, 0.028f, 14, steel);
             const M4 crankRot = M4::rotX(static_cast<float>(engineAngle));
-            if (inlineLayout) {
-                for (int i = 0; i < info.count && i < 16; ++i) {
-                    const float x = engineOrigin.x + static_cast<float>(info.station[i]);
-                    carOpaque.box({x, engineOrigin.y, engineOrigin.z}, {0.022f, 0.052f, 0.020f}, steel, crankRot);
-                }
-            } else {
-                for (int i = 0; i < 4; ++i) {
-                    const float x = engineOrigin.x - 0.145f + 0.095f * i;
-                    carOpaque.box({x, engineOrigin.y, engineOrigin.z}, {0.022f, 0.052f, 0.020f}, steel, crankRot);
-                }
-            }
             for (int i = 0; i < info.count && i < 16; ++i) {
                 const float rot = static_cast<float>(info.bankAngleCyl[i]);
                 const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
@@ -2240,81 +2523,74 @@ private:
                 const V3 pin = base + axis * pinAlong;
                 const V3 crankPin = base + axis * journalAlong + side * journalAcross;
                 carOpaque.cylinder(pin - axis * 0.020f, pin + axis * 0.030f, bore * 0.46f, bore * 0.46f, 14, pistonColor);
-                carOpaque.cylinder(crankPin, pin, 0.011f, 0.011f, 9, alloy);
+                for(float dx:{-0.020f,0.020f}) {
+                    carOpaque.beam(base+V3{dx,0,0},crankPin+V3{dx,0,0},0.034f,0.017f,0.004f,steel);
+                }
+                carOpaque.beam(crankPin,pin,0.018f,0.014f,0.003f,alloy);
+                carOpaque.cylinder(pin-V3{0.018f,0,0},pin+V3{0.018f,0,0},0.010f,0.010f,10,steel);
+                for(float height:{0.013f,0.021f})
+                    carOpaque.cylinder(pin+axis*height,pin+axis*(height+0.0025f),bore*0.471f,bore*0.471f,14,dark,false);
                 carOpaque.cylinder(crankPin - V3{0.012f, 0, 0}, crankPin + V3{0.012f, 0, 0}, 0.020f, 0.020f, 12, steel);
-                const V3 camBase = base + axis * 0.275f;
+                const V3 camBase = base + axis * (deck+0.064f);
                 for (int cam = -1; cam <= 1; cam += 2) {
                     const auto& timing = cam < 0 ? info.intake : info.exhaust;
                     const double offsetAngle = cam < 0 ? camIntake : camExhaust;
                     const V3 camLine = camBase + side * (static_cast<float>(cam) * bore * 0.25f);
-                    const float camPhase = static_cast<float>(0.5 * (engineAngle - offsetAngle
+                    const float camPhase = static_cast<float>(0.5 * (local - offsetAngle
                         - (timing.open + timing.close) * 0.5 * degrees));
                     const V3 lobeOffset = axis * (0.006f * std::cos(camPhase)) + side * (0.006f * std::sin(camPhase));
                     carOpaque.cylinder(camLine - V3{0.044f, 0, 0} + lobeOffset,
                                        camLine + V3{0.044f, 0, 0} + lobeOffset, 0.011f, 0.011f, 10, bronze);
-                    const double localValve = local - offsetAngle;
-                    const double t = ((localValve - timing.open * degrees) / ((timing.close - timing.open) * degrees));
-                    const double wrapped = t - std::floor(t);
-                    const double lift = (t >= 0 && t < 1) ? timing.lift * std::max(0.0, std::pow(std::sin(pi * wrapped), 2)) : 0.0;
+                    const double lift = valveLift(timing,local-offsetAngle);
                     for (int v = 0; v < 2; ++v) {
                         const float sideSign = v == 0 ? -1.0f : 1.0f;
-                        const V3 stem = base + axis * (0.292f - static_cast<float>(lift) * 1.6f)
-                            + side * (sideSign * bore * 0.19f + static_cast<float>(cam) * bore * 0.12f);
-                        carOpaque.cylinder(stem - axis * 0.010f, stem + axis * 0.060f, 0.0035f, 0.0035f, 5, steel);
-                        carOpaque.cylinder(stem - axis * 0.010f, stem + axis * 0.002f,
+                        const V3 stem = base+V3{sideSign*bore*0.22f,0,0}+axis*(deck-static_cast<float>(lift))
+                            +side*(static_cast<float>(cam)*bore*0.25f);
+                        carOpaque.cylinder(stem,stem+axis*0.058f,0.0035f,0.0035f,5,steel);
+                        carOpaque.cylinder(stem-axis*0.002f,stem+axis*0.002f,
                                            static_cast<float>(timing.diameter) * 0.5f,
                                            static_cast<float>(timing.diameter) * 0.5f, 8,
                                            cam < 0 ? alloy : bronze);
                     }
                 }
             }
-            // Flywheel and clutch disc between engine and transaxle.
-            carOpaque.cylinder({-0.91f, 0.0f, -0.08f}, {-0.875f, 0.0f, -0.08f}, 0.115f, 0.115f, 24, steel);
-            carOpaque.box({-0.89f, 0.0f, -0.08f}, {0.018f, 0.10f, 0.020f}, dark, crankRot);
-
-            // Meshing transaxle gears; teeth orbit the gear axis so rotation reads clearly.
-            const double ratio = std::abs(frame.totalRatio) > 1e-3 ? std::abs(frame.totalRatio) : 1.0;
-            auto drawGear = [&](float x, float radius, double angle) {
-                carOpaque.cylinder({x - 0.025f, 0.0f, -0.08f}, {x + 0.025f, 0.0f, -0.08f},
-                                   radius, radius, 20, shaftMetal);
-                const M4 rot = M4::rotX(static_cast<float>(angle));
-                for (int tooth = 0; tooth < 10; ++tooth) {
-                    const float a = 6.2831853f * tooth / 10.0f;
-                    const V3 local{0.0f, std::cos(a) * radius, std::sin(a) * radius};
-                    const V3 offset = transformVector(rot, local);
-                    carOpaque.box(offset + V3{x, 0.0f, -0.08f}, {0.022f, 0.014f, 0.018f}, dark, rot);
+            // Flywheel and clutch at the rear crank flange. Transmission internals remain inside the casting.
+            const V3 rearDiff=axleDifferential(1), frontDiff=axleDifferential(0);
+            const V3 fly{crankX0-0.02f,0,engineOrigin.z};
+            carOpaque.cylinder(fly-V3{0.022f,0,0},fly+V3{0.018f,0,0},0.108f,0.108f,24,steel);
+            carOpaque.cylinder(fly-V3{0.026f,0,0},fly-V3{0.021f,0,0},0.078f,0.078f,20,bronze);
+            carOpaque.box(fly,{0.030f,0.082f,0.008f},dark,crankRot);
+            const float angle=static_cast<float>((visualWheelAngle_[0]+visualWheelAngle_[1])*0.5*info.finalDrive);
+            const V3 mark{0,0.0255f*std::cos(angle),0.0255f*std::sin(angle)};
+            if(info.layout!=DriveLayout::rearWheelDrive)
+                carOpaque.cylinder({rearDiff.x+1.15f,mark.y,-0.20f+mark.z},
+                                   {frontDiff.x-0.15f,mark.y,-0.16f+mark.z},0.0024f,0.0024f,6,bronze,false);
+            const auto uprightPoint=[&](std::size_t i,V3 p) {
+                const V3 world=transformPoint(frameUprightTransforms_[i],p);
+                return toV3(inverse.rotate(Vec3{world.x,world.y,world.z}-carPos));
+            };
+            for(int i=0;i<4;++i) {
+                if((i<2&&info.layout==DriveLayout::rearWheelDrive)||(i>=2&&info.layout==DriveLayout::frontWheelDrive)) continue;
+                const auto index=static_cast<std::size_t>(i);
+                const float sign=(i==frontLeft||i==rearLeft)?1.f:-1.f;
+                const V3 diff=i<2?frontDiff:rearDiff;
+                const V3 inner=diff+V3{0,sign*0.16f,0};
+                const V3 hub=uprightPoint(index,{0,-sign*(i<2?0.103f:0.128f),0});
+                const V3 axis=unit(hub-inner);
+                carOpaque.cylinder(inner,hub,0.022f,0.022f,12,shaftMetal);
+                for(int end=0;end<2;++end) {
+                    const V3 joint=end?hub:inner;
+                    carOpaque.sphere(joint,0.036f,cvBoot,12,6);
+                    for(float d:{0.018f,0.028f,0.038f}) {
+                        const V3 towards=end?-axis:axis;
+                        carOpaque.cylinder(joint+towards*d,joint+towards*(d+0.005f),0.031f-d*0.22f,0.031f-d*0.22f,10,cvBoot,false);
+                    }
                 }
-                carOpaque.box({x, 0.0f, -0.08f}, {0.032f, 0.020f, radius * 0.72f}, red, rot);
-            };
-            drawGear(-0.955f, 0.085f, engineAngle * 0.8);
-            drawGear(-1.05f, 0.060f, engineAngle / std::max(1.0, ratio));
-
-            // Propshaft and halfshaft rotating markers (shaft bodies are static).
-            const V3 frontDiff{static_cast<float>(cfg.cgToFront), 0.0f, -0.19f};
-            const V3 propA{-0.88f, 0.0f, -0.16f}, propB{frontDiff.x - 0.09f, 0.0f, -0.19f};
-            const M4 propRot = M4::rotX(static_cast<float>(engineAngle / std::max(1.0, ratio)));
-            carOpaque.box((propA + propB) * 0.5f, {length(propB - propA) * 0.43f, 0.032f, 0.010f}, red, propRot);
-            const V3 rearDiff{-1.14f, 0.0f, -0.12f};
-            auto drawHalfshaft = [&](V3 hub, V3 diffSide, float wheelAngle) {
-                carOpaque.cylinder(diffSide, hub, 0.024f, 0.024f, 10, shaftMetal);
-                carOpaque.sphere(diffSide, 0.045f, cvBoot, 10, 5);
-                carOpaque.sphere(hub, 0.043f, cvBoot, 10, 5);
-                const V3 mid = (diffSide + hub) * 0.5f;
-                carOpaque.box(mid, {length(hub - diffSide) * 0.42f, 0.031f, 0.010f}, red, M4::rotY(wheelAngle));
-            };
-            for (int i = 2; i < 4; ++i) {
-                const auto index = static_cast<std::size_t>(i);
-                const double sign = (i == rearLeft) ? 1.0 : -1.0;
-                drawHalfshaft(toV3(wheelLocal[index]) - V3{0, static_cast<float>(sign) * 0.12f, 0},
-                              rearDiff + V3{0, static_cast<float>(sign) * 0.10f, 0},
-                              static_cast<float>(visualWheelAngle_[index]));
-            }
-            for (int i = 0; i < 2; ++i) {
-                const auto index = static_cast<std::size_t>(i);
-                const double sign = (i == frontLeft) ? 1.0 : -1.0;
-                drawHalfshaft(toV3(wheelLocal[index]) - V3{0, static_cast<float>(sign) * 0.12f, 0},
-                              frontDiff + V3{0, static_cast<float>(sign) * 0.08f, 0},
-                              static_cast<float>(visualWheelAngle_[index]));
+                const V3 radial=unit(cross(axis,V3{0,0,1}));
+                const V3 crossRadial=cross(axis,radial);
+                const float theta=static_cast<float>(visualWheelAngle_[index]);
+                const V3 mark=(radial*std::cos(theta)+crossRadial*std::sin(theta))*0.023f;
+                carOpaque.cylinder(inner+axis*0.10f+mark,hub-axis*0.10f+mark,0.0025f,0.0025f,5,bronze,false);
             }
         }
         // --- Moving suspension arms, springs, dampers and steering links ---
@@ -2326,32 +2602,40 @@ private:
             for (int i = 0; i < 4; ++i) {
                 const auto index = static_cast<std::size_t>(i);
                 const double side = (i == frontLeft || i == rearLeft) ? 1.0 : -1.0;
-                const V3 hub = toV3(wheelLocal[index]);
-                const V3 lowerOuter = hub + V3{0, static_cast<float>(-side) * 0.12f, -0.10f};
-                const V3 upperOuter = hub + V3{0, static_cast<float>(-side) * 0.10f, 0.10f};
-                const float innerY = static_cast<float>(side) * 0.52f;
-                const V3 lowerFront{hub.x + 0.20f, innerY, -0.255f};
-                const V3 lowerRear{hub.x - 0.20f, innerY, -0.255f};
-                const V3 upperFront{hub.x + 0.16f, innerY, -0.07f};
-                const V3 upperRear{hub.x - 0.16f, innerY, -0.07f};
-                carOpaque.cylinder(lowerFront, lowerOuter, 0.018f, 0.018f, 9, armColor);
-                carOpaque.cylinder(lowerRear, lowerOuter, 0.018f, 0.018f, 9, armColor);
-                carOpaque.cylinder(upperFront, upperOuter, 0.016f, 0.016f, 9, armColor);
-                carOpaque.cylinder(upperRear, upperOuter, 0.016f, 0.016f, 9, armColor);
-                for (V3 joint : {lowerFront, lowerRear, upperFront, upperRear})
-                    carOpaque.sphere(joint, 0.024f, jointColor, 8, 5);
-                carOpaque.cylinder(lowerOuter, upperOuter, 0.023f, 0.023f, 9, damperColor);
-                carOpaque.sphere(lowerOuter, 0.030f, jointColor, 10, 5);
-                carOpaque.sphere(upperOuter, 0.028f, jointColor, 10, 5);
-                const V3 lowerMount = lowerOuter + V3{0, static_cast<float>(side) * 0.10f, 0.025f};
-                const V3 topMount{hub.x, static_cast<float>(side) * 0.60f, -0.035f};
-                carOpaque.cylinder(lowerMount, topMount, 0.025f, 0.025f, 10, damperColor);
-                carOpaque.cylinder(lowerMount + (topMount - lowerMount) * 0.35f, topMount, 0.010f, 0.010f, 8, jointColor);
-                carOpaque.helix(lowerMount, topMount, 0.047f, 6.0f, springColor, 0.009f, 44);
-                if (i < 2) {
-                    const V3 rack{hub.x + 0.10f, static_cast<float>(side) * 0.34f, -0.20f};
-                    carOpaque.cylinder(rack, lowerOuter + V3{0.06f, 0, 0.04f}, 0.015f, 0.015f, 8, armColor);
-                }
+                const float sign=static_cast<float>(side);
+                const float axle=static_cast<float>(i<2?cfg.cgToFront:-cfg.cgToRear);
+                const auto uprightPoint=[&](V3 p) {
+                    const V3 world=transformPoint(frameUprightTransforms_[index],p);
+                    return toV3(inverse.rotate(Vec3{world.x,world.y,world.z}-carPos));
+                };
+                const float inboard=i<2?0.100f:0.125f;
+                const V3 lowerOuter=uprightPoint({0,-sign*inboard,-0.105f});
+                const V3 upperOuter=uprightPoint({0,-sign*inboard,0.105f});
+                const float innerY=sign*pivotY();
+                const V3 lowerFront{axle+0.20f,innerY,-0.235f}, lowerRear{axle-0.20f,innerY,-0.235f};
+                const V3 upperFront{axle+0.16f,innerY,-0.04f}, upperRear{axle-0.16f,innerY,-0.04f};
+                carOpaque.beam(lowerFront,lowerOuter,0.045f,0.027f,0.007f,armColor);
+                carOpaque.beam(lowerRear,lowerOuter,0.045f,0.027f,0.007f,armColor);
+                carOpaque.beam(upperFront,upperOuter,0.034f,0.024f,0.006f,armColor);
+                carOpaque.beam(upperRear,upperOuter,0.034f,0.024f,0.006f,armColor);
+                for(V3 joint:{lowerFront,lowerRear,upperFront,upperRear})
+                    carOpaque.cylinder(joint-V3{0.025f,0,0},joint+V3{0.025f,0,0},0.022f,0.022f,10,jointColor);
+                carOpaque.beam(lowerOuter,upperOuter,0.044f,0.046f,0.010f,damperColor);
+                carOpaque.sphere(lowerOuter,0.026f,jointColor,10,5);
+                carOpaque.sphere(upperOuter,0.026f,jointColor,10,5);
+                const V3 lowerMount=lowerOuter*0.76f+(lowerFront+lowerRear)*0.12f;
+                const V3 topMount{axle,innerY,0.115f};
+                const V3 damper=topMount-lowerMount;
+                const V3 bottomSeat=lowerMount+damper*0.14f, topSeat=topMount-damper*0.10f;
+                carOpaque.cylinder(lowerMount,lowerMount+damper*0.58f,0.027f,0.027f,12,damperColor);
+                carOpaque.cylinder(lowerMount+damper*0.50f,topMount,0.012f,0.012f,10,jointColor);
+                carOpaque.cylinder(bottomSeat,bottomSeat+damper*0.035f,0.052f,0.052f,16,damperColor);
+                carOpaque.cylinder(topSeat-damper*0.035f,topSeat,0.052f,0.052f,16,damperColor);
+                carOpaque.helix(bottomSeat,topSeat,0.044f,6.0f,springColor,0.0075f,40);
+                const V3 rack{axle+(i<2?0.12f:-0.11f),sign*0.34f,-0.16f};
+                const V3 tie=uprightPoint({i<2?0.075f:-0.075f,-sign*inboard,-0.025f});
+                carOpaque.cylinder(rack,tie,0.012f,0.012f,10,armColor);
+                carOpaque.sphere(tie,0.019f,jointColor,9,5);
             }
         }
         (void)carTransparent;
@@ -2566,10 +2850,13 @@ private:
     GLuint staticVao_{}, staticVbo_{}, dynamicVao_{}, dynamicVbo_{}, skyVao_{};
     MeshInfo staticMesh_;
     GLuint carStaticVao_{}, carStaticVbo_{}, carStaticTransVao_{}, carStaticTransVbo_{};
-    GLuint wheelVao_{}, wheelVbo_{}, caliperVao_{}, caliperVbo_{};
-    MeshInfo carStaticMesh_, carStaticTransMesh_, wheelMesh_, caliperMesh_;
+    GLuint wheelVao_{}, wheelVbo_{}, tireVao_{}, tireVbo_{}, caliperVao_{}, caliperVbo_{};
+    MeshInfo carStaticMesh_, carStaticTransMesh_, wheelMesh_, tireMesh_, caliperMesh_;
     bool carStaticBuilt_{};
     std::array<M4, 4> frameUprightTransforms_{}, frameWheelTransforms_{};
+    std::array<V3,4> contactNormal_{};
+    std::array<float,4> contactOffset_{};
+    GLint uContactNormal_{},uContactOffset_{},depthContactNormal_{},depthContactOffset_{};
     FontAtlasInfo fontInfo_;
     GLuint fontTexture_{};
     GLuint shadowFbo_{}, shadowTex_{};
@@ -2612,13 +2899,23 @@ public:
         windowClass_.cbSize = sizeof(windowClass_);
         windowClass_.hInstance = instance;
         windowClass_.lpfnWndProc = windowProc;
-        windowClass_.lpszClassName = L"KinetraDrive3D";
+        const bool automatedCapture=options_.autopilot&&!options_.capture.empty();
+        windowClass_.lpszClassName = automatedCapture?L"KinetraVisualCapture3D":L"KinetraDrive3D";
         windowClass_.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         windowClass_.hbrBackground = nullptr;
         if (!RegisterClassExW(&windowClass_)) throw std::runtime_error("could not register drive window class");
-        window_ = CreateWindowExW(0, windowClass_.lpszClassName, L"Kinetra Dynamics | 3D Drive",
-                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                                  1460, 940, nullptr, nullptr, instance, this);
+        const wchar_t* windowTitle=automatedCapture?L"Kinetra Dynamics | Visual capture":L"Kinetra Dynamics | 3D Drive";
+        DWORD style=WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN;
+        int windowWidth=1460,windowHeight=940;
+        if(automatedCapture) {
+            style&=~(WS_THICKFRAME|WS_MAXIMIZEBOX);
+            RECT rect{0,0,1434,869};
+            if(!AdjustWindowRectEx(&rect,style,FALSE,0)) throw std::runtime_error("could not size capture window");
+            windowWidth=rect.right-rect.left;
+            windowHeight=rect.bottom-rect.top;
+        }
+        window_ = CreateWindowExW(0, windowClass_.lpszClassName, windowTitle, style,
+                                  CW_USEDEFAULT,CW_USEDEFAULT,windowWidth,windowHeight,nullptr,nullptr,instance,this);
         if (!window_) throw std::runtime_error("could not create drive window");
         std::array<wchar_t, 32768> executable{};
         const auto count = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
@@ -3098,6 +3395,10 @@ private:
             visualDt = std::clamp(std::chrono::duration<double>(now - frame_.publishTime).count(), 0.0, 0.035);
         }
         const FrameState visual = extrapolateVisual(frame_, visualDt);
+        if(options_.autopilot&&!options_.capture.empty()) {
+            camera_=CameraSettings{};
+            camera_.mode=options_.camera;
+        }
         const auto begin = Clock::now();
         renderer_->draw(visual, camera_, dt);
         const double renderMs = std::chrono::duration<double>(Clock::now() - begin).count() * 1000.0;
@@ -3176,6 +3477,9 @@ private:
             << "\nframe_ms_max=" << frame_.frameMsMax
             << "\nrender_cpu_ms_avg=" << frame_.renderMsAvg
             << "\nrender_cpu_ms_max=" << frame_.renderMsMax
+            << "\nvisual_wheel_center_error_m=" << (renderer_ ? renderer_->wheelCenterError : 0.0)
+            << "\nvisual_wheel_steer_error_deg=" << (renderer_ ? renderer_->wheelSteerError/degrees : 0.0)
+            << "\nvisual_wheel_camber_error_deg=" << (renderer_ ? renderer_->wheelCamberError/degrees : 0.0)
             << "\nprofile_build_ms=" << (renderer_ ? renderer_->profileBuildMs : 0.0)
             << "\nprofile_shadow_ms=" << (renderer_ ? renderer_->profileShadowMs : 0.0)
             << "\nprofile_scene_ms=" << (renderer_ ? renderer_->profileSceneMs : 0.0)
