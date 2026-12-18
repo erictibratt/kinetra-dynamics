@@ -1,0 +1,90 @@
+{
+  "agents": [
+    {
+      "id": 1,
+      "name": "Idle exhaust resonance",
+      "task": "Fix intermittent hot-gas resonance from unconfigured resonator/crossover heat transfer",
+      "branch": "agent1/idle-audio",
+      "worktree": "idle-audio"
+    },
+    {
+      "id": 2,
+      "name": "Interactive dyno chart",
+      "task": "Full-load torque/power chart in the 3D HUD with cache and background computation",
+      "branch": "agent2/dyno-graph",
+      "worktree": "dyno-graph"
+    },
+    {
+      "id": 3,
+      "name": "Speedometer/RPM gauges",
+      "task": "Motorsport speedometer, tachometer, shift lights and HUD toggle",
+      "branch": "agent3/speedo-gauges",
+      "worktree": "speedo-gauges"
+    },
+    {
+      "id": 4,
+      "name": "Idle governor / boxer6 rev-hang",
+      "task": "Normalize idle governor area across intakes and remove idle hunting/rev-hang",
+      "branch": "agent4/idle-governor",
+      "worktree": "idle-governor"
+    },
+    {
+      "id": 5,
+      "name": "Tracks, GP circuit, 3D world and map",
+      "task": "Selectable OVAL/GP/DRAG tracks, procedural 3D world and modern HUD minimap",
+      "branch": "agent5/track-map",
+      "worktree": "track-map"
+    },
+    {
+      "id": 6,
+      "name": "High-end graphics pass",
+      "task": "HDR post-processing, ACES, SSAO, bloom, cascaded shadows, PBR/clearcoat polish and quality presets",
+      "branch": "agent6/graphics",
+      "worktree": "graphics"
+    },
+    {
+      "id": 7,
+      "name": "Keyboard driving UX",
+      "task": "Research keyboard driving in other games; input-only steering/pedal/shift ergonomics without new assistance",
+      "branch": "agent7/driver-experience",
+      "worktree": "driver-experience"
+    },
+    {
+      "id": 8,
+      "name": "Limiter-aware upshift schedule",
+      "task": "Cap automatic/DCT upshifts below each engine limiter; fix inline4 never upshifting",
+      "branch": "agent8/shift-schedule",
+      "worktree": "shift-schedule"
+    },
+    {
+      "id": 9,
+      "name": "Sport shift calibration",
+      "task": "Data-driven realistic automatic/DCT sport shift points and downshift behavior per engine",
+      "branch": "agent9/sport-shift-calibration",
+      "worktree": "sport-shift-calibration",
+      "status": "active"
+    },
+    {
+      "id": 10,
+      "name": "Driveline selector AWD/RWD/FWD",
+      "task": "Selectable AWD/RWD/FWD driveline via HUD selector/F4 and CLI --driveline",
+      "branch": "agent10/driveline-selector",
+      "worktree": "driveline-selector",
+      "status": "active"
+    },
+    {
+      "id": 11,
+      "name": "Optimization audit",
+      "task": "Read-only audit of performance, architecture, tests and documentation optimization opportunities",
+      "mode": "read-only",
+      "status": "active"
+    },
+    {
+      "id": 12,
+      "name": "Acoustic realism proposals",
+      "task": "Read-only road map for physically grounded engine/exhaust/vehicle audio realism improvements",
+      "mode": "read-only",
+      "status": "active"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+# Agentstatus
+
+Uppdaterad: 2026-12-18 20:37
+
+Master: `4378b1d` Integrate keyboard driving research and input ergonomics
+
+12 agenter: 8 klara/integrerade, 4 aktiva, 0 ovriga
+
+| # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
+|---:|---|---|---|---|---|---|---|
+| 1 | Idle exhaust resonance | Fix intermittent hot-gas resonance from unconfigured resonator/crossover heat transfer | Klar - integrerad | agent1/idle-audio | 9a7489a Fix intermittent idle exhaust resonance from unconfigured resonator and crossover heat transfer | idle-audio |  |
+| 2 | Interactive dyno chart | Full-load torque/power chart in the 3D HUD with cache and background computation | Klar - integrerad | agent2/dyno-graph | 1d9ac95 Add interactive full-load dyno chart to 3D drive HUD | dyno-graph |  |
+| 3 | Speedometer/RPM gauges | Motorsport speedometer, tachometer, shift lights and HUD toggle | Klar - integrerad | agent3/speedo-gauges | b08b46f Add motorsport speedometer and RPM gauge cluster to 3D drive HUD | speedo-gauges |  |
+| 4 | Idle governor / boxer6 rev-hang | Normalize idle governor area across intakes and remove idle hunting/rev-hang | Klar - integrerad | agent4/idle-governor | 2a86e27 Fix idle governor normalization, anti-windup and rev-hang | idle-governor |  |
+| 5 | Tracks, GP circuit, 3D world and map | Selectable OVAL/GP/DRAG tracks, procedural 3D world and modern HUD minimap | Klar - integrerad | agent5/track-map | e05c5bd Add selectable tracks, technical GP circuit, 3D track world and HUD map rework | track-map |  |
+| 6 | High-end graphics pass | HDR post-processing, ACES, SSAO, bloom, cascaded shadows, PBR/clearcoat polish and quality presets | Klar - integrerad | agent6/graphics | ccf2c99 Add HDR post-processing, two-cascade shadows and PBR material polish to 3D drive renderer | graphics |  |
+| 7 | Keyboard driving UX | Research keyboard driving in other games; input-only steering/pedal/shift ergonomics without new assistance | Klar - integrerad | agent7/driver-experience | 0c8d97b Add keyboard driving research and input-only ergonomics | driver-experience |  |
+| 8 | Limiter-aware upshift schedule | Cap automatic/DCT upshifts below each engine limiter; fix inline4 never upshifting | Klar - integrerad | agent8/shift-schedule | 572db8b Relax upshift limiter margin to preserve sport shift points | shift-schedule |  |
+| 9 | Sport shift calibration | Data-driven realistic automatic/DCT sport shift points and downshift behavior per engine | Aktiv - vantar pa commit | agent9/sport-shift-calibration | 371ede5 Integrate HDR post-processing, cascaded shadows and PBR material polish | sport-shift-calibration |  |
+| 10 | Driveline selector AWD/RWD/FWD | Selectable AWD/RWD/FWD driveline via HUD selector/F4 and CLI --driveline | Aktiv - ej integrerad | agent10/driveline-selector | 371ede5 Integrate HDR post-processing, cascaded shadows and PBR material polish | driveline-selector | 11 andrade filer |
+| 11 | Optimization audit | Read-only audit of performance, architecture, tests and documentation optimization opportunities | Aktiv - read-only | - | - | - |  |
+| 12 | Acoustic realism proposals | Read-only road map for physically grounded engine/exhaust/vehicle audio realism improvements | Aktiv - read-only | - | - | - |  |
+
+Genereras med `./scripts/agent_status.ps1 -WriteMarkdown`; manifestet finns i `agents-status.json`.
