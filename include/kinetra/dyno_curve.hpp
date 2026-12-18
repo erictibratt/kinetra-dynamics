@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kinetra/driveline.hpp"
 #include "kinetra/engine.hpp"
 
 #include <atomic>
@@ -77,8 +78,19 @@ struct DynoCurveOptions {
                                           const std::atomic<bool>* cancel = nullptr,
                                           const std::function<void(const DynoCurveProgress&)>& onProgress = {});
 
-// Stable 64-bit FNV-1a fingerprint of the canonical EngineConfig JSON. Cached
-// curves are rejected when the engine configuration changes.
+// Model-derived full-throttle sport upshift speed from a full-load dyno curve
+// and driveline ratios. For each adjacent forward gear pair it finds the engine
+// speed where wheel tractive force in the next gear equals the current gear,
+// i.e. P(rpm) == P(rpm * ratioNext / ratioCurrent) (gear efficiency and tire
+// radius cancel for equal-ratio loss), and returns the highest such crossing.
+// If no crossing exists below the curve end (power rises monotonically to the
+// limiter), the configured limiter speed is returned. Returns 0 for an invalid
+// curve or driveline.
+[[nodiscard]] double optimalWotUpshiftRpm(const DynoCurve& curve, const DrivelineConfig& driveline);
+
+// Stable 64-bit FNV-1a fingerprint of the canonical EngineConfig physics/ECU
+// JSON. Cached curves are rejected when the engine configuration changes;
+// optional sport-shift calibration metadata is excluded.
 [[nodiscard]] std::uint64_t dynoConfigFingerprint(const EngineConfig& config);
 [[nodiscard]] std::string dynoConfigFingerprintHex(std::uint64_t fingerprint);
 

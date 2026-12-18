@@ -45,6 +45,21 @@ struct EngineConfig {
     double airFilterLoss = 0.08, exhaustHeatTransfer = 48;
     double crossover = 0, crossoverLength = 0.30, crossoverDiameter = 0.044;
 
+    // Optional automatic/DCT sport-shift calibration metadata. Zero means
+    // "not calibrated": DriveSession falls back to a conservative limiter-capped
+    // schedule. The fields are calibration data only and are excluded from the
+    // engine physics fingerprint / dyno cache key so they do not perturb
+    // engine parity or cached dyno curves.
+    // sportWotUpshiftRpm: model-derived optimum full-throttle upshift RPM from
+    // the full-load dyno curve and the shared driveline ratios (power/tractive
+    // force equality between adjacent gears, or the limiter when power rises
+    // monotonically to it).
+    // sportShiftRiseRpmPerSecond: worst-case full-throttle RPM rise during a
+    // sport upshift transient, used with the active gearbox shift time to keep
+    // the shift request safely below the configured limiter.
+    double sportWotUpshiftRpm = 0.0;
+    double sportShiftRiseRpmPerSecond = 0.0;
+
     [[nodiscard]] double pistonArea() const;
     [[nodiscard]] double displacement() const;
     [[nodiscard]] int intakeBranches() const { return intakeLayout == 0 ? 1 : 2; }

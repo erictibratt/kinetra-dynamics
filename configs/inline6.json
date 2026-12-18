@@ -64,5 +64,7 @@
   "collector_m3": 0.0016,
   "tail_diameter_m": 0.075,
   "catalyst_loss_coefficient": 0.15,
-  "cell_size_m": 0.02
+  "cell_size_m": 0.02,
+  "sport_wot_upshift_rpm": 8100,
+  "sport_shift_rise_rpm_per_s": 7200
 }

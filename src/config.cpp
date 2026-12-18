@@ -257,6 +257,12 @@ void EngineConfig::validate() const {
         throw std::invalid_argument("an exhaust crossover requires both cylinder banks");
     range(crossoverLength, 4*dx, 3, "crossover length");
     range(crossoverDiameter, 0.008, 0.15, "crossover diameter");
+    if (sportWotUpshiftRpm != 0 || sportShiftRiseRpmPerSecond != 0) {
+        if (!(sportWotUpshiftRpm > idleRpm && sportWotUpshiftRpm <= limitRpm))
+            throw std::invalid_argument("sport WOT upshift RPM must lie above idle and no higher than the limiter");
+        if (!(sportShiftRiseRpmPerSecond > 0 && sportShiftRiseRpmPerSecond <= 100000))
+            throw std::invalid_argument("sport shift rise rate must be positive and finite");
+    }
 }
 
 EngineConfig loadConfig(const std::filesystem::path& file) {
@@ -305,12 +311,22 @@ EngineConfig parseConfig(std::string document) {
     vector("crank_phase_deg", cfg.crankPhase);
     timing("intake_valve", cfg.intake);
     timing("exhaust_valve", cfg.exhaust);
+    auto scalar = [&values](const char* name, double& target) {
+        const auto it = values.find(name);
+        if (it == values.end()) return;
+        if (it->second.array) throw std::runtime_error(std::string(name) + " requires a number");
+        target = it->second.numbers.front();
+        values.erase(it);
+    };
+    scalar("sport_wot_upshift_rpm", cfg.sportWotUpshiftRpm);
+    scalar("sport_shift_rise_rpm_per_s", cfg.sportShiftRiseRpmPerSecond);
     if (!values.empty()) throw std::runtime_error("unrecognized configuration key " + values.begin()->first);
     cfg.validate();
     return cfg;
 }
 
-std::string configJson(const EngineConfig& cfg) {
+namespace {
+std::string configJsonImpl(const EngineConfig& cfg, bool includeShiftCalibration) {
     cfg.validate();
     std::ostringstream output;
     output.imbue(std::locale::classic());
@@ -323,13 +339,30 @@ std::string configJson(const EngineConfig& cfg) {
         for (const auto value : entries) { output << separator << value; separator = ", "; }
         output << "]" << end << "\n";
     };
+    const bool shiftFields = includeShiftCalibration
+        && (cfg.sportWotUpshiftRpm != 0 || cfg.sportShiftRiseRpmPerSecond != 0);
     array("firing_order", cfg.firingOrder, ",");
     array("banks", cfg.banks, ",");
     array("crank_phase_deg", cfg.crankPhase, ",");
     array("intake_valve", std::array{cfg.intake.open,cfg.intake.close,cfg.intake.lift,cfg.intake.diameter,cfg.intake.nose}, ",");
-    array("exhaust_valve", std::array{cfg.exhaust.open,cfg.exhaust.close,cfg.exhaust.lift,cfg.exhaust.diameter,cfg.exhaust.nose}, "");
+    array("exhaust_valve", std::array{cfg.exhaust.open,cfg.exhaust.close,cfg.exhaust.lift,cfg.exhaust.diameter,cfg.exhaust.nose}, shiftFields ? "," : "");
+    if (shiftFields) {
+        output << "  \"sport_wot_upshift_rpm\": " << cfg.sportWotUpshiftRpm;
+        if (cfg.sportShiftRiseRpmPerSecond != 0)
+            output << ",\n  \"sport_shift_rise_rpm_per_s\": " << cfg.sportShiftRiseRpmPerSecond;
+        output << "\n";
+    }
     output << "}\n";
     return output.str();
+}
+} // namespace
+
+std::string configJson(const EngineConfig& cfg) {
+    return configJsonImpl(cfg, true);
+}
+
+std::string configPhysicsJson(const EngineConfig& cfg) {
+    return configJsonImpl(cfg, false);
 }
 
 void saveConfig(const EngineConfig& cfg, const std::filesystem::path& file) {
