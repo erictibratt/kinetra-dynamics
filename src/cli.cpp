@@ -1,6 +1,7 @@
 #include "kinetra/audio.hpp"
 #include "kinetra/config.hpp"
 #include "kinetra/drive_session.hpp"
+#include "kinetra/dyno_curve.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/replay.hpp"
 #include "kinetra/scenario.hpp"
@@ -263,7 +264,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
 }
 
 int run(int argc, char** argv) {
-    std::filesystem::path configFile, wavFile, traceFile, irFile, presetFile, writePresetFile;
+    std::filesystem::path configFile, wavFile, traceFile, irFile, presetFile, writePresetFile, dynoCurveFile, dynoCacheFile;
     std::filesystem::path recordReplayFile, playReplayFile, ghostFile;
     std::string enginePreset;
     std::string_view name = "start";
@@ -285,6 +286,8 @@ int run(int argc, char** argv) {
                          "            [--gearbox dct|manual|sequential|automatic] [--dct|--manual|--sequential|--automatic]\n"
                          "            [--record-replay FILE] [--play-replay FILE] [--ghost FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
+                         "            [--dyno-curve FILE] (full-load dyno curve CSV export)\n"
+                         "            [--dyno-cache FILE] (precompute all engine preset dyno curves)\n"
                          "            [--target-rpm RPM --pedal FRACTION] (dyno-hold)\n"
                          "Scenarios:";
             for (const auto option : scenarios) std::cout << ' ' << option;
@@ -314,6 +317,8 @@ int run(int argc, char** argv) {
         else if (key == "--ghost") ghostFile = value;
         else if (key == "--wav") { wavFile = value; acoustics = true; }
         else if (key == "--trace") traceFile = value;
+        else if (key == "--dyno-curve") dynoCurveFile = value;
+        else if (key == "--dyno-cache") dynoCacheFile = value;
         else if (key == "--scenario") name = value;
         else if (key == "--target-rpm") targetRpm = number(value);
         else if (key == "--pedal") pedal = number(value);
@@ -360,6 +365,40 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("cannot combine --record-replay and --play-replay");
     if (!playReplayFile.empty() && autopilot)
         throw std::invalid_argument("cannot combine --play-replay with --autopilot");
+    if (!dynoCacheFile.empty()) {
+        if (drive || !dynoCurveFile.empty() || !configFile.empty() || !enginePreset.empty()
+            || !recordReplayFile.empty() || !playReplayFile.empty() || acoustics)
+            throw std::invalid_argument("--dyno-cache precomputes all engine presets and only combines with --threads");
+        std::vector<DynoCurve> curves;
+        const auto cacheStart = std::chrono::steady_clock::now();
+        for (const auto& engine : enginePresets) {
+            auto presetConfig = loadConfig(engineConfigPath(argv[0], engine.id));
+            DynoCurveOptions options;
+            options.threads = threads;
+            auto curve = computeDynoCurve(presetConfig, std::string(engine.id), std::string(engine.label), options);
+            if (!curve.complete || curve.points.empty())
+                throw std::runtime_error("dyno cache curve for " + std::string(engine.id) + " did not complete");
+            const auto* maxTorque = curve.maxTorquePoint();
+            const auto* maxPower = curve.maxPowerPoint();
+            std::cout << std::setprecision(10)
+                      << "dyno_cache_entry=" << engine.id << " points=" << curve.points.size()
+                      << " peak_torque_nm=" << (maxTorque ? maxTorque->torqueNm : 0.0)
+                      << " peak_torque_rpm=" << (maxTorque ? maxTorque->rpm : 0.0)
+                      << " peak_power_kw=" << (maxPower ? maxPower->powerKw() : 0.0)
+                      << " peak_power_hk=" << (maxPower ? maxPower->powerHk() : 0.0)
+                      << " peak_power_rpm=" << (maxPower ? maxPower->rpm : 0.0) << '\n';
+            curves.push_back(std::move(curve));
+        }
+        std::ofstream out(dynoCacheFile, std::ios::binary);
+        if (!out) throw std::runtime_error("cannot open dyno cache output");
+        out << dynoCurveCacheCsv(curves);
+        out.close();
+        if (!out) throw std::runtime_error("dyno cache write failed");
+        const double cacheWall = std::chrono::duration<double>(std::chrono::steady_clock::now() - cacheStart).count();
+        std::cout << "dyno_cache=" << dynoCacheFile.string() << " engines=" << curves.size()
+                  << " threads=" << threads << " wall_s=" << cacheWall << '\n';
+        return 0;
+    }
     auto preset = presetFile.empty() ? defaultDrivePreset() : loadDrivePreset(presetFile);
     if (!writePresetFile.empty()) {
         saveDrivePreset(preset, writePresetFile);
@@ -368,6 +407,37 @@ int run(int argc, char** argv) {
     const auto selectedConfig = !enginePreset.empty() ? engineConfigPath(argv[0], enginePreset)
                                 : configFile.empty() ? defaultConfigPath(argv[0]) : configFile;
     auto cfg = loadConfig(selectedConfig);
+    if (!dynoCurveFile.empty()) {
+        if (drive) throw std::invalid_argument("--dyno-curve cannot be combined with --drive or --autopilot");
+        const std::string presetId = !enginePreset.empty() ? enginePreset : selectedConfig.stem().string();
+        std::string label = presetId;
+        for (const auto& preset : enginePresets)
+            if (preset.id == presetId) label = std::string(preset.label);
+        DynoCurveOptions options;
+        options.threads = threads;
+        const auto curveStart = std::chrono::steady_clock::now();
+        const auto curve = computeDynoCurve(cfg, presetId, label, options);
+        const double curveWall = std::chrono::duration<double>(std::chrono::steady_clock::now() - curveStart).count();
+        std::ofstream out(dynoCurveFile);
+        if (!out) throw std::runtime_error("cannot open dyno curve output");
+        out << std::setprecision(10) << "rpm,torque_nm,power_kw,power_hk\n";
+        for (const auto& point : curve.points)
+            out << point.rpm << ',' << point.torqueNm << ',' << point.powerKw() << ',' << point.powerHk() << '\n';
+        out.close();
+        if (!out) throw std::runtime_error("dyno curve write failed");
+        const auto* maxTorque = curve.maxTorquePoint();
+        const auto* maxPower = curve.maxPowerPoint();
+        std::cout << std::setprecision(10)
+                  << "dyno_curve=" << presetId << " complete=" << (curve.complete ? 1 : 0)
+                  << " points=" << curve.points.size() << " threads=" << threads
+                  << " wall_s=" << curveWall << '\n'
+                  << "peak_torque_nm=" << (maxTorque ? maxTorque->torqueNm : 0.0)
+                  << " peak_torque_rpm=" << (maxTorque ? maxTorque->rpm : 0.0)
+                  << " peak_power_kw=" << (maxPower ? maxPower->powerKw() : 0.0)
+                  << " peak_power_hk=" << (maxPower ? maxPower->powerHk() : 0.0)
+                  << " peak_power_rpm=" << (maxPower ? maxPower->rpm : 0.0) << '\n';
+        return 0;
+    }
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
                         wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine,

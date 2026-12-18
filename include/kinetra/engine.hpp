@@ -89,7 +89,9 @@ public:
     void enableProfiling(bool enabled) { detailedProfiling_ = enabled; }
     // Includes the calling thread. Set before entering the simulation loop.
     // On hybrid CPUs worker and calling threads are restricted to performance cores.
-    void setThreadCount(unsigned count);
+    // A nonzero Windows affinityMask overrides that default (used by background
+    // dyno-curve jobs so they can stay on efficiency cores).
+    void setThreadCount(unsigned count, std::uintptr_t affinityMask = 0);
     void setCuda(bool enabled);
     void refreshFields();
     [[nodiscard]] bool usingCuda() const;
