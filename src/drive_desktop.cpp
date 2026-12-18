@@ -776,6 +776,20 @@ struct VisualEngineInfo {
     std::array<int, 16> cylinderBank{};
 };
 
+std::string engineLabelFor(const VisualEngineInfo& info) {
+    if (!info.valid || info.count <= 0) return "V8";
+    if (info.count == 6 && std::abs(std::abs(info.bankAngle) - 180.0) < 1e-6) return "BOXER-6";
+    if (info.count == 6 && std::abs(info.bankAngle) < 1e-6) return "INLINE-6";
+    if (info.count == 4 && std::abs(info.bankAngle) < 1e-6) return "INLINE-4";
+    if (info.count == 8) return "V8";
+    return std::to_string(info.count) + "-CYL";
+}
+
+constexpr float engineButtonX = 18.0f;
+constexpr float engineButtonY = 80.0f;
+constexpr float engineButtonWidth = 282.0f;
+constexpr float engineButtonHeight = 46.0f;
+
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
     std::string engine;
@@ -1138,6 +1152,13 @@ public:
         ghost_ = std::move(ghost);
         ghostAvailable_ = !ghost_.samples.empty();
     }
+    void resetEngineVisual() {
+        carStaticBuilt_ = false;
+        skidMarks_.vertices.clear();
+        skidActive_.fill(false);
+        lastMarkCarValid_ = false;
+    }
+    void setEngineChoiceLabel(std::string label) { engineChoiceLabel_ = std::move(label); }
     ~Renderer() {
         if (context_) wglMakeCurrent(dc_, context_);
         if (gl_) {
@@ -2346,6 +2367,14 @@ private:
         const Color barBack{0.13f, 0.18f, 0.23f, 1.0f};
         addRect(b, sx, 0, sidebar, height, panel);
         addRect(b, sx, 0, 2, height, rgba(0.22f, 0.31f, 0.38f, 1.0f));
+        // Clickable engine selector in the upper-left of the viewport.
+        addRect(b, engineButtonX, engineButtonY, engineButtonWidth, engineButtonHeight, panel);
+        addRect(b, engineButtonX, engineButtonY, engineButtonWidth, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+        addText(b, fontInfo_, engineButtonX + 12.0f, engineButtonY + 7.0f, 1.25f, "ENGINE", muted);
+        addText(b, fontInfo_, engineButtonX + 12.0f, engineButtonY + 23.0f, 1.75f, engineChoiceLabel_, accent);
+        const std::string choiceHint = "CLICK / F1";
+        addText(b, fontInfo_, engineButtonX + engineButtonWidth - 10.0f - textWidth(fontInfo_, choiceHint, 1.25f),
+                engineButtonY + 25.0f, 1.25f, choiceHint, muted);
         // Tachometer / shift-light strip over the main viewport.
         if (sx > 560.0f) {
             const float stripW = 420.0f;
@@ -2424,14 +2453,9 @@ private:
         };
         addText(b, fontInfo_, sx + 18, y, 2.8f, "KINETRA DRIVE", white);
         y += 34.0f;
-        const bool inlineLabel = frame.visual.valid && std::abs(frame.visual.bankAngle) < 1e-6
-            && (frame.visual.count == 6 || frame.visual.count == 4);
-        const bool boxerLabel = frame.visual.valid && frame.visual.count == 6
-            && std::abs(std::abs(frame.visual.bankAngle) - 180.0) < 1e-6;
-        const std::string engineLabel = boxerLabel ? "BOXER-6"
-            : inlineLabel ? (frame.visual.count == 6 ? "INLINE-6" : "INLINE-4")
-            : "V8";
-        addText(b, fontInfo_, sx + 18, y, (inlineLabel || boxerLabel) ? 1.52f : 1.75f,
+        const std::string engineLabel = engineLabelFor(frame.visual);
+        const bool compactLabel = engineLabel == "INLINE-6" || engineLabel == "BOXER-6" || engineLabel == "INLINE-4";
+        addText(b, fontInfo_, sx + 18, y, compactLabel ? 1.52f : 1.75f,
                 "DRIVELINE VIEW  /  14-DOF AWD " + engineLabel, accent);
         y += 34.0f;
         // Speed and gear.
@@ -2505,8 +2529,8 @@ private:
         y += 10.0f;
         addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S THROTTLE / BRAKE  A/D STEER", muted); y += 19.0f;
         addText(b, fontInfo_, sx + 18, y, hudSmall, "E/Q SHIFT  SPACE HANDBRAKE  R REV", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "1-4 CAMERA  3+DRAG/WHEEL ZOOM", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "R REVERSE  BKSP RESET  ESC QUIT", muted);
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "1-4 CAMERA  F1 ENGINE  ESC QUIT", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "R REVERSE  BKSP RESET  3+DRAG ZOOM", muted);
         // Bottom status.
         const float bottom = height - 88.0f;
         addText(b, fontInfo_, sx + 18, bottom, hudSmall,
@@ -2552,6 +2576,7 @@ private:
     std::unique_ptr<Track> track_;
     VehicleConfig config_;
     std::string driver_;
+    std::string engineChoiceLabel_{"V8"};
     bool vsync_{};
     std::array<double, 4> visualWheelAngle_{};
     bool cameraInitialized_{};
@@ -2589,38 +2614,49 @@ public:
                                   WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                                   1460, 940, nullptr, nullptr, instance, this);
         if (!window_) throw std::runtime_error("could not create drive window");
+        std::array<wchar_t, 32768> executable{};
+        const auto count = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        executablePath_ = std::filesystem::path(std::wstring_view(executable.data(), count));
         if (!options_.engine.empty() || options_.config.empty()) {
-            std::array<wchar_t, 32768> executable{};
-            const auto count = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
             options_.config = !options_.engine.empty()
-                ? engineConfigPath(std::wstring_view(executable.data(), count), options_.engine)
-                : defaultConfigPath(std::wstring_view(executable.data(), count));
+                ? engineConfigPath(executablePath_, options_.engine)
+                : defaultConfigPath(executablePath_);
+        }
+        engineChoice_ = 0;
+        bool matchedPreset = false;
+        for (std::size_t i = 0; i < enginePresets.size(); ++i) {
+            const auto& preset = enginePresets[i];
+            if ((!options_.engine.empty() && options_.engine == preset.id)
+                || (options_.engine.empty() && options_.config.filename() == std::string(preset.id) + ".json")) {
+                engineChoice_ = static_cast<int>(i);
+                engineChoiceId_ = std::string(preset.id);
+                engineChoiceName_ = std::string(preset.label);
+                matchedPreset = true;
+                break;
+            }
+        }
+        if (!matchedPreset) {
+            engineChoiceId_ = options_.config.stem().string();
+            try {
+                const auto cfg = loadConfig(options_.config);
+                VisualEngineInfo info;
+                info.valid = true;
+                info.count = static_cast<int>(cfg.banks.size());
+                info.bankAngle = cfg.bankAngle;
+                engineChoiceName_ = engineLabelFor(info);
+            } catch (...) {
+                engineChoiceName_ = "CUSTOM";
+            }
         }
         if (options_.threads == 0) options_.threads = defaultWorkerCount();
-        DrivePreset preset = options_.preset.empty() ? defaultDrivePreset() : loadDrivePreset(options_.preset);
-        trackConfig_ = preset.track;
-        vehicleConfig_ = preset.vehicle;
+        drivePreset_ = options_.preset.empty() ? defaultDrivePreset() : loadDrivePreset(options_.preset);
+        trackConfig_ = drivePreset_.track;
+        vehicleConfig_ = drivePreset_.vehicle;
         if (!options_.ghost.empty() && std::filesystem::exists(options_.ghost))
             ghost_ = loadLapGhost(options_.ghost);
         track_ = std::make_unique<Track>(trackConfig_);
         trackLength_ = track_->length();
-        input_ = std::make_shared<SharedInput>();
-        output_ = std::make_shared<SharedOutput>();
-        audio_ = std::make_unique<AudioQueue>();
-        worker_ = std::make_unique<Worker>(options_, preset, *audio_, input_, output_);
-        const auto primeDeadline = Clock::now() + std::chrono::milliseconds(1500);
-        while (audio_->size() < idleRingFrames && Clock::now() < primeDeadline) {
-            bool failed{};
-            {
-                std::lock_guard lock(output_->mutex);
-                failed = !output_->error.empty();
-            }
-            if (failed) break;
-            Sleep(2);
-        }
-        started_ = Clock::now();
-        try { player_ = std::make_unique<WavePlayer>(*audio_, 0, 256); }
-        catch (...) { player_.reset(); }
+        startEngineSession();
         ShowWindow(window_, options_.capture.empty() ? show : SW_SHOWNOACTIVATE);
         UpdateWindow(window_);
         layout();
@@ -2687,18 +2723,39 @@ public:
         case WM_KILLFOCUS:
             for (auto& key : keys_) key = false;
             keyboardSteer_ = 0.0;
+            engineButtonPressed_ = false;
             syncInput();
             return 0;
-        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDOWN: {
+            const int mx = static_cast<int>(GET_X_LPARAM(lp));
+            const int my = static_cast<int>(GET_Y_LPARAM(lp));
+            if (options_.capture.empty() && !finished_
+                && mx >= static_cast<int>(engineButtonX) && mx <= static_cast<int>(engineButtonX + engineButtonWidth)
+                && my >= static_cast<int>(engineButtonY) && my <= static_cast<int>(engineButtonY + engineButtonHeight)) {
+                engineButtonPressed_ = true;
+                return 0;
+            }
+            engineButtonPressed_ = false;
             dragging_ = true;
-            lastMouseX_ = static_cast<int>(GET_X_LPARAM(lp));
-            lastMouseY_ = static_cast<int>(GET_Y_LPARAM(lp));
+            lastMouseX_ = mx;
+            lastMouseY_ = my;
             SetCapture(window);
             return 0;
-        case WM_LBUTTONUP:
+        }
+        case WM_LBUTTONUP: {
+            if (engineButtonPressed_) {
+                engineButtonPressed_ = false;
+                const int mx = static_cast<int>(GET_X_LPARAM(lp));
+                const int my = static_cast<int>(GET_Y_LPARAM(lp));
+                if (mx >= static_cast<int>(engineButtonX) && mx <= static_cast<int>(engineButtonX + engineButtonWidth)
+                    && my >= static_cast<int>(engineButtonY) && my <= static_cast<int>(engineButtonY + engineButtonHeight))
+                    openEngineMenu(mx, my);
+                return 0;
+            }
             dragging_ = false;
             ReleaseCapture();
             return 0;
+        }
         case WM_MOUSEMOVE:
             if (dragging_) {
                 const int x = static_cast<int>(GET_X_LPARAM(lp));
@@ -2747,6 +2804,7 @@ private:
             try {
                 renderer_ = std::make_unique<Renderer>(window_, trackConfig_, vehicleConfig_);
                 if (!ghost_.samples.empty()) renderer_->setGhost(ghost_);
+                renderer_->setEngineChoiceLabel(engineChoiceName_);
                 renderer_->resize(width_, height_);
             } catch (const std::exception& cause) {
                 error_ = cause.what();
@@ -2754,8 +2812,87 @@ private:
         }
     }
 
+    void startEngineSession() {
+        worker_.reset();
+        player_.reset();
+        audio_.reset();
+        input_ = std::make_shared<SharedInput>();
+        output_ = std::make_shared<SharedOutput>();
+        audio_ = std::make_unique<AudioQueue>();
+        worker_ = std::make_unique<Worker>(options_, drivePreset_, *audio_, input_, output_);
+        const auto primeDeadline = Clock::now() + std::chrono::milliseconds(1500);
+        while (audio_->size() < idleRingFrames && Clock::now() < primeDeadline) {
+            bool failed{};
+            {
+                std::lock_guard lock(output_->mutex);
+                failed = !output_->error.empty();
+            }
+            if (failed) break;
+            Sleep(2);
+        }
+        started_ = Clock::now();
+        try { player_ = std::make_unique<WavePlayer>(*audio_, 0, 256); }
+        catch (...) { player_.reset(); }
+        frame_ = FrameState{};
+        error_.clear();
+        keys_.fill(false);
+        keyboardSteer_ = 0.0;
+        syncInput();
+    }
+
+    void chooseEngine(int index) {
+        if (!options_.capture.empty() || finished_) return;
+        if (index < 0 || index >= static_cast<int>(enginePresets.size())) return;
+        const auto& preset = enginePresets[static_cast<std::size_t>(index)];
+        std::filesystem::path nextConfig;
+        try {
+            nextConfig = engineConfigPath(executablePath_, preset.id);
+        } catch (const std::exception& cause) {
+            error_ = cause.what();
+            return;
+        }
+        engineChoice_ = index;
+        engineChoiceId_ = std::string(preset.id);
+        engineChoiceName_ = std::string(preset.label);
+        options_.engine = std::string(preset.id);
+        options_.config = std::move(nextConfig);
+        startEngineSession();
+        if (renderer_) {
+            renderer_->resetEngineVisual();
+            renderer_->setEngineChoiceLabel(engineChoiceName_);
+        }
+    }
+
+    void cycleEngine() {
+        if (!options_.capture.empty() || finished_) return;
+        chooseEngine((engineChoice_ + 1) % static_cast<int>(enginePresets.size()));
+    }
+
+    void openEngineMenu(int clientX, int clientY) {
+        if (!options_.capture.empty() || finished_) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        for (std::size_t i = 0; i < enginePresets.size(); ++i) {
+            const auto& preset = enginePresets[i];
+            const std::wstring name(preset.label.begin(), preset.label.end());
+            const UINT flags = MF_STRING | (static_cast<int>(i) == engineChoice_ ? MF_CHECKED : 0);
+            AppendMenuW(menu, flags, static_cast<UINT>(i + 1), name.c_str());
+        }
+        POINT at{clientX, clientY};
+        ClientToScreen(window_, &at);
+        SetForegroundWindow(window_);
+        const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, window_, nullptr);
+        DestroyMenu(menu);
+        if (chosen > 0) chooseEngine(chosen - 1);
+    }
+
     void keyDown(int key, bool first) {
         if (key < 0 || key >= static_cast<int>(keys_.size())) return;
+        if (first && key == VK_F1) {
+            keys_[static_cast<std::size_t>(key)] = false;
+            cycleEngine();
+            return;
+        }
         keys_[static_cast<std::size_t>(key)] = true;
         if (first) {
             std::lock_guard lock(input_->mutex);
@@ -2975,6 +3112,7 @@ private:
         if (!out) return;
         out << std::setprecision(9)
             << "scenario=drive3d autopilot=" << (options_.autopilot ? 1 : 0)
+            << "\nengine_preset=" << engineChoiceId_
             << "\nbackend=opengl\nthreads=" << options_.threads
             << "\nsimulated_s=" << frame_.telemetry.time
             << "\nspeed_kmh=" << frame_.telemetry.speedKmh
@@ -3052,8 +3190,13 @@ private:
     WNDCLASSEXW windowClass_{};
     HWND window_{};
     int width_{1450}, height_{910};
+    std::filesystem::path executablePath_;
+    DrivePreset drivePreset_;
     TrackConfig trackConfig_;
     VehicleConfig vehicleConfig_;
+    int engineChoice_{};
+    std::string engineChoiceId_{"v8"};
+    std::string engineChoiceName_{"V8"};
     LapGhost ghost_;
     std::unique_ptr<Track> track_;
     double trackLength_{};
@@ -3076,6 +3219,7 @@ private:
     std::uint64_t frameCounter_{};
     bool finished_{};
     bool dragging_{};
+    bool engineButtonPressed_{};
     int lastMouseX_{}, lastMouseY_{};
     std::string error_;
     struct PadState { float throttle{}, brake{}, steer{}, handbrake{}; } gamepad_;

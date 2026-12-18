@@ -275,7 +275,7 @@ int run(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
         if (key == "--help") {
-            std::cout << "kinetra_cli [--config FILE | --engine v8|inline6|boxer6|inline4] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
+            std::cout << "kinetra_cli [--config FILE | --engine v8|v8-single-intake|inline4|inline6|boxer6] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"

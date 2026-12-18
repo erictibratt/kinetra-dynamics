@@ -38,6 +38,11 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - Latest 3D desktop verification: installed `out/kinetra_drive.exe` 45 s autopilot with preset/ghost completed lap 26.0273 s, 1.000000× physics, 60.00 FPS average, render CPU 2.26 ms, 0 starved audio blocks; 120 s long run completed 4 laps with flying best 23.9066 s, 0.999999× physics, 59.99 FPS, 0 starved/drains, stable ~111–115 MiB working set; `scripts/drive3d_smoke.ps1` chase/front/orbit/engine all pass at ~60 FPS with 0 starved blocks.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
+## In-app engine selector (2026-12-18)
+
+- Shared `enginePresets` catalog in `include/kinetra/config.hpp` (V8, INLINE-6, BOXER-6, INLINE-4, V8 SINGLE) now backs `engineConfigPath()` and both desktop UIs. The 3D drive app HUD has a clickable upper-left **ENGINE** selector with a checked popup menu plus `F1` cycling; selecting an engine restarts the worker/audio session, refreshes cached vehicle meshes/skid marks and HUD labels, and writes `engine_preset=` in the log. The engine test bench toolbar has an **Engine** checked preset menu that performs a full bench reset; custom `Open engine` files clear the checkmark.
+- Validation: `validation.cpp` resolves all five catalog presets and rejects an unknown name. Posted-key UI checks reached `inline6` and `boxer6` with 60.0 FPS, 0 underruns/drains, 0 off-track and no error. Installed V8 45 s oval lap `25.46722 s`, `off_track=0`, physics `1.000x`, 0 underruns/drains, no error; 5 s four-camera smoke all exit 0/`ok=True`/0 underruns; bench capture exit 0 with 0 underruns and no error. CPU 2/2 and CUDA 4/4 pass; V8 zero-load trace `29BC1ACB...9940F2` unchanged. README, PROGRESS, VALIDATION and NEXT_STEPS updated.
+
 ## Selectable boxer-six engine (Porsche 911 GT3 RS-inspired, 2026-12-18)
 
 - Added `configs/boxer6.json` (installed at `out/configs/boxer6.json`): 992 GT3 RS-inspired 3.996 L naturally aspirated boxer-six (102 mm bore, 81.5 mm stroke, 132 mm rods, 13.3:1 compression, 180-degree opposed banks, firing order 1-6-2-4-3-5, 900 RPM idle, 9000 RPM limiter, dual shared intake branches and two logical 3-cylinder exhaust groups). `--engine boxer6` is accepted by CLI, desktop drive and engine bench.

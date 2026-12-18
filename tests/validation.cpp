@@ -154,6 +154,20 @@ void mechanics(const std::filesystem::path& file) {
           && std::abs(boxerBankSpacing - boxer.cylinderSpacing) < 1e-12,
           "boxer-six dimensions, opposed banks and twin exhaust groups");
     check(boxerOpposed && boxerPhases, "boxer-six horizontal banks and even firing phases");
+    const auto testExecutable = file.parent_path().parent_path() / "kinetra_test.exe";
+    bool presetCatalog = enginePresets.size() == 5;
+    for (const auto& preset : enginePresets) {
+        try {
+            const auto selected = loadConfig(engineConfigPath(testExecutable, preset.id));
+            presetCatalog = presetCatalog && !preset.label.empty() && selected.banks.size() >= 4;
+        } catch (...) {
+            presetCatalog = false;
+        }
+    }
+    bool unknownPresetRejected = false;
+    try { (void)engineConfigPath(testExecutable, "unknown-engine"); }
+    catch (const std::invalid_argument&) { unknownPresetRejected = true; }
+    check(presetCatalog && unknownPresetRejected, "engine preset catalog resolves every selectable engine");
     metric("V8 displacement m3", cfg.displacement());
     metric("inline-six displacement m3", six.displacement());
     metric("boxer-six displacement m3", boxer.displacement());

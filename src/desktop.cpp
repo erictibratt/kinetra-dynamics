@@ -190,7 +190,7 @@ std::optional<EngineConfig> editConfiguration(HWND parent,const EngineConfig& cf
 
 enum class Action {
     start,stop,pause,step,reset,view,cylinder,pipe,graph,speed,cell,component,audio,device,block,record,tone,
-    open,save,home,renderScale,dyno,brake,throttle,opacity,probe,clearChart,backend,edit
+    open,save,home,renderScale,dyno,brake,throttle,opacity,probe,clearChart,backend,edit,engine
 };
 
 struct Hit { RECT where; Action action; };
@@ -233,6 +233,8 @@ private:
 
     Options options_;
     HWND window_{}, view_{};
+    std::filesystem::path executablePath_;
+    int enginePreset_{-1};
     EngineConfig config_;
     std::vector<PipeLocation> pipes_;
     std::unique_ptr<Renderer> renderer_;
@@ -307,12 +309,21 @@ int Application::run(HINSTANCE instance,int show) {
 }
 
 void Application::init() {
+    std::array<wchar_t,32768> executable{};
+    const auto count=GetModuleFileNameW(nullptr,executable.data(),static_cast<DWORD>(executable.size()));
+    executablePath_=std::filesystem::path(std::wstring_view(executable.data(),count));
     if(!options_.engine.empty()||options_.config.empty()) {
-        std::array<wchar_t,32768> executable{};
-        const auto count=GetModuleFileNameW(nullptr,executable.data(),static_cast<DWORD>(executable.size()));
         options_.config=!options_.engine.empty()
-            ? engineConfigPath(std::wstring_view(executable.data(),count),options_.engine)
-            : defaultConfigPath(std::wstring_view(executable.data(),count));
+            ? engineConfigPath(executablePath_,options_.engine)
+            : defaultConfigPath(executablePath_);
+    }
+    enginePreset_=-1;
+    for(int i=0;i<static_cast<int>(enginePresets.size());++i) {
+        const auto& preset=enginePresets[static_cast<std::size_t>(i)];
+        if((!options_.engine.empty()&&options_.engine==preset.id)||
+           (options_.engine.empty()&&options_.config.filename()==std::string(preset.id)+".json")) {
+            enginePreset_=i; break;
+        }
     }
     config_=loadConfig(options_.config);
     if(options_.threads==0) options_.threads=defaultWorkerCount();
@@ -459,10 +470,11 @@ void Application::paint() {
         add(p,rectangle(318,79,138,28),Action::pipe,pipeName(settings_.pipe));
         add(p,rectangle(466,79,109,28),Action::component,L"Components");
         add(p,rectangle(585,79,70,28),Action::home,L"Home");
+        add(p,rectangle(664,79,96,28),Action::engine,L"Engine");
         const auto field=selectedPipe();
-        if(settings_.pipe>=0&&sideX_>800) {
+        if(settings_.pipe>=0&&sideX_>900) {
             const auto stats=text(field.pressure/1000)+L" kPa   "+text(field.temperature)+L" K   "+text(field.velocity)+L" m/s";
-            p.str(rectangle(668,80,sideX_-691,28),stats,muted,p.small,DT_RIGHT);
+            p.str(rectangle(768,80,sideX_-793,28),stats,muted,p.small,DT_RIGHT);
         }
         p.stroke(rectangle(18,110,sideX_-32,bottomY_-121),border);
 
@@ -691,6 +703,9 @@ void Application::chooseFile(bool save,bool audio) {
     else {
         auto candidate=loadConfig(name.data());
         config_=std::move(candidate);
+        options_.config=std::filesystem::path(name.data());
+        options_.engine.clear();
+        enginePreset_=-1;
         reset();
     }
 }
@@ -745,6 +760,12 @@ void Application::setupPopup(HMENU menu,Action action) {
         item(maxMenuWorkers,L"CUDA",controls_.cuda);
 #endif
         break;
+    case Action::engine:
+        for(unsigned i=0;i<enginePresets.size();++i) {
+            const auto& preset=enginePresets[i];
+            item(i,std::wstring(preset.label.begin(),preset.label.end()),static_cast<int>(i)==enginePreset_);
+        }
+        break;
     default: break;
     }
 }
@@ -783,6 +804,22 @@ void Application::choose(Action action,unsigned index) {
         controls_.cuda=index==maxMenuWorkers;
         if(!controls_.cuda) controls_.threads=index+1;
         break;
+    case Action::engine: {
+        if(index>=enginePresets.size()) break;
+        const auto& preset=enginePresets[index];
+        try {
+            const auto path=engineConfigPath(executablePath_,preset.id);
+            auto candidate=loadConfig(path);
+            config_=std::move(candidate);
+            options_.config=path;
+            options_.engine=std::string(preset.id);
+            enginePreset_=static_cast<int>(index);
+            reset();
+        } catch(const std::exception& cause) {
+            error_=widen(cause.what());
+        }
+        break;
+    }
     default: break;
     }
 }

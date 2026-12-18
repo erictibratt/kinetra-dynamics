@@ -350,7 +350,9 @@ std::filesystem::path defaultConfigPath(const std::filesystem::path& executable)
 }
 
 std::filesystem::path engineConfigPath(const std::filesystem::path& executable, std::string_view engine) {
-    if (engine != "v8" && engine != "v8-single-intake" && engine != "inline4" && engine != "inline6" && engine != "boxer6")
+    const auto known = std::any_of(enginePresets.begin(), enginePresets.end(),
+                                   [&](const EnginePresetInfo& preset) { return preset.id == engine; });
+    if (!known)
         throw std::invalid_argument("unknown engine preset; expected v8, v8-single-intake, inline4, inline6 or boxer6");
     const auto name = std::string(engine) + ".json";
     const auto adjacent = executable.parent_path() / "configs" / name;
