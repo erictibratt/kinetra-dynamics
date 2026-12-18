@@ -2,6 +2,7 @@
 #include "kinetra/drive_session.hpp"
 #include "kinetra/dyno_curve.hpp"
 #include "kinetra/gauge.hpp"
+#include "kinetra/keyboard_input.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/replay.hpp"
 #include "kinetra/track_presets.hpp"
@@ -4096,7 +4097,7 @@ public:
             return 0;
         case WM_KILLFOCUS:
             for (auto& key : keys_) key = false;
-            keyboardSteer_ = 0.0;
+            keyboardInput_.reset();
             engineButtonPressed_ = false;
             gearboxButtonPressed_ = false;
             dynoButtonPressed_ = false;
@@ -4278,7 +4279,10 @@ private:
         frame_ = FrameState{};
         error_.clear();
         keys_.fill(false);
-        keyboardSteer_ = 0.0;
+        keyboardInput_.reset();
+        keyboardShiftRequests_ = 0;
+        keyboardShiftsBlocked_ = 0;
+        lastShiftGate_ = ShiftGateResult::allowed;
         syncInput();
     }
 
@@ -4643,16 +4647,33 @@ private:
         }
         if (first) {
             syncInput(); // update the clutch level before dispatching a simultaneous shift pulse
-            std::lock_guard lock(input_->mutex);
-            if (key == 'E') input_->shiftUp = true;
-            if (key == 'Q') input_->shiftDown = true;
-            if (key == 'R') input_->reverse = true;
-            if (key == VK_BACK) input_->reset = true;
+            if (key == 'E') requestShift(true);
+            if (key == 'Q') requestShift(false);
+            {
+                std::lock_guard lock(input_->mutex);
+                if (key == 'R') input_->reverse = true;
+                if (key == VK_BACK) input_->reset = true;
+            }
             if (key == 'V') camera_.mode = (camera_.mode + 1) % 4;
             if (key >= '1' && key <= '4') camera_.mode = key - '1';
             if (key == VK_ESCAPE) PostMessageW(window_, WM_CLOSE, 0, 0);
         }
         syncInput();
+    }
+    void requestShift(bool shiftUp) {
+        if (!input_) return;
+        ++keyboardShiftRequests_;
+        const ShiftGateResult gate = evaluateKeyboardShiftGate(
+            drivePreset_.driveline, drivePreset_.vehicle.tire.radius,
+            frame_.visual.limitRpm, frame_.gear, shiftUp, frame_.telemetry.speed);
+        lastShiftGate_ = gate;
+        if (gate != ShiftGateResult::allowed) {
+            ++keyboardShiftsBlocked_;
+            return;
+        }
+        std::lock_guard lock(input_->mutex);
+        if (shiftUp) input_->shiftUp = true;
+        else input_->shiftDown = true;
     }
     void keyUp(int key) {
         if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) {
@@ -4696,8 +4717,8 @@ private:
         if (state.Gamepad.wButtons & 0x4000) gamepad_.handbrake = 1.0; // A
         const bool up = (state.Gamepad.wButtons & 0x2000) != 0; // X
         const bool down = (state.Gamepad.wButtons & 0x1000) != 0; // B
-        if (up && !gamepadUp_) { std::lock_guard lock(input_->mutex); input_->shiftUp = true; }
-        if (down && !gamepadDown_) { std::lock_guard lock(input_->mutex); input_->shiftDown = true; }
+        if (up && !gamepadUp_) requestShift(true);
+        if (down && !gamepadDown_) requestShift(false);
         if ((state.Gamepad.wButtons & 0x0008) && !gamepadReset_) { // Y
             std::lock_guard lock(input_->mutex);
             input_->reset = true;
@@ -4716,14 +4737,13 @@ private:
     void syncInput() {
         if (!input_) return;
         pollGamepad();
-        const double keyThrottle = keyPressed({'W', VK_UP}) ? 1.0 : 0.0;
-        const double keyBrake = keyPressed({'S', VK_DOWN}) ? 1.0 : 0.0;
+        const auto& keyboard = keyboardInput_.state();
         const double keyHandbrake = keyPressed({VK_SPACE}) ? 1.0 : 0.0;
         const bool clutchHeld = keyPressed({VK_SHIFT, VK_LSHIFT, VK_RSHIFT}) || gamepad_.clutch;
         std::lock_guard lock(input_->mutex);
-        input_->throttle = std::max(keyThrottle, static_cast<double>(gamepad_.throttle));
-        input_->brake = std::max(keyBrake, static_cast<double>(gamepad_.brake));
-        input_->steer = std::clamp(keyboardSteer_ + static_cast<double>(gamepad_.steer), -1.0, 1.0);
+        input_->throttle = std::max(keyboard.throttle, static_cast<double>(gamepad_.throttle));
+        input_->brake = std::max(keyboard.brake, static_cast<double>(gamepad_.brake));
+        input_->steer = std::clamp(keyboard.steer + static_cast<double>(gamepad_.steer), -1.0, 1.0);
         input_->handbrake = std::max(keyHandbrake, static_cast<double>(gamepad_.handbrake));
         input_->clutch = clutchHeld ? 0.0 : 1.0;
     }
@@ -4733,15 +4753,17 @@ private:
         const auto now = Clock::now();
         const double realDt = std::chrono::duration<double>(now - lastTick_).count();
         lastTick_ = now;
-        // Keyboard steering is ramped: a tap makes a small correction, holding
-        // the key builds smoothly up to the grip-limited steering request.
-        const double keyTarget = (keyPressed({'A', VK_LEFT}) ? 1.0 : 0.0)
-                               - (keyPressed({'D', VK_RIGHT}) ? 1.0 : 0.0);
-        {
-            const double dt = std::clamp(realDt, 0.0, 0.05);
-            const double rate = keyTarget != 0.0 ? (1.0 / 0.14) : (1.0 / 0.09);
-            keyboardSteer_ += std::clamp(keyTarget - keyboardSteer_, -rate * dt, rate * dt);
-        }
+        // Shape digital keyboard keys in physical time: rate-limited steering
+        // with faster opposite-lock unwind, plus progressive throttle/brake
+        // ramps that still reach full scale when held. Analog gamepad/wheel
+        // axes bypass this filter and remain direct in syncInput().
+        const KeyboardInputRaw keyboardRaw{
+            keyPressed({'A', VK_LEFT}),
+            keyPressed({'D', VK_RIGHT}),
+            keyPressed({'W', VK_UP}),
+            keyPressed({'S', VK_DOWN}),
+        };
+        keyboardInput_.update(keyboardRaw, std::clamp(realDt, 0.0, 0.05));
         frameTimes_[frameTimeIndex_] = realDt;
         frameTimeIndex_ = (frameTimeIndex_ + 1) % frameTimes_.size();
         frameTimeCount_ = std::min(frameTimeCount_ + 1, static_cast<int>(frameTimes_.size()));
@@ -4962,6 +4984,12 @@ private:
             << "\nquality_bloom=" << (renderer_ && renderer_->postActive() && graphicsQualitySettings(options_.quality).bloom ? 1 : 0)
             << "\nquality_far_shadows=" << (renderer_ && renderer_->farShadowsActive() ? 1 : 0)
             << "\nshadow_map_size=" << graphicsQualitySettings(options_.quality).shadowSize
+            << "\nkeyboard_steer=" << keyboardInput_.state().steer
+            << "\nkeyboard_throttle=" << keyboardInput_.state().throttle
+            << "\nkeyboard_brake=" << keyboardInput_.state().brake
+            << "\nkeyboard_shift_requests=" << keyboardShiftRequests_
+            << "\nkeyboard_shifts_blocked=" << keyboardShiftsBlocked_
+            << "\nkeyboard_last_shift_gate=" << shiftGateResultId(lastShiftGate_)
             << "\nskid_vertices=" << (renderer_ ? renderer_->skidVertexCount() : 0)
             << "\nstatic_vertices=" << (renderer_ ? renderer_->staticVertexCount() : 0)
             << "\nvsync=" << (renderer_ ? (renderer_->vsyncEnabled() ? 1 : 0) : 0)
@@ -5055,7 +5083,9 @@ private:
     std::array<bool, 256> keys_{};
     Clock::time_point started_{}, lastTick_{};
     double fpsAvg_{60.0};
-    double keyboardSteer_{};
+    KeyboardInputFilter keyboardInput_;
+    std::uint64_t keyboardShiftRequests_{}, keyboardShiftsBlocked_{};
+    ShiftGateResult lastShiftGate_{ShiftGateResult::allowed};
     std::array<double, 240> frameTimes_{};
     int frameTimeIndex_{}, frameTimeCount_{};
     std::uint64_t renderSampleCount_{};
