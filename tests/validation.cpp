@@ -1796,10 +1796,10 @@ void startupAudioGateTest() {
     check(earlyPeak < 1e-6, "startup audio gate suppresses low-RPM cranking chatter");
     state.omega = 900.0 * 2.0 * pi / 60.0;
     double runningPeak = 0.0;
-    for (int i = 0; i < 14400; ++i) {
+    for (int i = 0; i < 28800; ++i) {
         state.exhaustRunnerPressure[0] = 1.0e5 * std::sin(20.0 * state.angle);
         const auto frames = cranking.update(state);
-        if (i > 7200) {
+        if (i > 21600) {
             for (int f = 0; f < frames.count; ++f)
                 runningPeak = std::max({runningPeak, std::abs(double(frames.values[f].left)),
                                         std::abs(double(frames.values[f].right))});

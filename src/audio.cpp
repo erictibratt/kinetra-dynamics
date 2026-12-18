@@ -540,12 +540,19 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
     const double rpmNow = std::abs(state.rpm());
     if (firstUpdate_) {
         firstUpdate_ = false;
-        if (rpmNow > 550.0) {
+        if (rpmNow > 750.0) {
             runLatched_ = true;
             runGate_ = 1.0;
         }
     }
-    if (!runLatched_ && rpmNow > 550.0) runLatched_ = true;
+    if (!runLatched_) {
+        if (rpmNow > 750.0) {
+            runHold_ += dt;
+            if (runHold_ >= 0.18) runLatched_ = true;
+        } else {
+            runHold_ = 0.0;
+        }
+    }
     if (runLatched_) runGate_ = std::min(1.0, runGate_ + dt / 0.28);
 
     const int cylinderCount = std::clamp(state.cylinderCount, 1, EngineState::maxAcousticCylinders);
