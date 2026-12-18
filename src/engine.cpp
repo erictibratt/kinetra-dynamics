@@ -295,9 +295,9 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     config_.validate();
     const bool variable = config_.gasModel == 1;
     layout_ = geometry(config_);
-    if (config_.intakeBranches()==2) {
+    {
         const double diameterRatio = EngineConfig::referenceThrottleDiameter/config_.throttleDiameter;
-        idleThrottleScale_ = 0.5*diameterRatio*diameterRatio;
+        idleThrottleScale_ = diameterRatio*diameterRatio/config_.intakeBranches();
     }
     cylinders_.resize(layout_.size());
     nextCylinders_.resize(layout_.size());
@@ -521,26 +521,44 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     // Pedal angle and the idle controller's bypass flow area are separate inputs.
     const double pedalArea=demand<1?1-std::cos(demand*pi*0.5):1;
     double commanded{};
-    if (control.idleGovernor && control.ignition && demand < 0.08) {
-        // Drive-mode idle governor: proportional + integral + acceleration
-        // anticipation on throttle fraction, keeping idle well above the rough
-        // 600-800 RPM band during throttle-lift and braking transients.
-        const double target = config_.idleRpm * 1.08;
-        const double error = (target - rpm) / target;
-        const double alpha = predictedTorque / inertia;
-        const double predictedRpm = rpm + alpha * (60.0 / (2.0 * pi)) * 0.12;
-        const double predictedError = (target - std::clamp(predictedRpm, 0.0, 3000.0)) / target;
-        nextIdleIntegral_ = std::clamp(idleIntegral_ + dt * 0.004 * error, -0.010, 0.030);
-        const double governor = std::clamp(0.0050 + nextIdleIntegral_ + 0.045 * predictedError, 0.0008, 0.040);
-        commanded = std::max(pedalArea, governor);
-    } else {
-        const double error = (config_.idleRpm - rpm) / config_.idleRpm;
-        if (control.ignition && demand < 0.08 && rpm > 350 && rpm < 1.45 * config_.idleRpm)
-            nextIdleIntegral_ = std::clamp(idleIntegral_ + dt * 0.012 * error, -0.0025, 0.022);
+    // Idle air control works in reference-throttle area fraction so every
+    // intake layout and throttle diameter receives the same effective bypass
+    // area for the same command. The crank-speed measurement is low-pass
+    // filtered (cycle-averaged) so combustion torque pulses do not drive the
+    // idle air command, and differentiated with a smoothed rate; a lead term
+    // anticipates the slow manifold filling when the engine returns from a
+    // high-RPM overrun. Conditional integration prevents wind-up while the
+    // bypass is saturated (during startup flare or high-RPM overrun).
+    constexpr double tauRpm = 0.05;
+    constexpr double tauRate = 0.15;
+    constexpr double lead = 0.8;
+    constexpr double baseIdle = 0.0033;
+    constexpr double kpIdle = 0.006;
+    constexpr double kiIdle = 0.004;
+    constexpr double minIdle = 0.0002;
+    constexpr double maxIdle = 0.020;
+    const double filterGain = dt / (tauRpm + dt);
+    const double previousFilteredRpm = idleRpmFilter_;
+    nextIdleRpmFilter_ = idleRpmFilter_ + (rpm - idleRpmFilter_) * filterGain;
+    const double filteredRate = (rpm - previousFilteredRpm) / (tauRpm + dt);
+    nextIdleRpmRate_ = idleRpmRate_ + (filteredRate - idleRpmRate_) * (dt / (tauRate + dt));
+    if (control.ignition && demand < 0.08) {
+        const double target = config_.idleRpm * (control.idleGovernor ? 1.08 : 1.0);
+        const double predicted = std::clamp(nextIdleRpmFilter_ + lead * nextIdleRpmRate_, 0.0, 2.0 * target);
+        const double error = (target - predicted) / target;
+        const double raw = baseIdle + idleIntegral_ + kpIdle * error;
+        if (!((raw >= maxIdle && error > 0) || (raw <= minIdle && error < 0)))
+            nextIdleIntegral_ = std::clamp(idleIntegral_ + kiIdle * error * dt,
+                                           minIdle - baseIdle, maxIdle - baseIdle);
         else
-            nextIdleIntegral_ = idleIntegral_ * (1 - dt);
-        const double idle = control.ignition ? std::clamp(0.0040 + nextIdleIntegral_ + 0.021 * error, 0.0018, 0.026) : 0.0007;
-        // Keep the idle bypass area comparable to the single reference throttle.
+            nextIdleIntegral_ = idleIntegral_;
+        const double idle = std::clamp(baseIdle + nextIdleIntegral_ + kpIdle * error, minIdle, maxIdle);
+        commanded = std::max(pedalArea,idle*idleThrottleScale_);
+    } else {
+        // The idle trim is held across pedal applications so throttle lift
+        // returns to the learned idle airflow without re-learning wind-up.
+        nextIdleIntegral_ = idleIntegral_;
+        const double idle = 0.0007;
         commanded = std::max(pedalArea,std::min(1.0,idle*idleThrottleScale_));
     }
     nextState_.pedal=demand;
@@ -840,6 +858,8 @@ void Engine::commit() {
     state_ = nextState_;
     balance_ = nextBalance_;
     idleIntegral_ = nextIdleIntegral_;
+    idleRpmFilter_ = nextIdleRpmFilter_;
+    idleRpmRate_ = nextIdleRpmRate_;
     ++profile_.steps;
 }
 

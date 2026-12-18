@@ -127,6 +127,8 @@ private:
     Balance balance_, nextBalance_;
     double idleThrottleScale_{1};
     double idleIntegral_{}, nextIdleIntegral_{};
+    double idleRpmFilter_{}, nextIdleRpmFilter_{};
+    double idleRpmRate_{}, nextIdleRpmRate_{};
     std::array<double, EngineState::maxAcousticCylinders> stagePhase_{};
     std::array<double,4> reflection_{}, nextReflection_{};
     bool detailedProfiling_{};
