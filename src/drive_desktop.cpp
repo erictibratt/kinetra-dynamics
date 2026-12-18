@@ -104,6 +104,12 @@ using Clock = std::chrono::steady_clock;
 #ifndef GL_TEXTURE1
 #define GL_TEXTURE1 0x84C1
 #endif
+#ifndef GL_TEXTURE2
+#define GL_TEXTURE2 0x84C2
+#endif
+#ifndef GL_TEXTURE3
+#define GL_TEXTURE3 0x84C3
+#endif
 #ifndef GL_NONE
 #define GL_NONE 0
 #endif
@@ -145,6 +151,9 @@ using Clock = std::chrono::steady_clock;
 #endif
 #ifndef GL_RGB
 #define GL_RGB 0x1907
+#endif
+#ifndef GL_RGBA16F
+#define GL_RGBA16F 0x881A
 #endif
 
 // ---------------------------------------------------------------------------
@@ -280,6 +289,17 @@ template <typename T> T glProc(const char* name) {
         throw std::runtime_error(std::string("OpenGL entry point unavailable: ") + name);
     return reinterpret_cast<T>(function);
 }
+template <typename T> T glProcOptional(const char* name) {
+    PROC function = wglGetProcAddress(name);
+    auto address = reinterpret_cast<std::uintptr_t>(function);
+    if (address <= 3 || address == static_cast<std::uintptr_t>(-1)) {
+        const HMODULE module = GetModuleHandleW(L"opengl32.dll");
+        function = module ? GetProcAddress(module, name) : nullptr;
+        address = reinterpret_cast<std::uintptr_t>(function);
+    }
+    if (address <= 3 || address == static_cast<std::uintptr_t>(-1)) return nullptr;
+    return reinterpret_cast<T>(function);
+}
 #define KIN_GL(result, name, args) decltype(static_cast<result (APIENTRY*) args>(nullptr)) name = glProc<result (APIENTRY*) args>("gl" #name)
 struct GL3 {
     KIN_GL(void, GenVertexArrays, (GLsizei, GLuint*));
@@ -325,6 +345,8 @@ struct GL3 {
 };
 #undef KIN_GL
 
+#include "drive_graphics_post.hpp"
+
 const char* sceneVertexShader = R"GLSL(#version 330 core
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
@@ -369,51 +391,138 @@ in vec4 vLightPos;
 uniform vec3 uEye;
 uniform vec3 uLightDir;
 uniform vec3 uFogColor;
+uniform vec3 uSkyZenith;
 uniform float uFogDensity;
 uniform float uAlpha;
 uniform int uUnlit;
 uniform int uTextMode;
 uniform int uUseShadow;
+uniform int uUseFarShadow;
+uniform int uDirectOutput;
+uniform int uNearPcfRadius;
+uniform int uFarPcfRadius;
+uniform float uShadowTexel;
+uniform float uShadowFarTexel;
+uniform float uFarNormalOffset;
+uniform float uFarBias;
+uniform float uFarSlopeBias;
+uniform mat4 uLightVPFar;
 uniform sampler2D uShadowMap;
+uniform sampler2D uShadowMapFar;
 uniform sampler2D uFont;
 out vec4 frag;
 const float PI = 3.14159265359;
-float shadowVisibility(vec3 n) {
-    if (uUseShadow == 0 || vLightPos.w <= 0.0) return 1.0;
-    vec3 p = vLightPos.xyz / vLightPos.w * 0.5 + 0.5;
-    if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0) return 1.0;
-    float ndl = max(dot(normalize(uLightDir), n), 0.0);
-    float bias = max(0.00028, 0.00105 * (1.0 - ndl));
-    const vec2 texel = vec2(1.0 / 2048.0);
+
+float hash13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+float vnoise(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = mix(mix(hash13(i + vec3(0, 0, 0)), hash13(i + vec3(1, 0, 0)), f.x),
+                  mix(hash13(i + vec3(0, 1, 0)), hash13(i + vec3(1, 1, 0)), f.x), f.y);
+    float b = mix(mix(hash13(i + vec3(0, 0, 1)), hash13(i + vec3(1, 0, 1)), f.x),
+                  mix(hash13(i + vec3(0, 1, 1)), hash13(i + vec3(1, 1, 1)), f.x), f.y);
+    return mix(a, b, f.z);
+}
+float sampleNearShadow(vec3 p, float bias) {
     float sum = 0.0;
+    float count = 0.0;
     for (int x = -2; x <= 2; ++x)
         for (int y = -2; y <= 2; ++y) {
-            float depth = texture(uShadowMap, p.xy + vec2(x, y) * texel).r;
+            if (abs(x) > uNearPcfRadius || abs(y) > uNearPcfRadius) continue;
+            float depth = texture(uShadowMap, p.xy + vec2(float(x), float(y)) * uShadowTexel).r;
             sum += (p.z - bias <= depth) ? 1.0 : 0.0;
+            count += 1.0;
         }
-    return sum / 25.0;
+    return sum / max(count, 1.0);
 }
-vec3 fresnel(float c, vec3 f) { return f + (1.0 - f) * pow(1.0 - c, 5.0); }
-vec3 environment(vec3 r) {
-    vec3 result = mix(vec3(0.045, 0.055, 0.060), vec3(0.30, 0.40, 0.56), smoothstep(-0.18, 0.85, r.z));
-    result += vec3(3.4, 3.0, 2.4) * pow(max(dot(r, normalize(uLightDir)), 0.0), 10.0);
-    return result;
+float sampleFarShadow(vec3 p, float bias) {
+    float sum = 0.0;
+    float count = 0.0;
+    for (int x = -2; x <= 2; ++x)
+        for (int y = -2; y <= 2; ++y) {
+            if (abs(x) > uFarPcfRadius || abs(y) > uFarPcfRadius) continue;
+            float depth = texture(uShadowMapFar, p.xy + vec2(float(x), float(y)) * uShadowFarTexel).r;
+            sum += (p.z - bias <= depth) ? 1.0 : 0.0;
+            count += 1.0;
+        }
+    return sum / max(count, 1.0);
+}
+float shadowVisibility(vec3 n) {
+    if (uUseShadow == 0) return 1.0;
+    float ndl = max(dot(normalize(uLightDir), n), 0.0);
+    float nearVis = 1.0;
+    float nearWeight = 0.0;
+    if (vLightPos.w > 0.0) {
+        vec3 p = vLightPos.xyz / vLightPos.w * 0.5 + 0.5;
+        if (p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0 && p.z >= 0.0 && p.z <= 1.0) {
+            vec2 edge = min(p.xy, vec2(1.0) - p.xy);
+            nearWeight = (uUseFarShadow != 0) ? smoothstep(0.0, 0.16, min(edge.x, edge.y)) : 1.0;
+            if (nearWeight > 0.001) {
+                float bias = max(0.00028, 0.00105 * (1.0 - ndl));
+                nearVis = sampleNearShadow(p, bias);
+            }
+        }
+    }
+    if (uUseFarShadow != 0) {
+        float farVis = 1.0;
+        vec4 lp = uLightVPFar * vec4(vWorld + n * uFarNormalOffset, 1.0);
+        if (lp.w > 0.0) {
+            vec3 fp = lp.xyz / lp.w * 0.5 + 0.5;
+            if (fp.x > 0.0 && fp.x < 1.0 && fp.y > 0.0 && fp.y < 1.0 && fp.z >= 0.0 && fp.z <= 1.0) {
+                float bias = max(uFarBias, uFarSlopeBias * (1.0 - ndl));
+                farVis = sampleFarShadow(fp, bias);
+            }
+        }
+        return mix(farVis, nearVis, nearWeight);
+    }
+    return (nearWeight > 0.999) ? nearVis : 1.0;
+}
+vec3 environment(vec3 r, float rough) {
+    // Partly desaturated sky dome for reflections keeps metal and paint from
+    // taking on an excessive blue cast while preserving cool sky highlights.
+    vec3 baseSky = mix(uFogColor, vec3(dot(uFogColor, vec3(0.333)) * 1.08), 0.35);
+    vec3 horizonEnv = baseSky * 0.95 + vec3(0.050, 0.046, 0.040);
+    vec3 zenithEnv = mix(uSkyZenith * 2.2, vec3(0.19, 0.27, 0.40), 0.55);
+    float up = smoothstep(-0.12, 0.85, r.z);
+    vec3 sky = mix(horizonEnv, zenithEnv, up);
+    sky += horizonEnv * exp(-abs(r.z) * 5.0) * 0.22;
+    vec3 groundEnv = vec3(0.085, 0.080, 0.068) + baseSky * 0.10;
+    sky = mix(groundEnv, sky, smoothstep(-0.22, 0.02, r.z));
+    float sd = max(dot(r, normalize(uLightDir)), 0.0);
+    float specPow = mix(700.0, 10.0, rough * rough);
+    sky += vec3(1.35, 1.18, 0.92) * pow(sd, specPow) * mix(4.5, 0.5, rough);
+    return sky;
+}
+vec3 irradiance(vec3 n) {
+    vec3 baseSky = mix(uFogColor, vec3(dot(uFogColor, vec3(0.333)) * 1.12), 0.40);
+    vec3 sky = mix(baseSky + vec3(0.06, 0.055, 0.045), mix(uSkyZenith * 2.4, vec3(0.27, 0.35, 0.48), 0.50),
+                   smoothstep(0.0, 0.9, n.z));
+    vec3 ground = vec3(0.115, 0.105, 0.088) + uFogColor * 0.05;
+    return mix(ground, sky, smoothstep(-0.25, 0.5, n.z));
 }
 vec3 directLight(vec3 n, vec3 v, vec3 l, vec3 diffuse, vec3 f0, vec3 radiance, float rough) {
+    float nl = max(dot(n, l), 0.0);
+    if (nl <= 0.0) return vec3(0.0);
     vec3 h = normalize(v + l);
-    float nv = max(dot(n, v), 0.002), nl = max(dot(n, l), 0.0);
-    float nh = max(dot(n, h), 0.0), hv = max(dot(h, v), 0.0);
-    float a = max(rough, 0.045), a2 = a * a;
+    float nv = max(dot(n, v), 0.001);
+    float nh = max(dot(n, h), 0.0);
+    float hv = max(dot(h, v), 0.0);
+    float a = max(rough * rough, 0.003);
+    float a2 = a * a;
     float d = a2 / (PI * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
-    float k = pow(a + 1.0, 2.0) / 8.0;
+    float k = (rough + 1.0) * (rough + 1.0) / 8.0;
     float gn = nv / (nv * (1.0 - k) + k), gl = nl / (nl * (1.0 - k) + k);
-    vec3 f = fresnel(hv, f0);
-    return ((1.0 - f) * diffuse / PI + d * gn * gl * f / max(4.0 * nv * nl, 0.002)) * radiance * nl;
+    vec3 f = f0 + (vec3(1.0) - f0) * pow(1.0 - hv, 5.0);
+    return ((vec3(1.0) - f) * diffuse / PI + d * gn * gl * f / max(4.0 * nv * nl, 0.002)) * radiance * nl;
 }
 vec3 film(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
-vec3 srgb(vec3 x) { return mix(12.92 * x, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x)); }
+vec3 srgb(vec3 x) { return mix(12.92 * x, 1.055 * pow(max(x, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x)); }
 void main() {
     if (uTextMode != 0) {
         float coverage = texture(uFont, vUv).r;
@@ -431,20 +540,49 @@ void main() {
     vec3 base = vColor.rgb;
     float metal = clamp(vMetal, 0.0, 1.0);
     float rough = clamp(vRough, 0.045, 1.0);
+    float clearcoat = clamp(vUv.x, 0.0, 1.0);
+    float emissive = max(vUv.y, 0.0);
+
+    // Deterministic world-space procedural surface detail: aggregate, grain and wear.
+    float detailFade = 1.0 - clamp(length(fwidth(vWorld)) * 2.2, 0.0, 1.0);
+    float coarse = vnoise(vWorld * 6.5 + n * 2.0);
+    float fine = vnoise(vWorld * 21.0);
+    float detail = mix(0.5, mix(coarse, fine, 0.35), detailFade);
+    float aggregate = mix(0.5, fine, detailFade);
+    if (metal < 0.5) {
+        float macroFade = 1.0 - clamp(length(fwidth(vWorld)) * 0.20, 0.0, 1.0);
+        float macro = mix(0.5, vnoise(vWorld * 0.65), macroFade);
+        base *= 0.90 + 0.20 * detail;
+        base *= 0.93 + 0.14 * macro;
+        rough = clamp(rough + (aggregate - 0.5) * 0.14, 0.045, 1.0);
+    } else {
+        base *= 0.965 + 0.07 * detail;
+        rough = clamp(rough + (detail - 0.5) * 0.08, 0.045, 1.0);
+    }
+
     vec3 f0 = mix(vec3(0.04), base, metal);
     vec3 diffuse = base * (1.0 - metal);
-    float nv = max(dot(n, v), 0.0);
-    vec3 illuminated = diffuse * environment(n) * 0.32;
-    vec3 reflected = mix(environment(reflect(-v, n)), vec3(0.16, 0.20, 0.26), rough * rough);
-    illuminated += reflected * fresnel(nv, f0) * (1.0 - 0.75 * rough);
-    illuminated += directLight(n, v, l, diffuse, f0, vec3(5.4, 5.0, 4.4), rough)
-                 * shadowVisibility(n);
+    float nv = max(dot(n, v), 0.001);
+    vec3 illuminated = diffuse * irradiance(n) * 0.46;
+    vec3 r = reflect(-v, n);
+    vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - nv, 0.0, 1.0), 5.0);
+    float specOcc = mix(1.0, clamp(nv + 0.25, 0.0, 1.0), rough);
+    illuminated += environment(r, rough) * envF * mix(0.85, 0.35, rough) * specOcc;
+
+    float visibility = shadowVisibility(n);
+    illuminated += directLight(n, v, l, diffuse, f0, vec3(5.4, 5.0, 4.4), rough) * visibility;
     // Cool fill light from the opposite side to keep dark mechanical parts readable.
-    illuminated += directLight(n, v, normalize(vec3(-0.55, 0.65, 0.35)), diffuse, f0, vec3(0.55, 0.85, 1.15), rough) * 0.55;
-    vec3 outc = srgb(film(illuminated * 0.82));
-    float fog = clamp(1.0 - exp(-length(uEye - vWorld) * uFogDensity), 0.0, 0.82);
-    outc = mix(outc, uFogColor, fog);
-    frag = vec4(outc, vColor.a * uAlpha);
+    illuminated += directLight(n, v, normalize(vec3(-0.55, 0.65, 0.35)), diffuse, f0, vec3(0.72, 0.86, 1.0), rough) * 0.38;
+    if (clearcoat > 0.01) {
+        vec3 ccF0 = vec3(0.04);
+        illuminated += directLight(n, v, l, vec3(0.0), ccF0, vec3(5.4, 5.0, 4.4), 0.06) * visibility * clearcoat;
+        illuminated += environment(r, 0.06) * (ccF0 + (vec3(1.0) - ccF0) * pow(1.0 - nv, 5.0)) * clearcoat * 0.8;
+    }
+    illuminated += base * emissive * 3.2;
+    float fog = clamp(1.0 - exp(-length(uEye - vWorld) * uFogDensity), 0.0, 0.88);
+    illuminated = mix(illuminated, uFogColor, fog);
+    if (uDirectOutput != 0) illuminated = srgb(film(illuminated * 0.82));
+    frag = vec4(illuminated, vColor.a * uAlpha);
 }
 )GLSL";
 
@@ -465,22 +603,73 @@ void main() {}
 )GLSL";
 
 const char* skyVertexShader = R"GLSL(#version 330 core
-out vec2 vUv;
+out vec2 vNdc;
 void main() {
     vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-    vUv = p * 0.5 + 0.5;
+    vNdc = p;
     gl_Position = vec4(p, 1.0, 1.0);
 }
 )GLSL";
 
 const char* skyFragmentShader = R"GLSL(#version 330 core
-in vec2 vUv;
+in vec2 vNdc;
 uniform vec3 uHorizon;
 uniform vec3 uZenith;
+uniform vec3 uLightDir;
+uniform vec3 uCamForward;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec2 uProjScale;
+uniform vec2 uProjShift;
+uniform int uDirect;
 out vec4 frag;
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+float noise2(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i), b = hash21(i + vec2(1.0, 0.0)), c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float fbm(vec2 p) {
+    float value = 0.0, amp = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        value += amp * noise2(p);
+        p = p * 2.03 + vec2(17.1, 9.2);
+        amp *= 0.5;
+    }
+    return value;
+}
+vec3 film(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+vec3 srgb(vec3 x) {
+    return mix(12.92 * x, 1.055 * pow(max(x, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
+}
 void main() {
-    float t = smoothstep(0.58, 1.0, clamp(vUv.y, 0.0, 1.0));
-    vec3 col = mix(uHorizon, uZenith, t);
+    vec2 ndc = vNdc;
+    vec3 dir = normalize(uCamForward + uCamRight * (-(ndc.x + uProjShift.x) * uProjScale.x)
+                                         + uCamUp * (-(ndc.y + uProjShift.y) * uProjScale.y));
+    float h = clamp(dir.z, -1.0, 1.0);
+    float up = pow(clamp(h, 0.0, 1.0), 0.42);
+    vec3 col = mix(uHorizon, uZenith, smoothstep(0.0, 0.9, up));
+    col = mix(col, uHorizon * 1.08, exp(-abs(h) * 7.0) * 0.22);
+    vec3 l = normalize(uLightDir);
+    float sd = max(dot(dir, l), 0.0);
+    vec3 sunColor = vec3(1.0, 0.86, 0.66);
+    col += sunColor * (pow(sd, 1200.0) * 18.0 + pow(sd, 90.0) * 0.9 + pow(sd, 8.0) * 0.16);
+    if (h > 0.02) {
+        vec2 cuv = dir.xy / max(h + 0.12, 0.08);
+        float clouds = fbm(cuv * 1.35 + vec2(3.1, 1.7));
+        float wisp = smoothstep(0.62, 0.85, clouds) * smoothstep(0.02, 0.22, h);
+        vec3 cloudCol = mix(uHorizon * 1.05, vec3(1.02, 1.00, 0.96), 0.65);
+        col = mix(col, cloudCol, wisp * 0.26);
+    }
+    col = mix(col, uHorizon * 0.55, smoothstep(0.0, -0.18, h));
+    if (uDirect != 0) col = srgb(film(col * 0.82));
     frag = vec4(col, 1.0);
 }
 )GLSL";
@@ -500,11 +689,14 @@ struct Vtx {
 struct Color {
     float r{}, g{}, b{}, a{1.0f};
     float rough{0.72f}, metal{0.0f};
+    float clearcoat{0.0f}; // extra sharp specular coat (paint / polished trim)
+    float emissive{0.0f};  // HDR self-illumination (lamps, hot parts)
 };
 
 Color rgba(float r, float g, float b, float a = 1.0f) { return {r, g, b, a, 0.72f, 0.0f}; }
-Color material(float r, float g, float b, float rough, float metal, float a = 1.0f) {
-    return {r, g, b, a, rough, metal};
+Color material(float r, float g, float b, float rough, float metal, float a = 1.0f,
+               float clearcoat = 0.0f, float emissive = 0.0f) {
+    return {r, g, b, a, rough, metal, clearcoat, emissive};
 }
 Color withAlpha(Color color, float alpha) { color.a = alpha; return color; }
 
@@ -529,10 +721,10 @@ struct Builder {
     }
     Vtx makeVertex(V3 p, V3 n, Color c) const {
         if (identityModel)
-            return {{p.x, p.y, p.z}, {n.x, n.y, n.z}, {c.r, c.g, c.b, c.a}, {0.0f, 0.0f}, c.rough, c.metal};
+            return {{p.x, p.y, p.z}, {n.x, n.y, n.z}, {c.r, c.g, c.b, c.a}, {c.clearcoat, c.emissive}, c.rough, c.metal};
         const V3 tp = transformPoint(model, p);
         const V3 tn = transformVector(model, n);
-        return {{tp.x, tp.y, tp.z}, {tn.x, tn.y, tn.z}, {c.r, c.g, c.b, c.a}, {0.0f, 0.0f}, c.rough, c.metal};
+        return {{tp.x, tp.y, tp.z}, {tn.x, tn.y, tn.z}, {c.r, c.g, c.b, c.a}, {c.clearcoat, c.emissive}, c.rough, c.metal};
     }
     void vertex(V3 p, V3 n, Color c) { vertices.push_back(makeVertex(p, n, c)); }
     void tri(V3 a, V3 b, V3 c, Color color) {
@@ -1056,6 +1248,7 @@ struct Options {
     bool cuda{};
     bool hideDyno{};
     bool hideGauges{};
+    GraphicsQuality quality{GraphicsQuality::high};
     unsigned dynoThreads{}; // 0 = automatic background worker count
     GearboxType gearbox{GearboxType::dct};
     bool gearboxExplicit{};
@@ -1368,7 +1561,8 @@ struct CameraSettings {
 class Renderer {
 public:
     Renderer(HWND window, const TrackConfig& trackConfig, const VehicleConfig& vehicleConfig,
-             TrackId trackId = TrackId::oval) : window_(window) {
+             TrackId trackId = TrackId::oval, GraphicsQuality quality = GraphicsQuality::high)
+        : window_(window), quality_(quality), qualitySettings_(graphicsQualitySettings(quality)) {
         dc_ = GetDC(window_);
         PIXELFORMATDESCRIPTOR descriptor{};
         descriptor.nSize = sizeof(descriptor);
@@ -1412,9 +1606,11 @@ public:
         uModel_ = gl_->GetUniformLocation(program_, "uModel");
         uMVP_ = gl_->GetUniformLocation(program_, "uMVP");
         uLightVP_ = gl_->GetUniformLocation(program_, "uLightVP");
+        uLightVPFar_ = gl_->GetUniformLocation(program_, "uLightVPFar");
         uEye_ = gl_->GetUniformLocation(program_, "uEye");
         uLight_ = gl_->GetUniformLocation(program_, "uLightDir");
         uFogColor_ = gl_->GetUniformLocation(program_, "uFogColor");
+        uSkyZenith_ = gl_->GetUniformLocation(program_, "uSkyZenith");
         uFogDensity_ = gl_->GetUniformLocation(program_, "uFogDensity");
         uAlpha_ = gl_->GetUniformLocation(program_, "uAlpha");
         uUnlit_ = gl_->GetUniformLocation(program_, "uUnlit");
@@ -1422,10 +1618,27 @@ public:
         uContactNormal_=gl_->GetUniformLocation(program_,"uContactNormal");
         uContactOffset_=gl_->GetUniformLocation(program_,"uContactOffset");
         uUseShadow_ = gl_->GetUniformLocation(program_, "uUseShadow");
+        uUseFarShadow_ = gl_->GetUniformLocation(program_, "uUseFarShadow");
+        uDirectOutput_ = gl_->GetUniformLocation(program_, "uDirectOutput");
+        uNearPcfRadius_ = gl_->GetUniformLocation(program_, "uNearPcfRadius");
+        uFarPcfRadius_ = gl_->GetUniformLocation(program_, "uFarPcfRadius");
+        uShadowTexel_ = gl_->GetUniformLocation(program_, "uShadowTexel");
+        uShadowFarTexel_ = gl_->GetUniformLocation(program_, "uShadowFarTexel");
+        uFarNormalOffset_ = gl_->GetUniformLocation(program_, "uFarNormalOffset");
+        uFarBias_ = gl_->GetUniformLocation(program_, "uFarBias");
+        uFarSlopeBias_ = gl_->GetUniformLocation(program_, "uFarSlopeBias");
         uShadowMap_ = gl_->GetUniformLocation(program_, "uShadowMap");
+        uShadowMapFar_ = gl_->GetUniformLocation(program_, "uShadowMapFar");
         uFont_ = gl_->GetUniformLocation(program_, "uFont");
         skyHorizon_ = gl_->GetUniformLocation(skyProgram_, "uHorizon");
         skyZenith_ = gl_->GetUniformLocation(skyProgram_, "uZenith");
+        skyLight_ = gl_->GetUniformLocation(skyProgram_, "uLightDir");
+        skyCamForward_ = gl_->GetUniformLocation(skyProgram_, "uCamForward");
+        skyCamRight_ = gl_->GetUniformLocation(skyProgram_, "uCamRight");
+        skyCamUp_ = gl_->GetUniformLocation(skyProgram_, "uCamUp");
+        skyProjScale_ = gl_->GetUniformLocation(skyProgram_, "uProjScale");
+        skyProjShift_ = gl_->GetUniformLocation(skyProgram_, "uProjShift");
+        skyDirect_ = gl_->GetUniformLocation(skyProgram_, "uDirect");
         depthMVP_ = gl_->GetUniformLocation(depthProgram_, "uMVP");
         depthContactNormal_=gl_->GetUniformLocation(depthProgram_,"uContactNormal");
         depthContactOffset_=gl_->GetUniformLocation(depthProgram_,"uContactOffset");
@@ -1437,7 +1650,26 @@ public:
         configureVao(staticVao_, staticVbo_);
         configureVao(dynamicVao_, dynamicVbo_);
         createFontAtlas();
-        createShadowTarget();
+        shadowSize_ = qualitySettings_.shadowSize;
+        createShadowTarget(shadowFbo_, shadowTex_, shadowSize_);
+        farShadowEnabled_ = qualitySettings_.farShadows
+            && createShadowTarget(shadowFarFbo_, shadowFarTex_, shadowSize_);
+        std::string postError;
+        if (!post_.initialize(gl_.get(), qualitySettings_, postError)) {
+            graphicsFallback_ = true;
+            graphicsError_ = postError;
+        } else {
+            post_.resize(width_, height_);
+        }
+        genQueries_ = glProcOptional<GenQueriesFn>("glGenQueries");
+        beginQuery_ = glProcOptional<BeginQueryFn>("glBeginQuery");
+        endQuery_ = glProcOptional<EndQueryFn>("glEndQuery");
+        getQueryObjectiv_ = glProcOptional<GetQueryObjectivFn>("glGetQueryObjectiv");
+        getQueryObjectui64v_ = glProcOptional<GetQueryObjectui64vFn>("glGetQueryObjectui64v");
+        if (genQueries_ && beginQuery_ && endQuery_ && getQueryObjectiv_ && getQueryObjectui64v_) {
+            genQueries_(3, gpuQueries_);
+            gpuTimerAvailable_ = true;
+        }
         config_ = vehicleConfig;
         rebuildTrack(trackConfig, trackId);
     }
@@ -1495,10 +1727,13 @@ public:
             if (program_) gl_->DeleteProgram(program_);
             if (skyProgram_) gl_->DeleteProgram(skyProgram_);
             if (depthProgram_) gl_->DeleteProgram(depthProgram_);
+            post_.destroy();
             if (fontTexture_) glDeleteTextures(1, &fontTexture_);
             if (shadowTex_) glDeleteTextures(1, &shadowTex_);
             if (shadowFbo_) gl_->DeleteFramebuffers(1, &shadowFbo_);
-            destroySceneTarget();
+            if (shadowFarTex_) glDeleteTextures(1, &shadowFarTex_);
+            if (shadowFarFbo_) gl_->DeleteFramebuffers(1, &shadowFarFbo_);
+            if (gpuTimerAvailable_ && genQueries_) genQueries_(3, gpuQueries_);
         }
         wglMakeCurrent(nullptr, nullptr);
         if (context_) wglDeleteContext(context_);
@@ -1510,6 +1745,10 @@ public:
     void resize(int width, int height) {
         width_ = std::max(1, width);
         height_ = std::max(1, height);
+        if (!graphicsFallback_) {
+            post_.resize(width_, height_);
+            if (post_.enabled()) post_.ensureTargets();
+        }
     }
 
     void updateSkidMarks(const FrameState& frame) {
@@ -1576,15 +1815,54 @@ public:
     }
 
     void draw(const FrameState& frame, const CameraSettings& camera, double frameDt) {
+        if (gpuTimerAvailable_) {
+            for (int i = 0; i < 3; ++i) {
+                if (!gpuQueryPending_[i]) continue;
+                GLint available = 0;
+                getQueryObjectiv_(gpuQueries_[i], 0x8867, &available);
+                if (available) {
+                    unsigned long long nanoseconds = 0;
+                    getQueryObjectui64v_(gpuQueries_[i], 0x8866, &nanoseconds);
+                    gpuQueryPending_[i] = false;
+                    const double sample = static_cast<double>(nanoseconds) * 1e-6;
+                    if (gpuSkipNextSample_) {
+                        gpuSkipNextSample_ = false;
+                    } else if (sample > 0.0 && sample < 1000.0) {
+                        gpuFrameMs = sample;
+                        gpuAccum_ += sample;
+                        ++gpuCount_;
+                        gpuFrameMsAvg = gpuAccum_ / static_cast<double>(gpuCount_);
+                        gpuFrameMsMax = std::max(gpuFrameMsMax, sample);
+                        gpuFrameSamples = gpuCount_;
+                    }
+                }
+            }
+            const int index = gpuQueryCursor_;
+            gpuQueryCursor_ = (gpuQueryCursor_ + 1) % 3;
+            if (!gpuQueryPending_[index]) {
+                beginQuery_(0x88BF, gpuQueries_[index]);
+                gpuActiveQuery_ = index;
+            } else {
+                gpuActiveQuery_ = -1;
+            }
+        }
         animate(frame, frameDt);
         updateSkidMarks(frame);
-        ensureSceneTarget();
+        if (post_.enabled()) post_.ensureTargets();
+        const bool usePost = post_.ready();
+        if (!usePost && !graphicsFallback_) {
+            graphicsFallback_ = true;
+            if (graphicsError_.empty()) graphicsError_ = post_.errorText();
+        }
         Camera c = makeCamera(frame, camera);
         const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
-        M4 projection = M4::perspective(c.fov, aspect, 0.08f, 450.0f);
+        constexpr float nearPlane = 0.08f;
+        constexpr float farPlane = 450.0f;
+        M4 projection = M4::perspective(c.fov, aspect, nearPlane, farPlane);
         if(camera.mode!=0) projection.m[8]+=std::min(0.30f,342.0f/static_cast<float>(width_));
         const M4 view = M4::lookAt(c.eye, c.target, c.up);
         const M4 viewProjection = projection * view;
+        const M4 invProjection = invertM4(projection);
         const V3 carPosition{static_cast<float>(frame.vehicle.x), static_cast<float>(frame.vehicle.y), static_cast<float>(frame.vehicle.z)};
         const M4 carPose = M4::pose(carPosition, frame.vehicle.orientation);
 
@@ -1604,9 +1882,14 @@ public:
         const M4 lightView = M4::lookAt(shadowCenter + lightDir * 26.0f, shadowCenter, V3{0, 0, 1});
         const M4 lightProjection = M4::ortho3D(-5.0f, 5.0f, -5.0f, 5.0f, 18.0f, 36.0f);
         const M4 lightVP = lightProjection * lightView;
+        const V3 farCenter = carPosition + V3{0, 0, 0.20f};
+        const M4 farLightView = M4::lookAt(farCenter + lightDir * 72.0f, farCenter, V3{0, 0, 1});
+        const M4 farLightProjection = M4::ortho3D(-60.0f, 60.0f, -60.0f, 60.0f, 15.0f, 125.0f);
+        const M4 farLightVP = farLightProjection * farLightView;
+        const bool useFarShadow = farShadowEnabled_ && shadowFarFbo_ != 0;
         if (shadowFbo_) {
             gl_->BindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
-            glViewport(0, 0, 2048, 2048);
+            glViewport(0, 0, shadowSize_, shadowSize_);
             glEnable(GL_DEPTH_TEST);
             glDepthMask(GL_TRUE);
             glDisable(GL_BLEND);
@@ -1622,13 +1905,31 @@ public:
             drawShadowBatch(carOpaque, carPose, lightVP);
             drawShadowBatch(worldOpaque, M4::identity(), lightVP);
         }
+        if (useFarShadow) {
+            gl_->BindFramebuffer(GL_FRAMEBUFFER, shadowFarFbo_);
+            glViewport(0, 0, shadowSize_, shadowSize_);
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            gl_->UseProgram(depthProgram_);
+            drawShadowMesh(staticVao_, staticMesh_, M4::identity(), farLightVP);
+            drawShadowMesh(carStaticVao_, carStaticMesh_, carPose, farLightVP);
+            for (int i = 0; i < 4; ++i) {
+                const auto index=static_cast<std::size_t>(i);
+                drawShadowMesh(wheelVao_, wheelMesh_, frameWheelTransforms_[index], farLightVP);
+                drawShadowMesh(tireVao_,tireMesh_,frameWheelTransforms_[index],farLightVP,contactNormal_[index],contactOffset_[index]);
+                drawShadowMesh(caliperVao_, caliperMesh_, frameUprightTransforms_[static_cast<std::size_t>(i)], farLightVP);
+            }
+            drawShadowBatch(carOpaque, carPose, farLightVP);
+            drawShadowBatch(worldOpaque, M4::identity(), farLightVP);
+        }
 
         profileShadowMs = std::chrono::duration<double>(Clock::now() - shadowStart).count() * 1000.0;
         const auto sceneStart = Clock::now();
-        const bool useSceneFbo = sceneFbo_ != 0;
-        gl_->BindFramebuffer(GL_FRAMEBUFFER, useSceneFbo ? sceneFbo_ : 0);
-        const int viewW = useSceneFbo ? sceneTargetW_ : width_;
-        const int viewH = useSceneFbo ? sceneTargetH_ : height_;
+        gl_->BindFramebuffer(GL_FRAMEBUFFER, usePost ? post_.sceneFbo() : 0);
+        const int viewW = usePost ? post_.sceneWidth() : width_;
+        const int viewH = usePost ? post_.sceneHeight() : height_;
         glViewport(0, 0, viewW, viewH);
         glClearColor(skyHorizonColor_.x, skyHorizonColor_.y, skyHorizonColor_.z, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1637,6 +1938,17 @@ public:
         gl_->UseProgram(skyProgram_);
         gl_->Uniform3f(skyHorizon_, skyHorizonColor_.x, skyHorizonColor_.y, skyHorizonColor_.z);
         gl_->Uniform3f(skyZenith_, skyZenithColor_.x, skyZenithColor_.y, skyZenithColor_.z);
+        gl_->Uniform3f(skyLight_, lightDir.x, lightDir.y, lightDir.z);
+        const V3 camForward = unit(c.target - c.eye);
+        const V3 camRight = unit(cross(camForward, c.up));
+        const V3 camUp = cross(camRight, camForward);
+        gl_->Uniform3f(skyCamForward_, camForward.x, camForward.y, camForward.z);
+        gl_->Uniform3f(skyCamRight_, camRight.x, camRight.y, camRight.z);
+        gl_->Uniform3f(skyCamUp_, camUp.x, camUp.y, camUp.z);
+        gl_->Uniform2f(skyProjScale_, 1.0f / std::max(1e-5f, std::fabs(projection.m[0])),
+                       1.0f / std::max(1e-5f, std::fabs(projection.m[5])));
+        gl_->Uniform2f(skyProjShift_, projection.m[8], projection.m[9]);
+        gl_->Uniform1i(skyDirect_, usePost ? 0 : 1);
         gl_->BindVertexArray(skyVao_);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         gl_->BindVertexArray(0);
@@ -1645,13 +1957,13 @@ public:
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
         gl_->UseProgram(program_);
-        gl_->Uniform1i(uShadowMap_, 0);
-        gl_->Uniform1i(uFont_, 1);
+        gl_->ActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, useFarShadow ? shadowFarTex_ : 0);
         gl_->ActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, fontTexture_);
         gl_->ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, shadowFbo_ ? shadowTex_ : 0);
-        setupSceneUniforms(c.eye, lightVP, lightDir, shadowFbo_ != 0);
+        setupSceneUniforms(c.eye, lightVP, farLightVP, lightDir, shadowFbo_ != 0, useFarShadow, !usePost);
         drawMesh(staticVao_, staticMesh_, M4::identity(), viewProjection, 1.0f, false);
         drawMesh(carStaticVao_, carStaticMesh_, carPose, viewProjection, 1.0f, false);
         for (int i = 0; i < 4; ++i) {
@@ -1666,21 +1978,19 @@ public:
         glDepthMask(GL_FALSE);
         drawMesh(carStaticTransVao_, carStaticTransMesh_, carPose, viewProjection, 1.0f, false);
         drawBatch(carTransparent, carPose, viewProjection, 1.0f, false);
-        drawBatch(worldTransparent, M4::identity(), viewProjection, 1.0f, false);
+        drawBatch(worldTransparent, M4::identity(), viewProjection, 1.0f, true);
         drawBatch(skidMarks_, M4::identity(), viewProjection, 1.0f, true);
         drawBatch(ghostBuilder, M4::identity(), viewProjection, 1.0f, false);
         glDepthMask(GL_TRUE);
         glDisable(GL_DEPTH_TEST);
 
-        if (useSceneFbo) {
-            gl_->BindFramebuffer(GL_READ_FRAMEBUFFER, sceneFbo_);
-            gl_->BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glViewport(0, 0, width_, height_);
-            gl_->BlitFramebuffer(0, 0, sceneTargetW_, sceneTargetH_, 0, 0, width_, height_,
-                                 GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (usePost) {
+            const auto postStart = Clock::now();
+            post_.execute(width_, height_, projection, invProjection, nearPlane, farPlane);
+            profilePostMs = std::chrono::duration<double>(Clock::now() - postStart).count() * 1000.0;
         } else {
             glViewport(0, 0, width_, height_);
+            profilePostMs = 0.0;
         }
 
         profileSceneMs = std::chrono::duration<double>(Clock::now() - sceneStart).count() * 1000.0;
@@ -1692,6 +2002,7 @@ public:
         glEnable(GL_BLEND);
         gl_->UseProgram(program_);
         gl_->Uniform1i(uUseShadow_, 0);
+        gl_->Uniform1i(uUseFarShadow_, 0);
         gl_->Uniform1f(uFogDensity_, 0.0f);
         const M4 identityMatrix = M4::identity();
         gl_->UniformMatrix4fv(uLightVP_, 1, GL_FALSE, identityMatrix.m);
@@ -1705,6 +2016,11 @@ public:
         glDisable(GL_BLEND);
         glEnable(GL_DEPTH_TEST);
         profileHudMs = std::chrono::duration<double>(Clock::now() - hudStart).count() * 1000.0;
+        if (gpuActiveQuery_ >= 0) {
+            endQuery_(0x88BF);
+            gpuQueryPending_[gpuActiveQuery_] = true;
+            gpuActiveQuery_ = -1;
+        }
     }
 
     bool capture(const std::filesystem::path& path) {
@@ -1740,12 +2056,38 @@ public:
     bool vsyncEnabled() const { return vsync_; }
     std::size_t skidVertexCount() const { return skidMarks_.vertices.size(); }
     std::size_t staticVertexCount() const { return static_cast<std::size_t>(std::max<GLsizei>(0, staticMesh_.count)); }
-    double profileBuildMs{}, profileShadowMs{}, profileSceneMs{}, profileHudMs{};
+    double profileBuildMs{}, profileShadowMs{}, profileSceneMs{}, profilePostMs{}, profileHudMs{};
     double wheelCenterError{}, wheelSteerError{}, wheelCamberError{};
+    double gpuFrameMs{}, gpuFrameMsAvg{}, gpuFrameMsMax{};
+    int gpuFrameSamples{};
+    bool gpuTimerAvailable_{};
+    bool graphicsFallback_{};
+    void resetGpuStats() {
+        gpuFrameMs = gpuFrameMsAvg = gpuFrameMsMax = 0.0;
+        gpuFrameSamples = 0;
+        gpuAccum_ = 0.0;
+        gpuCount_ = 0;
+        gpuSkipNextSample_ = true;
+    }
+    const std::string& graphicsError() const { return graphicsError_; }
+    const GraphicsQualitySettings& qualitySettings() const { return qualitySettings_; }
+    bool postActive() const { return post_.ready() && !graphicsFallback_; }
+    bool farShadowsActive() const { return farShadowEnabled_; }
+    double profileSsaoMs() const { return post_.profileSsaoMs; }
+    double profileBloomMs() const { return post_.profileBloomMs; }
+    double profileCompositeMs() const { return post_.profileCompositeMs; }
+    int renderWidth() const { return postActive() ? post_.sceneWidth() : width_; }
+    int renderHeight() const { return postActive() ? post_.sceneHeight() : height_; }
 
 private:
     struct Camera { V3 eye, target, up; float fov{1.03f}; };
     struct MeshInfo { GLsizei count{}; };
+
+    using GenQueriesFn = void(APIENTRY*)(GLsizei, GLuint*);
+    using BeginQueryFn = void(APIENTRY*)(GLenum, GLuint);
+    using EndQueryFn = void(APIENTRY*)(GLenum);
+    using GetQueryObjectivFn = void(APIENTRY*)(GLuint, GLenum, GLint*);
+    using GetQueryObjectui64vFn = void(APIENTRY*)(GLuint, GLenum, unsigned long long*);
 
     void configureVao(GLuint vao, GLuint vbo) {
         gl_->BindVertexArray(vao);
@@ -1825,67 +2167,29 @@ private:
         DeleteDC(memory);
     }
 
-    void createShadowTarget() {
-        glGenTextures(1, &shadowTex_);
-        glBindTexture(GL_TEXTURE_2D, shadowTex_);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 2048, 2048, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    bool createShadowTarget(GLuint& fbo, GLuint& texture, int size) {
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl_->GenFramebuffers(1, &shadowFbo_);
-        gl_->BindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
-        gl_->FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadowTex_, 0);
+        gl_->GenFramebuffers(1, &fbo);
+        gl_->BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        gl_->FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, texture, 0);
         glDrawBuffer(GL_NONE);
         glReadBuffer(GL_NONE);
         if (gl_->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
             gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
-            gl_->DeleteFramebuffers(1, &shadowFbo_);
-            shadowFbo_ = 0;
-            glDeleteTextures(1, &shadowTex_);
-            shadowTex_ = 0;
-        } else {
-            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl_->DeleteFramebuffers(1, &fbo);
+            fbo = 0;
+            glDeleteTextures(1, &texture);
+            texture = 0;
+            return false;
         }
-    }
-
-    void destroySceneTarget() {
-        if (!gl_) return;
-        if (sceneDepth_) gl_->DeleteRenderbuffers(1, &sceneDepth_);
-        if (sceneColor_) gl_->DeleteRenderbuffers(1, &sceneColor_);
-        if (sceneFbo_) gl_->DeleteFramebuffers(1, &sceneFbo_);
-        sceneDepth_ = sceneColor_ = sceneFbo_ = 0;
-        sceneCachedW_ = sceneCachedH_ = 0;
-    }
-
-    void ensureSceneTarget() {
-        if (sceneCachedW_ == width_ && sceneCachedH_ == height_) return;
-        destroySceneTarget();
-        sceneCachedW_ = width_;
-        sceneCachedH_ = height_;
-        sceneTargetW_ = width_;
-        sceneTargetH_ = height_;
-        if (ssaaScale_ <= 1.001f) return;
-        gl_->GenFramebuffers(1, &sceneFbo_);
-        gl_->BindFramebuffer(GL_FRAMEBUFFER, sceneFbo_);
-        gl_->GenRenderbuffers(1, &sceneColor_);
-        gl_->BindRenderbuffer(GL_RENDERBUFFER, sceneColor_);
-        gl_->RenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, sceneTargetW_, sceneTargetH_);
-        gl_->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, sceneColor_);
-        gl_->GenRenderbuffers(1, &sceneDepth_);
-        gl_->BindRenderbuffer(GL_RENDERBUFFER, sceneDepth_);
-        gl_->RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, sceneTargetW_, sceneTargetH_);
-        gl_->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sceneDepth_);
-        if (gl_->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
-            destroySceneTarget();
-            sceneCachedW_ = width_;
-            sceneCachedH_ = height_;
-            sceneTargetW_ = width_;
-            sceneTargetH_ = height_;
-        } else {
-            gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
-        }
+        gl_->BindFramebuffer(GL_FRAMEBUFFER, 0);
+        return true;
     }
 
     GLuint compile(GLenum type, const char* source) {
@@ -1962,17 +2266,32 @@ private:
         uploadStatic(b);
     }
 
-    void setupSceneUniforms(V3 eye, const M4& lightVP, V3 lightDir, bool useShadow) {
+    void setupSceneUniforms(V3 eye, const M4& lightVP, const M4& farLightVP, V3 lightDir,
+                            bool useShadow, bool useFarShadow, bool directOutput) {
         gl_->UseProgram(program_);
         const V3 light = unit(lightDir);
         gl_->Uniform3f(uLight_, light.x, light.y, light.z);
         gl_->Uniform3f(uEye_, eye.x, eye.y, eye.z);
         gl_->Uniform3f(uFogColor_, skyHorizonColor_.x, skyHorizonColor_.y, skyHorizonColor_.z);
-        gl_->Uniform1f(uFogDensity_, 0.0020f);
+        gl_->Uniform3f(uSkyZenith_, skyZenithColor_.x, skyZenithColor_.y, skyZenithColor_.z);
+        gl_->Uniform1f(uFogDensity_, 0.0010f);
         gl_->Uniform1i(uUnlit_, 0);
         gl_->Uniform1i(uTextMode_, 0);
         gl_->Uniform1i(uUseShadow_, useShadow ? 1 : 0);
+        gl_->Uniform1i(uUseFarShadow_, useFarShadow ? 1 : 0);
+        gl_->Uniform1i(uDirectOutput_, directOutput ? 1 : 0);
+        gl_->Uniform1i(uNearPcfRadius_, qualitySettings_.nearPcfRadius);
+        gl_->Uniform1i(uFarPcfRadius_, qualitySettings_.farPcfRadius);
+        gl_->Uniform1f(uShadowTexel_, 1.0f / static_cast<float>(std::max(1, shadowSize_)));
+        gl_->Uniform1f(uShadowFarTexel_, 1.0f / static_cast<float>(std::max(1, shadowSize_)));
+        gl_->Uniform1f(uFarNormalOffset_, 0.035f);
+        gl_->Uniform1f(uFarBias_, 0.0010f);
+        gl_->Uniform1f(uFarSlopeBias_, 0.0030f);
         gl_->UniformMatrix4fv(uLightVP_, 1, GL_FALSE, lightVP.m);
+        gl_->UniformMatrix4fv(uLightVPFar_, 1, GL_FALSE, farLightVP.m);
+        gl_->Uniform1i(uShadowMap_, 0);
+        gl_->Uniform1i(uFont_, 1);
+        gl_->Uniform1i(uShadowMapFar_, 2);
     }
 
     void drawMesh(GLuint vao, const MeshInfo& mesh, const M4& model, const M4& vp, float alpha, bool unlit,
@@ -2032,6 +2351,8 @@ private:
         gl_->UseProgram(depthProgram_);
         const M4 mvp = lightVP * model;
         gl_->UniformMatrix4fv(depthMVP_, 1, GL_FALSE, mvp.m);
+        gl_->Uniform3f(depthContactNormal_, 0.0f, 0.0f, 0.0f);
+        gl_->Uniform1f(depthContactOffset_, 0.0f);
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(builder.vertices.size()));
         gl_->BindVertexArray(0);
     }
@@ -2099,21 +2420,31 @@ private:
     void addShadow(Builder& b, const FrameState& frame) {
         const float x = static_cast<float>(frame.vehicle.x);
         const float y = static_cast<float>(frame.vehicle.y);
-        const float z = static_cast<float>(frame.vehicle.z - config_.cgHeight) + 0.025f;
+        const float z = static_cast<float>(frame.vehicle.z - config_.cgHeight) + 0.026f;
         const float yaw = static_cast<float>(frame.vehicle.yaw);
         const float c = std::cos(yaw), s = std::sin(yaw);
-        const Color shadow{0.02f, 0.025f, 0.03f, 0.30f};
-        const int segments = 20;
-        const float rx = 2.35f, ry = 1.12f;
+        const V3 n{0, 0, 1};
+        const Color core{0.0f, 0.0f, 0.0f, 0.46f};
+        const Color edge{0.0f, 0.0f, 0.0f, 0.0f};
+        const int segments = 28;
+        const float rx = 2.62f, ry = 1.30f;
+        auto pt = [&](float radius, float a) {
+            const float lx = rx * radius * std::cos(a), ly = ry * radius * std::sin(a);
+            return V3{x + c * lx - s * ly, y + s * lx + c * ly, z};
+        };
         for (int i = 0; i < segments; ++i) {
             const float a0 = 6.2831853f * i / segments, a1 = 6.2831853f * (i + 1) / segments;
-            auto pt = [&](float a) {
-                const float lx = rx * std::cos(a), ly = ry * std::sin(a);
-                return V3{x + c * lx - s * ly, y + s * lx + c * ly, z};
-            };
-            b.vertex({x, y, z}, {0, 0, 1}, shadow);
-            b.vertex(pt(a0), {0, 0, 1}, shadow);
-            b.vertex(pt(a1), {0, 0, 1}, shadow);
+            const V3 in0 = pt(0.58f, a0), in1 = pt(0.58f, a1);
+            const V3 out0 = pt(1.0f, a0), out1 = pt(1.0f, a1);
+            b.vertex({x, y, z}, n, core);
+            b.vertex(in0, n, core);
+            b.vertex(in1, n, core);
+            b.vertex(in0, n, core);
+            b.vertex(out0, n, edge);
+            b.vertex(out1, n, edge);
+            b.vertex(in0, n, core);
+            b.vertex(out1, n, edge);
+            b.vertex(in1, n, core);
         }
     }
 
@@ -2215,10 +2546,10 @@ private:
         {
             const float f=static_cast<float>(config_.cgToFront), r=-static_cast<float>(config_.cgToRear);
             const float p=pivotY(), sill=static_cast<float>(config_.trackWidth)*0.39f;
-            const Color alloy=material(0.43f,0.47f,0.49f,0.45f,0.84f);
-            const Color cast=material(0.30f,0.33f,0.35f,0.52f,0.78f);
-            const Color floor=material(0.21f,0.24f,0.26f,0.58f,0.7f);
-            const Color bolt=material(0.16f,0.18f,0.19f,0.32f,0.92f);
+            const Color alloy=material(0.46f,0.51f,0.56f,0.34f,0.90f,1.0f,0.18f);
+            const Color cast=material(0.30f,0.33f,0.36f,0.43f,0.84f);
+            const Color floor=material(0.20f,0.23f,0.26f,0.52f,0.72f);
+            const Color bolt=material(0.16f,0.18f,0.20f,0.26f,0.94f);
             float forwardStation=0;
             for(int i=0;i<info.count;++i) forwardStation=std::max(forwardStation,static_cast<float>(info.station[i]));
             const float firewall=std::max(r+0.93f,engineOrigin.x+forwardStation+0.37f), toe=f-0.60f;
@@ -2304,8 +2635,8 @@ private:
             }
             const float inlineLength = maxStation - minStation + 0.16f;
             const float deck=static_cast<float>(info.rod+0.5*info.stroke)+0.028f;
-            const Color cast=material(0.39f,0.42f,0.44f,0.49f,0.83f);
-            const Color machined=material(0.56f,0.60f,0.62f,0.27f,0.92f);
+            const Color cast=material(0.40f,0.44f,0.48f,0.40f,0.86f);
+            const Color machined=material(0.62f,0.66f,0.70f,0.22f,0.94f,1.0f,0.22f);
             const Color gasket=material(0.075f,0.08f,0.085f,0.64f,0.12f);
             const float x0=engineOrigin.x+minStation-0.045f, x1=engineOrigin.x+maxStation+0.045f;
             carOpaque.beam({x0,0,engineOrigin.z-0.073f},{x1,0,engineOrigin.z-0.073f},0.14f,0.056f,0.012f,cast);
@@ -2327,11 +2658,11 @@ private:
                 // Visible machined deck collar; hollow cross-section instead of a solid cylinder.
                 carOpaque.cylinder(base+axis*(deck-0.022f),base+axis*(deck-0.004f),bore*0.53f,bore*0.53f,24,machined,false);
             }
-            const Color intakeMetal = material(0.45f, 0.49f, 0.54f, 0.32f, 0.90f);
-            const Color exhaustMetal = material(0.48f,0.36f,0.23f,0.37f,0.88f);
-            const Color exhaustHeat = material(0.39f,0.35f,0.30f,0.48f,0.82f);
-            const Color chrome = material(0.72f, 0.75f, 0.79f, 0.16f, 0.98f);
-            const Color dark = material(0.055f, 0.065f, 0.080f, 0.46f, 0.58f);
+            const Color intakeMetal = material(0.48f, 0.53f, 0.59f, 0.26f, 0.92f, 1.0f, 0.28f);
+            const Color exhaustMetal = material(0.50f,0.36f,0.22f,0.32f,0.90f,1.0f,0.12f);
+            const Color exhaustHeat = material(0.40f,0.35f,0.29f,0.40f,0.85f);
+            const Color chrome = material(0.78f, 0.82f, 0.86f, 0.12f, 0.98f, 1.0f, 0.35f);
+            const Color dark = material(0.050f, 0.058f, 0.072f, 0.42f, 0.58f);
             const bool opposed=std::abs(info.bankAngle)>150.0;
             const float plenumZ=engineOrigin.z+(opposed?0.23f:deck+0.12f);
             const float lengthX=std::max(0.24f,inlineLength);
@@ -2416,8 +2747,8 @@ private:
         }
         // Rear transaxle, front final drive and forward shaft, with cast ribs and flange joints.
         {
-            const Color cast=material(0.34f,0.37f,0.40f,0.48f,0.79f);
-            const Color steel=material(0.23f,0.25f,0.28f,0.30f,0.92f);
+            const Color cast=material(0.35f,0.39f,0.43f,0.40f,0.84f);
+            const Color steel=material(0.25f,0.28f,0.32f,0.24f,0.94f);
             const V3 rear=axleDifferential(1), front=axleDifferential(0);
             const V3 bell=rear+V3{0.20f,0,0.04f};
             carOpaque.cylinder(bell+V3{0.055f,0,0},bell-V3{0.09f,0,0},0.142f,0.105f,28,cast,false);
@@ -2448,12 +2779,12 @@ private:
         }
         // --- Cached wheel and brake-caliper local meshes (axis = local Y) ---
         {
-            const Color tire = material(0.013f, 0.015f, 0.018f, 0.97f, 0.0f);
-            const Color rim = material(0.60f, 0.64f, 0.69f, 0.24f, 0.95f);
-            const Color rimDark = material(0.10f, 0.115f, 0.135f, 0.42f, 0.72f);
-            const Color disc = material(0.48f, 0.52f, 0.56f, 0.30f, 0.94f);
-            const Color caliperColor = material(0.72f, 0.045f, 0.035f, 0.34f, 0.45f);
-            const Color hubNut = material(0.68f, 0.70f, 0.73f, 0.25f, 0.95f);
+            const Color tire = material(0.018f, 0.020f, 0.023f, 0.94f, 0.0f);
+            const Color rim = material(0.66f, 0.70f, 0.76f, 0.18f, 0.96f, 1.0f, 0.25f);
+            const Color rimDark = material(0.080f, 0.095f, 0.115f, 0.36f, 0.78f);
+            const Color disc = material(0.52f, 0.56f, 0.61f, 0.24f, 0.96f, 1.0f, 0.10f);
+            const Color caliperColor = material(0.78f, 0.035f, 0.025f, 0.24f, 0.35f, 1.0f, 0.85f);
+            const Color hubNut = material(0.74f, 0.76f, 0.80f, 0.18f, 0.96f, 1.0f, 0.20f);
             const std::vector<std::pair<float,float>> tireProfile={
                 {radius*0.70f,-width*0.43f},{radius*0.82f,-width*0.48f},{radius*0.91f,-width*0.50f},
                 {radius*0.965f,-width*0.46f},{radius*0.99f,-width*0.37f},{radius,-width*0.29f},
@@ -2611,14 +2942,14 @@ private:
             }
             const float rodF = static_cast<float>(info.rod);
             const float deck=rodF+crankRadius+0.028f;
-            const Color alloy = material(0.55f, 0.60f, 0.66f, 0.26f, 0.92f);
-            const Color steel = material(0.34f, 0.38f, 0.43f, 0.34f, 0.88f);
-            const Color dark = material(0.055f, 0.065f, 0.080f, 0.46f, 0.58f);
-            const Color bronze = material(0.56f, 0.30f, 0.12f, 0.34f, 0.86f);
-            const Color pistonColor = material(0.72f, 0.76f, 0.81f, 0.20f, 0.96f);
-            const Color red = material(0.65f, 0.045f, 0.035f, 0.35f, 0.30f);
-            const Color shaftMetal = material(0.36f, 0.40f, 0.45f, 0.30f, 0.90f);
-            const Color cvBoot = material(0.045f, 0.050f, 0.058f, 0.75f, 0.0f);
+            const Color alloy = material(0.56f, 0.61f, 0.68f, 0.22f, 0.94f, 1.0f, 0.22f);
+            const Color steel = material(0.35f, 0.39f, 0.44f, 0.30f, 0.90f);
+            const Color dark = material(0.050f, 0.058f, 0.072f, 0.42f, 0.58f);
+            const Color bronze = material(0.58f, 0.32f, 0.12f, 0.28f, 0.90f, 1.0f, 0.15f);
+            const Color pistonColor = material(0.76f, 0.80f, 0.86f, 0.16f, 0.96f, 1.0f, 0.25f);
+            const Color red = material(0.72f, 0.035f, 0.025f, 0.26f, 0.32f, 1.0f, 0.75f);
+            const Color shaftMetal = material(0.38f, 0.42f, 0.48f, 0.26f, 0.92f);
+            const Color cvBoot = material(0.040f, 0.044f, 0.052f, 0.78f, 0.0f);
             const float crankX0 = engineOrigin.x + minStation - 0.063f;
             const float crankX1 = engineOrigin.x + maxStation + 0.063f;
             carOpaque.cylinder({crankX0, engineOrigin.y, engineOrigin.z}, {crankX1, engineOrigin.y, engineOrigin.z},
@@ -2710,10 +3041,10 @@ private:
         }
         // --- Moving suspension arms, springs, dampers and steering links ---
         {
-            const Color armColor = material(0.15f, 0.17f, 0.20f, 0.38f, 0.72f);
-            const Color springColor = material(0.86f, 0.52f, 0.035f, 0.32f, 0.55f);
-            const Color damperColor = material(0.40f, 0.44f, 0.49f, 0.25f, 0.92f);
-            const Color jointColor = material(0.50f, 0.36f, 0.14f, 0.32f, 0.88f);
+            const Color armColor = material(0.13f, 0.16f, 0.20f, 0.32f, 0.78f);
+            const Color springColor = material(0.92f, 0.52f, 0.03f, 0.24f, 0.35f, 1.0f, 0.75f);
+            const Color damperColor = material(0.42f, 0.46f, 0.52f, 0.20f, 0.94f, 1.0f, 0.25f);
+            const Color jointColor = material(0.56f, 0.38f, 0.12f, 0.28f, 0.90f);
             for (int i = 0; i < 4; ++i) {
                 const auto index = static_cast<std::size_t>(i);
                 const double side = (i == frontLeft || i == rearLeft) ? 1.0 : -1.0;
@@ -3486,8 +3817,12 @@ private:
     std::unique_ptr<GL3> gl_;
     GLuint program_{}, skyProgram_{}, depthProgram_{};
     GLint uModel_{}, uMVP_{}, uLightVP_{}, uEye_{}, uLight_{}, uFogColor_{}, uFogDensity_{};
-    GLint uAlpha_{}, uUnlit_{}, uTextMode_{}, uUseShadow_{}, uShadowMap_{}, uFont_{};
-    GLint skyHorizon_{}, skyZenith_{}, depthMVP_{};
+    GLint uAlpha_{}, uUnlit_{}, uTextMode_{}, uUseShadow_{}, uUseFarShadow_{}, uDirectOutput_{};
+    GLint uNearPcfRadius_{}, uFarPcfRadius_{}, uShadowTexel_{}, uShadowFarTexel_{};
+    GLint uFarNormalOffset_{}, uFarBias_{}, uFarSlopeBias_{}, uLightVPFar_{};
+    GLint uSkyZenith_{}, uShadowMap_{}, uShadowMapFar_{}, uFont_{};
+    GLint skyHorizon_{}, skyZenith_{}, skyLight_{}, skyCamForward_{}, skyCamRight_{}, skyCamUp_{};
+    GLint skyProjScale_{}, skyProjShift_{}, skyDirect_{}, depthMVP_{};
     GLuint staticVao_{}, staticVbo_{}, dynamicVao_{}, dynamicVbo_{}, skyVao_{};
     MeshInfo staticMesh_;
     GLuint carStaticVao_{}, carStaticVbo_{}, carStaticTransVao_{}, carStaticTransVbo_{};
@@ -3500,13 +3835,27 @@ private:
     GLint uContactNormal_{},uContactOffset_{},depthContactNormal_{},depthContactOffset_{};
     FontAtlasInfo fontInfo_;
     GLuint fontTexture_{};
-    GLuint shadowFbo_{}, shadowTex_{};
-    GLuint sceneFbo_{}, sceneColor_{}, sceneDepth_{};
-    int sceneCachedW_{}, sceneCachedH_{}, sceneTargetW_{}, sceneTargetH_{};
-    const float ssaaScale_{1.5f};
+    GLuint shadowFbo_{}, shadowTex_{}, shadowFarFbo_{}, shadowFarTex_{};
+    int shadowSize_{2048};
+    bool farShadowEnabled_{};
+    GraphicsQuality quality_{GraphicsQuality::high};
+    GraphicsQualitySettings qualitySettings_{};
+    PostFx post_;
+    std::string graphicsError_;
+    GLuint gpuQueries_[3]{};
+    int gpuQueryCursor_{}, gpuQueryPending_[3]{}, gpuActiveQuery_{-1};
+    double gpuAccum_{};
+    int gpuCount_{};
+    bool gpuSkipNextSample_{};
+    GenQueriesFn genQueries_{};
+    BeginQueryFn beginQuery_{};
+    EndQueryFn endQuery_{};
+    GetQueryObjectivFn getQueryObjectiv_{};
+    GetQueryObjectui64vFn getQueryObjectui64v_{};
     int width_{1440}, height_{900};
-    const V3 skyHorizonColor_{0.66f, 0.77f, 0.88f};
-    const V3 skyZenithColor_{0.10f, 0.27f, 0.54f};
+    // Linear HDR radiance for the procedural sky/fog; tone mapped by the post pass.
+    const V3 skyHorizonColor_{0.22f, 0.40f, 0.78f};
+    const V3 skyZenithColor_{0.010f, 0.050f, 0.22f};
     std::unique_ptr<Track> track_;
     VehicleConfig config_;
     std::string driver_;
@@ -3878,7 +4227,7 @@ private:
             try {
                 const TrackId trackId = (trackChoice_ >= 0 && trackChoice_ < static_cast<int>(trackPresets.size()))
                     ? trackPresets[static_cast<std::size_t>(trackChoice_)].id : TrackId::oval;
-                renderer_ = std::make_unique<Renderer>(window_, trackConfig_, vehicleConfig_, trackId);
+                renderer_ = std::make_unique<Renderer>(window_, trackConfig_, vehicleConfig_, trackId, options_.quality);
                 if (!ghost_.samples.empty()) renderer_->setGhost(ghost_);
                 renderer_->setEngineChoiceLabel(engineChoiceName_);
                 renderer_->setTrackChoiceLabel(trackChoiceName_);
@@ -3887,6 +4236,18 @@ private:
                 renderer_->setGaugesVisible(gaugesVisible_);
                 renderer_->setDynoView(dynoView_);
                 renderer_->resize(width_, height_);
+                // Warm up shader pipelines, cached car meshes and GL render targets
+                // before the paced loop starts so the first measured frame has no
+                // driver JIT/pipeline spike.
+                FrameState warm;
+                warm.surface.normalZ = 1.0;
+                if (output_) {
+                    std::lock_guard lock(output_->mutex);
+                    if (output_->visual.valid) warm.visual = output_->visual;
+                }
+                renderer_->draw(warm, camera_, 0.0);
+                glFinish();
+                renderer_->resetGpuStats();
             } catch (const std::exception& cause) {
                 error_ = cause.what();
             }
@@ -4581,7 +4942,26 @@ private:
             << "\nprofile_build_ms=" << (renderer_ ? renderer_->profileBuildMs : 0.0)
             << "\nprofile_shadow_ms=" << (renderer_ ? renderer_->profileShadowMs : 0.0)
             << "\nprofile_scene_ms=" << (renderer_ ? renderer_->profileSceneMs : 0.0)
+            << "\nprofile_post_ms=" << (renderer_ ? renderer_->profilePostMs : 0.0)
+            << "\nprofile_ssao_ms=" << (renderer_ ? renderer_->profileSsaoMs() : 0.0)
+            << "\nprofile_bloom_ms=" << (renderer_ ? renderer_->profileBloomMs() : 0.0)
+            << "\nprofile_composite_ms=" << (renderer_ ? renderer_->profileCompositeMs() : 0.0)
             << "\nprofile_hud_ms=" << (renderer_ ? renderer_->profileHudMs : 0.0)
+            << "\ngpu_frame_ms=" << (renderer_ ? renderer_->gpuFrameMs : 0.0)
+            << "\ngpu_frame_ms_avg=" << (renderer_ ? renderer_->gpuFrameMsAvg : 0.0)
+            << "\ngpu_frame_ms_max=" << (renderer_ ? renderer_->gpuFrameMsMax : 0.0)
+            << "\ngpu_frame_samples=" << (renderer_ ? renderer_->gpuFrameSamples : 0)
+            << "\ngpu_timer=" << (renderer_ && renderer_->gpuTimerAvailable_ ? 1 : 0)
+            << "\ngraphics_quality=" << graphicsQualitySettings(options_.quality).name
+            << "\nrender_scale=" << graphicsQualitySettings(options_.quality).renderScale
+            << "\nrender_width=" << (renderer_ ? renderer_->renderWidth() : width_)
+            << "\nrender_height=" << (renderer_ ? renderer_->renderHeight() : height_)
+            << "\npost_hdr=" << (renderer_ && renderer_->postActive() ? 1 : 0)
+            << "\npost_fallback=" << (renderer_ && renderer_->graphicsFallback_ ? 1 : 0)
+            << "\nquality_ssao=" << (renderer_ && renderer_->postActive() && graphicsQualitySettings(options_.quality).ssao ? 1 : 0)
+            << "\nquality_bloom=" << (renderer_ && renderer_->postActive() && graphicsQualitySettings(options_.quality).bloom ? 1 : 0)
+            << "\nquality_far_shadows=" << (renderer_ && renderer_->farShadowsActive() ? 1 : 0)
+            << "\nshadow_map_size=" << graphicsQualitySettings(options_.quality).shadowSize
             << "\nskid_vertices=" << (renderer_ ? renderer_->skidVertexCount() : 0)
             << "\nstatic_vertices=" << (renderer_ ? renderer_->staticVertexCount() : 0)
             << "\nvsync=" << (renderer_ ? (renderer_->vsyncEnabled() ? 1 : 0) : 0)
@@ -4755,6 +5135,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 if (!parseTrackId(narrow, options.track))
                     throw std::invalid_argument("expected track oval, gp or drag");
                 options.trackExplicit = true;
+            }
+            else if (option == L"--quality" || option == L"--graphics-quality") {
+                const std::wstring value = argv[++i];
+                std::string narrow;
+                narrow.reserve(value.size());
+                for (wchar_t ch : value) narrow.push_back(static_cast<char>(ch));
+                if (!parseGraphicsQuality(narrow, options.quality))
+                    throw std::invalid_argument("expected graphics quality low, medium, high or ultra");
             }
             else if (option == L"--preset") options.preset = argv[++i];
             else if (option == L"--ghost") options.ghost = argv[++i];

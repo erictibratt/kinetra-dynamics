@@ -162,7 +162,7 @@ private:
             for (int i = 0; i < nx; ++i) {
                 const float tone = 0.84f + 0.30f * twHash01(static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j), 11u);
                 const float dry = 0.94f + 0.16f * twHash01(static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j), 29u);
-                Color grass = material(0.029f * tone * dry, 0.066f * tone, 0.031f * tone, 0.94f, 0.0f);
+                Color grass = material(0.036f * tone * dry, 0.090f * tone, 0.034f * tone, 0.95f, 0.0f);
                 b_.quad(point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1), grass, true);
             }
         }
@@ -173,17 +173,17 @@ private:
     // -----------------------------------------------------------------------
     void buildRoad() {
         const int count = std::clamp(static_cast<int>(std::lround(length_ / 2.5)), 96, 1400);
-        const Color whiteLine = material(0.80f, 0.82f, 0.84f, 0.44f, 0.0f);
-        const Color kerbRed = material(0.62f, 0.038f, 0.032f, 0.48f, 0.0f);
-        const Color kerbWhite = material(0.84f, 0.84f, 0.81f, 0.48f, 0.0f);
-        const Color barrierRed = material(0.56f, 0.045f, 0.038f, 0.52f, 0.0f);
-        const Color barrierWhite = material(0.82f, 0.83f, 0.82f, 0.52f, 0.0f);
-        const Color barrierCap = material(0.52f, 0.54f, 0.55f, 0.74f, 0.0f);
-        const Color barrierOuter = material(0.24f, 0.25f, 0.26f, 0.86f, 0.0f);
-        const Color runoffAsphalt = material(0.052f, 0.055f, 0.058f, 0.90f, 0.0f);
-        const Color runoffConcrete = material(0.155f, 0.162f, 0.168f, 0.88f, 0.0f);
-        const Color gravel = material(0.230f, 0.185f, 0.115f, 0.95f, 0.0f);
-        const Color runoffLine = material(0.50f, 0.52f, 0.54f, 0.66f, 0.0f);
+        const Color whiteLine = material(0.86f, 0.88f, 0.90f, 0.38f, 0.0f, 1.0f, 0.15f);
+        const Color kerbRed = material(0.68f, 0.035f, 0.028f, 0.40f, 0.0f, 1.0f, 0.28f);
+        const Color kerbWhite = material(0.90f, 0.90f, 0.86f, 0.42f, 0.0f, 1.0f, 0.22f);
+        const Color barrierRed = material(0.62f, 0.042f, 0.034f, 0.44f, 0.0f, 1.0f, 0.25f);
+        const Color barrierWhite = material(0.86f, 0.87f, 0.85f, 0.44f, 0.0f, 1.0f, 0.22f);
+        const Color barrierCap = material(0.46f, 0.48f, 0.50f, 0.76f, 0.0f);
+        const Color barrierOuter = material(0.20f, 0.215f, 0.23f, 0.88f, 0.0f);
+        const Color runoffAsphalt = material(0.055f, 0.058f, 0.062f, 0.88f, 0.0f);
+        const Color runoffConcrete = material(0.165f, 0.172f, 0.180f, 0.86f, 0.0f);
+        const Color gravel = material(0.255f, 0.195f, 0.115f, 0.95f, 0.0f);
+        const Color runoffLine = material(0.56f, 0.58f, 0.60f, 0.62f, 0.0f);
         std::vector<Track::Sample> samples(static_cast<std::size_t>(count));
         std::vector<float> curvatures(static_cast<std::size_t>(count));
         for (int i = 0; i < count; ++i) {
@@ -210,12 +210,12 @@ private:
             const bool corner = kerbWidth(curvature) > 0.0;
             // Asphalt road ribbon with subtle deterministic resurfacing patches.
             const float tone = 0.90f + 0.20f * twHash01(static_cast<std::uint32_t>(i / 4), 7u, 3u);
-            Color asphalt = material(0.017f * tone, 0.019f * tone, 0.022f * tone, 0.80f, 0.0f);
+            Color asphalt = material(0.021f * tone, 0.023f * tone, 0.027f * tone, 0.82f, 0.0f);
             const V3 aL = offsetPoint(a, half_, 0.005), aR = offsetPoint(a, -half_, 0.005);
             const V3 cL = offsetPoint(c, half_, 0.005), cR = offsetPoint(c, -half_, 0.005);
             b_.quad(aL, cL, cR, aR, asphalt, true);
             // Subtle asphalt seam/center worn band for visual texture.
-            const Color wear = material(0.025f * tone, 0.027f * tone, 0.031f * tone, 0.86f, 0.0f);
+            const Color wear = material(0.030f * tone, 0.032f * tone, 0.037f * tone, 0.86f, 0.0f);
             const double wearHalf = std::min(static_cast<double>(half_) * 0.45, 3.4);
             b_.quad(offsetPoint(a, wearHalf, 0.0062), offsetPoint(c, wearHalf, 0.0062),
                     offsetPoint(c, -wearHalf, 0.0062), offsetPoint(a, -wearHalf, 0.0062), wear, true);
@@ -259,8 +259,8 @@ private:
                     const double bevel = std::max(0.10, kd - 0.12);
                     b_.quad(offsetPoint(a, side * outer, 0.026), offsetPoint(c, side * outer, 0.026),
                             offsetPoint(c, side * inner, 0.026), offsetPoint(a, side * inner, 0.026), kerb, true);
-                    const Color shade = (block % 2 == 0) ? material(0.44f, 0.030f, 0.027f, 0.46f, 0.0f)
-                                                         : material(0.62f, 0.62f, 0.60f, 0.46f, 0.0f);
+                    const Color shade = (block % 2 == 0) ? material(0.48f, 0.028f, 0.022f, 0.40f, 0.0f)
+                                                         : material(0.68f, 0.68f, 0.65f, 0.40f, 0.0f);
                     b_.quad(offsetPoint(a, side * (outer + 0.14), 0.048), offsetPoint(c, side * (outer + 0.14), 0.048),
                             offsetPoint(c, side * outer, 0.026), offsetPoint(a, side * outer, 0.026), shade, true);
                     (void)bevel;
@@ -320,7 +320,7 @@ private:
         }
         // Start grid boxes behind the line (on the straight thanks to the
         // start-line placement along the main straight).
-        const Color gridLine = material(0.78f, 0.80f, 0.82f, 1.0f, 0.0f);
+        const Color gridLine = material(0.84f, 0.86f, 0.88f, 0.45f, 0.0f, 1.0f, 0.12f);
         for (int stall = 0; stall < 6; ++stall) {
             const int rowIndex = stall / 2;
             const int colIndex = stall % 2;
@@ -341,8 +341,8 @@ private:
             strip(frontS, backS, centerLat - halfW, centerLat - halfW + lineT);
         }
         // Start gantry with checkered header and metal posts.
-        const Color metal = material(0.055f, 0.062f, 0.070f, 0.34f, 0.68f);
-        const Color footing = material(0.16f, 0.17f, 0.18f, 0.86f, 0.0f);
+        const Color metal = material(0.075f, 0.082f, 0.095f, 0.30f, 0.72f, 1.0f, 0.25f);
+        const Color footing = material(0.19f, 0.20f, 0.21f, 0.86f, 0.0f);
         const double postLat = half_ + 2.0;
         const float baseZ = frame.z;
         for (double side : {1.0, -1.0}) {
@@ -389,12 +389,18 @@ private:
                 }
             }
         }
-        // Start light pods along the top beam.
-        const Color pod = material(0.045f, 0.050f, 0.056f, 0.40f, 0.50f);
+        // Start light pods along the top beam with warm emissive lenses.
+        const Color pod = material(0.045f, 0.050f, 0.056f, 0.34f, 0.58f);
+        const Color warmLens = material(1.0f, 0.72f, 0.30f, 0.24f, 0.10f, 1.0f, 0.0f, 0.75f);
+        const Color amberLens = material(1.0f, 0.38f, 0.06f, 0.24f, 0.10f, 1.0f, 0.0f, 0.70f);
         for (int k = 0; k < 5; ++k) {
             const float lateral = static_cast<float>(-half_ + 2.0 + k * (config_.width - 4.0) / 4.0);
             const V3 center = beamCenter + left * lateral + V3{0, 0, 0.36f};
             b_.box(center, {0.16f, 0.12f, 0.10f}, pod, beamRot);
+            for (float face : {-1.0f, 1.0f}) {
+                const V3 lens = center + tangent * (face * 0.165f);
+                b_.box(lens, {0.014f, 0.085f, 0.055f}, (k < 2) ? amberLens : warmLens, beamRot);
+            }
         }
     }
 
@@ -417,11 +423,11 @@ private:
                             static_cast<float>(gz + height)};
             b_.box(center, half, color, rot);
         };
-        const Color concrete = material(0.20f, 0.21f, 0.225f, 0.90f, 0.0f);
-        const Color darkConcrete = material(0.11f, 0.12f, 0.13f, 0.90f, 0.0f);
-        const Color roof = material(0.34f, 0.37f, 0.40f, 0.42f, 0.38f);
-        const Color post = material(0.075f, 0.082f, 0.090f, 0.40f, 0.62f);
-        const Color fascia = material(0.055f, 0.24f, 0.23f, 0.48f, 0.25f);
+        const Color concrete = material(0.24f, 0.25f, 0.27f, 0.88f, 0.0f);
+        const Color darkConcrete = material(0.13f, 0.14f, 0.155f, 0.88f, 0.0f);
+        const Color roof = material(0.38f, 0.41f, 0.45f, 0.36f, 0.45f, 1.0f, 0.25f);
+        const Color post = material(0.080f, 0.090f, 0.10f, 0.34f, 0.66f);
+        const Color fascia = material(0.05f, 0.26f, 0.25f, 0.44f, 0.28f, 1.0f, 0.20f);
         placeBox(0.0, latCenter, -0.10, {static_cast<float>(length * 0.5 + 0.55),
                                           static_cast<float>(depth * 0.5 + 0.55), 0.45f}, concrete);
         const double rowDepth = depth / 6.0;
@@ -489,9 +495,9 @@ private:
                                 static_cast<float>(gz + height)};
                 b_.box(center, half, color, rot);
             };
-            const Color wall = material(0.33f, 0.34f, 0.35f, 0.86f, 0.0f);
-            const Color roofColor = material(0.65f, 0.66f, 0.68f, 0.52f, 0.30f);
-            const Color orange = material(0.86f, 0.27f, 0.04f, 0.55f, 0.0f);
+            const Color wall = material(0.36f, 0.37f, 0.39f, 0.84f, 0.0f);
+            const Color roofColor = material(0.70f, 0.71f, 0.73f, 0.44f, 0.35f, 1.0f, 0.25f);
+            const Color orange = material(0.92f, 0.30f, 0.045f, 0.45f, 0.0f, 1.0f, 0.35f);
             place(0.0, latCenter, -0.18, {1.35f, 1.35f, 0.30f}, material(0.16f, 0.17f, 0.18f, 0.9f, 0.0f));
             place(0.0, latCenter, 1.25, {0.96f, 0.96f, 1.15f}, wall);
             place(0.0, latCenter, 2.56, {1.20f, 1.20f, 0.10f}, roofColor);
@@ -524,11 +530,11 @@ private:
                             static_cast<float>(gz + height)};
             b_.box(center, half, color, rot);
         };
-        const Color steel = material(0.08f, 0.09f, 0.10f, 0.45f, 0.55f);
-        const Color panel = material(0.86f, 0.87f, 0.88f, 0.52f, 0.0f);
-        const Color red = material(0.72f, 0.055f, 0.045f, 0.50f, 0.0f);
-        const Color amber = material(0.86f, 0.62f, 0.07f, 0.50f, 0.0f);
-        const Color dark = material(0.03f, 0.032f, 0.036f, 0.55f, 0.0f);
+        const Color steel = material(0.09f, 0.10f, 0.11f, 0.38f, 0.62f);
+        const Color panel = material(0.88f, 0.89f, 0.90f, 0.42f, 0.0f, 1.0f, 0.2f);
+        const Color red = material(0.78f, 0.05f, 0.04f, 0.42f, 0.0f, 1.0f, 0.2f);
+        const Color amber = material(0.92f, 0.64f, 0.06f, 0.42f, 0.0f, 1.0f, 0.2f);
+        const Color dark = material(0.03f, 0.032f, 0.036f, 0.50f, 0.0f);
         place(0.0, latCenter - 0.55, 0.85, {0.07f, 0.07f, 1.05f}, steel);
         place(0.0, latCenter + 0.55, 0.85, {0.07f, 0.07f, 1.05f}, steel);
         place(0.0, latCenter, 1.78, {0.09f, 0.80f, 0.50f}, panel);
@@ -561,11 +567,11 @@ private:
                                 static_cast<float>(gz + height)};
                 b_.box(center, half, color, rot);
             };
-            const Color concrete = material(0.26f, 0.27f, 0.285f, 0.88f, 0.0f);
-            const Color darkConcrete = material(0.12f, 0.13f, 0.14f, 0.88f, 0.0f);
-            const Color glass = material(0.035f, 0.095f, 0.155f, 0.12f, 0.58f);
-            const Color steel = material(0.08f, 0.088f, 0.095f, 0.40f, 0.62f);
-            const Color roof = material(0.36f, 0.39f, 0.42f, 0.44f, 0.35f);
+            const Color concrete = material(0.30f, 0.31f, 0.33f, 0.86f, 0.0f);
+            const Color darkConcrete = material(0.13f, 0.14f, 0.15f, 0.86f, 0.0f);
+            const Color glass = material(0.020f, 0.070f, 0.13f, 0.08f, 0.65f, 1.0f, 0.25f);
+            const Color steel = material(0.09f, 0.10f, 0.11f, 0.32f, 0.70f);
+            const Color roof = material(0.40f, 0.43f, 0.47f, 0.38f, 0.40f, 1.0f, 0.25f);
             place(0.0, latCenter, 6.0, {4.5f, 3.5f, 6.45f}, concrete);
             place(0.0, latCenter, -0.25, {5.0f, 4.0f, 0.45f}, darkConcrete);
             for (double level : {4.4, 8.1}) {
@@ -588,9 +594,9 @@ private:
             // Drag start light column facing the lanes.
             const double lightLat = latCenter - side * (depth * 0.5 + 0.22);
             place(2.75, lightLat, 4.15, {0.50f, 0.06f, 1.25f}, darkConcrete);
-            place(2.75, lightLat - side * 0.07, 4.95, {0.34f, 0.05f, 0.25f}, material(0.78f, 0.06f, 0.045f, 0.35f, 0.0f));
-            place(2.75, lightLat - side * 0.07, 4.15, {0.34f, 0.05f, 0.25f}, material(0.90f, 0.60f, 0.06f, 0.35f, 0.0f));
-            place(2.75, lightLat - side * 0.07, 3.35, {0.34f, 0.05f, 0.25f}, material(0.08f, 0.68f, 0.18f, 0.35f, 0.0f));
+            place(2.75, lightLat - side * 0.07, 4.95, {0.34f, 0.05f, 0.25f}, material(0.86f, 0.05f, 0.035f, 0.25f, 0.0f, 1.0f, 0.0f, 0.45f));
+            place(2.75, lightLat - side * 0.07, 4.15, {0.34f, 0.05f, 0.25f}, material(0.98f, 0.56f, 0.04f, 0.25f, 0.0f, 1.0f, 0.0f, 0.40f));
+            place(2.75, lightLat - side * 0.07, 3.35, {0.34f, 0.05f, 0.25f}, material(0.05f, 0.82f, 0.18f, 0.25f, 0.0f, 1.0f, 0.0f, 0.45f));
             clearings_.push_back({static_cast<float>(cx), static_cast<float>(cy), 12.5f});
             return;
         }
@@ -608,9 +614,9 @@ private:
                 const int height = 2 + static_cast<int>(twHash01(static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(seed), 3u) * 2.0f);
                 for (int level = 0; level < height; ++level) {
                     const bool painted = level == height - 1 && (step + seed) % 4 == 0;
-                    Color tyre = painted ? ((step / 2) % 2 == 0 ? material(0.78f, 0.79f, 0.80f, 0.86f, 0.0f)
-                                                                : material(0.62f, 0.05f, 0.045f, 0.86f, 0.0f))
-                                         : material(0.022f, 0.023f, 0.025f, 0.92f, 0.0f);
+                    Color tyre = painted ? ((step / 2) % 2 == 0 ? material(0.82f, 0.83f, 0.84f, 0.82f, 0.0f)
+                                                                : material(0.66f, 0.045f, 0.038f, 0.82f, 0.0f))
+                                         : material(0.022f, 0.024f, 0.027f, 0.88f, 0.0f);
                     const float z0 = gz + 0.02f + level * 0.315f;
                     b_.cylinder({x, y, z0}, {x, y, z0 + 0.285f}, 0.37f, 0.37f, 8, tyre, true);
                 }
@@ -621,9 +627,9 @@ private:
     void addTree(float x, float y, float scale, std::uint32_t seed) {
         const float gz = static_cast<float>(terrainHeight(x, y)) - 0.10f;
         const float tone = 0.82f + 0.34f * twHash01(seed, 13u, 7u);
-        const Color trunk = material(0.16f * tone, 0.115f * tone, 0.070f * tone, 0.92f, 0.0f);
-        const Color foliageA = material(0.034f * tone, 0.125f * tone, 0.060f * tone, 0.88f, 0.0f);
-        const Color foliageB = material(0.045f * tone, 0.155f * tone, 0.072f * tone, 0.88f, 0.0f);
+        const Color trunk = material(0.18f * tone, 0.12f * tone, 0.075f * tone, 0.92f, 0.0f);
+        const Color foliageA = material(0.038f * tone, 0.130f * tone, 0.052f * tone, 0.88f, 0.0f);
+        const Color foliageB = material(0.055f * tone, 0.165f * tone, 0.070f * tone, 0.88f, 0.0f);
         const float trunkHeight = 2.2f * scale;
         b_.cylinder({x, y, gz}, {x, y, gz + trunkHeight}, 0.22f * scale, 0.13f * scale, 6, trunk, false);
         const bool round = twHash01(seed, 29u, 1u) > 0.72f;
