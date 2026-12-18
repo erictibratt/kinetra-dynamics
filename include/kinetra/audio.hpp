@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace kinetra {
@@ -17,7 +19,103 @@ namespace kinetra {
 struct AudioFrame { float left{}, right{}; };
 struct AudioMix { bool exhaust{true}, intake{true}, mechanical{true}, turbulence{true}; };
 
-enum class ExhaustSource { runner, tailpipe };
+enum class ExhaustSource { runner, tailpipe, outletRadiation };
+enum class MasteringMode { legacy, fixedGain, raw };
+enum class StartupGateMode { legacy, stateMachine };
+enum class PropagationMode { legacy, pathResolved };
+enum class FlowNoiseMode { legacy, stateDriven };
+enum class ExhaustIrMode { procedural, dry };
+enum class StartupGateState { off, cranking, running, stopped };
+
+// Calibrated static exhaust gain for the fixed-gain mastering candidate.
+// Calibrated from legacy AGC gain and raw exhaust levels across idle, holds,
+// sweep, limiter, startup and shutdown; see AUDIO_REALISM_PHASE1.md.
+inline constexpr double defaultExhaustStaticGain = 0.013;
+// Monopole outlet-radiation calibration: source is rho_exit/rho_air * dQ/dt.
+// The procedural-IR default matches runner peak levels; the dry-IR candidate
+// needs a larger scalar because no modal gain is applied.
+inline constexpr double defaultOutletRadiationGain = 0.003;
+inline constexpr double candidateOutletRadiationGain = 0.02;
+// State-driven flow-noise calibration (amplitude at the reference velocity).
+inline constexpr double defaultExhaustJetNoiseGain = 0.02;
+inline constexpr double defaultIntakeNoiseGain = 0.0025;
+
+struct AudioOptions {
+    MasteringMode mastering{MasteringMode::legacy};
+    StartupGateMode startupGate{StartupGateMode::legacy};
+    PropagationMode propagation{PropagationMode::legacy};
+    FlowNoiseMode flowNoise{FlowNoiseMode::legacy};
+    ExhaustSource exhaustSource{ExhaustSource::runner};
+    ExhaustIrMode exhaustIr{ExhaustIrMode::procedural};
+    bool notchHalfOrder{true};
+    bool notchFirstOrder{true};
+    bool exhaustDirectivity{false};
+    // Load-dependent intake/mechanical layer mix applies only with stateDriven flow noise.
+    bool loadDependentMix{true};
+    double exhaustStaticGain{defaultExhaustStaticGain};
+    double outletRadiationGain{defaultOutletRadiationGain};
+    double exhaustJetNoiseGain{defaultExhaustJetNoiseGain};
+    double intakeNoiseGain{defaultIntakeNoiseGain};
+};
+
+// Renderer-independent acoustic topology derived from EngineConfig. The legacy
+// profile keeps the calibrated V8 bank offset/asymmetry; pathResolved uses the
+// active-bank metadata (removing the inline-4 ghost bank).
+struct AcousticTopology {
+    int activeBanks{2};
+    std::array<bool, 2> bankActive{true, true};
+    std::array<double, 2> bankDelaySeconds{0.0, 0.00045};
+    std::array<double, 2> bankGain{1.0, 0.86};
+    std::array<double, 5> sourceX{-0.42, 0.42, 0.0, 0.29, 0.0};
+    std::array<double, 5> sourceHeight{0.29, 0.29, 0.63, 0.63, 0.44};
+    bool twinIntake{false};
+    bool inlineEvenFire{false};
+    bool boxerSix{false};
+};
+
+[[nodiscard]] AcousticTopology acousticTopology(const EngineConfig& config);
+void validateAudioOptions(const AudioOptions& options);
+
+// Read-only diagnostics for A/B measurements and validation.
+struct AudioDiagnostics {
+    double rawExhaustPeak{};
+    double masteredExhaustPeak{};
+    double outputPeak{};
+    double rawExhaustRms{};
+    double masteredExhaustRms{};
+    double outputRms{};
+    double appliedGain{};
+    double minAppliedGain{};
+    double maxAppliedGain{};
+    double gateGain{};
+    StartupGateState gateState{StartupGateState::off};
+    int activeBanks{};
+    std::array<bool, 2> bankActive{};
+    std::array<double, 2> travelTimeSeconds{};
+    std::array<double, 4> layerGain{};
+    std::uint64_t outputFrames{};
+    bool finite{true};
+};
+
+bool parseMasteringMode(std::string_view text, MasteringMode& mode);
+bool parseStartupGateMode(std::string_view text, StartupGateMode& mode);
+bool parsePropagationMode(std::string_view text, PropagationMode& mode);
+bool parseFlowNoiseMode(std::string_view text, FlowNoiseMode& mode);
+bool parseExhaustSource(std::string_view text, ExhaustSource& source);
+bool parseExhaustIrMode(std::string_view text, ExhaustIrMode& mode);
+std::string_view audioModeName(MasteringMode mode);
+std::string_view audioModeName(StartupGateMode mode);
+std::string_view audioModeName(PropagationMode mode);
+std::string_view audioModeName(FlowNoiseMode mode);
+std::string_view audioModeName(ExhaustSource source);
+std::string_view audioModeName(ExhaustIrMode mode);
+std::string_view audioModeName(StartupGateState state);
+
+// Analytical open-pipe directivity relative to the outlet flow axis:
+// D(cosTheta, M) = (1 + cosTheta)/2 / (1 - M cosTheta)^2, with one-sided
+// radiation (zero directly upstream of the outlet) and convective amplification
+// for downstream radiation. M is the clamped exit Mach number [0, 0.8].
+[[nodiscard]] double radiationDirectivity(double cosTheta, double mach);
 
 // Zero-latency partitioned FFT convolution. The first block of the impulse
 // response is applied directly sample by sample; later partitions are
@@ -85,15 +183,43 @@ struct AudioFrames {
     return config.bankAngle == 180.0 && config.banks.size() == 6;
 }
 
+// Shared construction facade used by the CLI, desktop drive app and test bench.
+struct AcousticsSetup {
+    int rate{48000};
+    double listenerDistance{1.65};
+    double listenerOffset{0.0};
+    std::filesystem::path impulseResponse;
+    AudioOptions options{};
+};
+
 class Acoustics {
 public:
     explicit Acoustics(int sampleRate = 48000, double listenerDistance = 1.65, double listenerOffset = 0,
-                       bool twinIntake = false, bool inlineEvenFire = false, bool boxerSix = false);
+                       bool twinIntake = false, bool inlineEvenFire = false, bool boxerSix = false,
+                       const AudioOptions& options = {});
+    // Configuration-driven constructor: derives layout and topology metadata
+    // from EngineConfig. With default options it is bit-identical to the
+    // legacy constructor arguments used by the CLI/desktop applications.
+    Acoustics(const EngineConfig& config, int sampleRate = 48000, double listenerDistance = 1.65,
+              double listenerOffset = 0, const AudioOptions& options = {});
     // Sample intervals must not exceed 1 / 30000 s.
     AudioFrames update(const EngineState& state, AudioMix layers = {});
     [[nodiscard]] int rate() const { return sampleRate_; }
-    void setExhaustSource(ExhaustSource source) { exhaustSource_ = source; }
-    [[nodiscard]] ExhaustSource exhaustSource() const { return exhaustSource_; }
+    void setExhaustSource(ExhaustSource source) { options_.exhaustSource = source; exhaustSource_ = source; }
+    [[nodiscard]] ExhaustSource exhaustSource() const { return options_.exhaustSource; }
+    // Options are applied before the first update; layout-affecting propagation
+    // options must be supplied at construction.
+    void configure(const AudioOptions& options);
+    [[nodiscard]] const AudioOptions& options() const { return options_; }
+    [[nodiscard]] const AcousticTopology& topology() const { return topology_; }
+    [[nodiscard]] AudioDiagnostics diagnostics() const;
+    void resetDiagnostics();
+    // Re-arms the startup gate state machine (used after an engine reset).
+    void resetStartupGate();
+    [[nodiscard]] StartupGateState startupGateState() const { return gateState_; }
+    [[nodiscard]] double startupGateGain() const {
+        return options_.startupGate == StartupGateMode::legacy ? runGate_ : candidateGate_;
+    }
     // Loads a mono or stereo PCM/float WAV impulse response, resamples it to
     // the output rate, trims trailing silence and peak-normalizes it.
     void loadImpulseResponse(const std::filesystem::path& path);
@@ -101,6 +227,9 @@ public:
     void useProceduralImpulseResponse();
 
 private:
+    void initialize(int sampleRate, double listenerDistance, double listenerOffset, bool twinIntake,
+                    bool inlineEvenFire, bool boxerSix, const AudioOptions& options,
+                    const AcousticTopology* topology);
     struct Mode {
         double z1{}, z2{}, feedback{}, decay{}, input{};
         double update(double forcing);
@@ -132,16 +261,30 @@ private:
         Butterworth4 inputLowpass{}, jitterNoiseFilter{}, airNoiseFilter{};
         int staticWrite{}, spatialWrite{}, jitterWrite{};
         double dc{}, previousInput{}, airNoise{}, jitterNoise{};
+        double jetNoise{}, jetNoiseWeight{}, jetNoiseAmplitude{}, jetCutoff{};
         std::uint32_t seed{};
+        std::uint64_t noiseGridIndex{};
+        double noiseGridPrev{}, noiseGridNext{};
+        bool noiseGridInit{};
     };
     static constexpr int firLength = 47;
     static constexpr int delayLength = 4096;
     static constexpr int outputDelayLength = 4096;
-    AudioFrame sample(const std::array<double, 5>& values, const std::array<double, 4>& speed, AudioMix layers);
+    AudioFrame sample(const std::array<double, 5>& values, const std::array<double, 4>& speed, AudioMix layers,
+                      double time);
+    [[nodiscard]] double gridNoise(int slot, std::uint32_t seed, double time);
     void applyImpulseResponse(std::vector<float> impulse);
     void buildProceduralImpulseResponse();
+    void updateStartupGate(const EngineState& state, double dt, double rpmNow);
     int sampleRate_{}, oversampleRate_{};
     bool twinIntake_{};
+    AudioOptions options_{};
+    AcousticTopology topology_{};
+    bool legacyChain_{true};
+    double listenerDistance_{1.65}, listenerOffset_{};
+    bool inlineEvenFire_{}, boxerSix_{};
+    bool configTopologyValid_{};
+    AcousticTopology configTopology_{};
     ExhaustSource exhaustSource_{ExhaustSource::runner};
     std::uint64_t tick_{};
     std::uint32_t noiseSeed_{0x4bad7159};
@@ -152,21 +295,41 @@ private:
     std::array<double, 2> dc_{};
     std::array<double, 4> gain_{};
     std::array<Mode, 5> modes_{};
+    std::array<double, 5> modeScale_{1.0, 1.0, 1.0, 1.0, 1.0};
+    double seatDecayFactor_{0.32};
     std::array<std::array<Path, 5>, 2> direct_{}, ground_{};
     std::array<std::array<float, delayLength>, 5> delays_{};
     std::array<AudioFrame, firLength> fir_{};
     std::array<double, firLength> taps_{};
     std::array<ExhaustChannel, 2> exhaust_{};
     std::array<std::array<Path, 2>, 2> exhaustDirect_{}, exhaustGround_{};
+    std::array<std::array<double, 2>, 2> exhaustCosTheta_{};
+    std::array<std::array<double, 2>, 2> exhaustDirectivity_{};
     std::array<double, 2> bankDelaySeconds_{0.0, 0.00045}, bankGain_{1.0, 0.86};
     std::array<double, 2> previousBankRaw_{}, bankRaw_{}, previousBankFlow_{}, tailpipeRadiation_{};
     std::array<double, 2> exhaustDelaySamples_{};
+    std::array<double, 2> travelTimeSeconds_{};
+    std::array<double, 2> bankJetAmplitude_{}, bankJetWeight_{}, bankDensityRatio_{}, bankMach_{};
+    std::array<double, 4> mixScale_{1.0, 1.0, 1.0, 1.0};
+    std::array<std::uint64_t, 6> gridNoiseIndex_{};
+    std::array<double, 6> gridNoisePrev_{}, gridNoiseNext_{};
+    std::array<bool, 6> gridNoiseInit_{};
     std::array<std::array<OrderNotch, 2>, 2> exhaustNotch_{};
     double exhaustLevelPeak_{}, exhaustLevelGain_{};
     double runGate_{}, runHold_{};
     bool runLatched_{}, firstUpdate_{true};
+    StartupGateState gateState_{StartupGateState::off};
+    double gateTarget_{}, candidateGate_{};
     std::array<Butterworth4, 2> outputLowpass_{};
+    // Diagnostic accumulators.
+    double diagRawPeak_{}, diagMasteredPeak_{}, diagOutputPeak_{};
+    double diagRawSquares_{}, diagMasteredSquares_{}, diagOutputSquares_{};
+    double diagMinGain_{}, diagMaxGain_{};
+    std::uint64_t diagFrames_{};
+    bool diagFinite_{true};
 };
+
+[[nodiscard]] std::unique_ptr<Acoustics> makeAcoustics(const EngineConfig& config, const AcousticsSetup& setup);
 
 // Temporary master mix switch for the procedural tire-squeal layer. The synth
 // and its unit validation remain available while disabled for tuning.

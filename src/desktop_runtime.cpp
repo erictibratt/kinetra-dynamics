@@ -109,11 +109,13 @@ void Bench::run(std::stop_token stop,EngineConfig config) {
     try {
         auto engine=std::make_unique<Engine>(std::move(config));
         const auto makeMixer = [&] {
-            auto mixer=std::make_unique<Acoustics>(deviceRate,1.65,0,engine->config().intakeBranches()==2,
-                                                   inlineEvenFireLayout(engine->config()), boxerSixLayout(engine->config()));
-            mixer->setExhaustSource(exhaustSource_);
-            if(!impulseResponse_.empty()) mixer->loadImpulseResponse(impulseResponse_);
-            return mixer;
+            AcousticsSetup setup;
+            setup.rate = deviceRate;
+            setup.listenerDistance = 1.65;
+            setup.listenerOffset = 0.0;
+            setup.impulseResponse = impulseResponse_;
+            setup.options.exhaustSource = exhaustSource_;
+            return makeAcoustics(engine->config(), setup);
         };
         auto mixer=makeMixer();
         std::unique_ptr<WavWriter> recording;

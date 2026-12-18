@@ -1,6 +1,10 @@
 # Handoff
 
-Last updated: 2026-12-18.
+Last updated: 2026-12-19.
+
+## Audio realism phase 1 checkpoint (2026-12-19, Agent 13)
+
+Branch `agent13/audio-realism-phase1` adds the approved phase-1 audio work **behind explicit options** while keeping the legacy default chain and zero-load trace unchanged: deterministic new-chain regression harness (`scripts/audio_regression.py`, `scripts/audio_ab_report.py`, `tests/audio_baseline_v1.json`, `tests/audio_baseline_candidate_v1.json`), fixed-gain/raw mastering + optional notches, startup/shutdown state machine + `-60 dBFS` fade/re-arm, read-only `EngineState` event flags, temperature/path-resolved travel time and config topology with inline-4 ghost-bank removal, physical outlet-radiation source + analytical directivity + dry modal IR, state-driven flow noise/load mix, and 48/96 kHz hardening. `--audio-candidate` selects the full candidate chain; individual flags select each feature and both CLI and `kinetra_drive.exe` accept them. Measured: fixed candidate 48/96 residual improved from `-34.6/-35.7/-34.9 dBFS` to `-98.6/-66.6/-53.5 dBFS` (relative improvement 14.8/8.2/7.8 dB) with 0 clipping/repeat bit-identical; audio CPU 0.058 (legacy) vs 0.028 s/sim s (candidate) at 4000 RPM; level-matched A/B pairs and reference-window comparisons are in ignored `captures/audio-ab/`; full details/limitations/listening tasks in `AUDIO_REALISM_PHASE1.md`. CPU CTest 2/2 and CUDA validation/engine/parity/conservation tests pass after a CUDA-only assertion fix; zero-load V8 start trace remains `3,963,205` bytes SHA-256 `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`. No physics/ECU/shift/driveline/track/graphics or excluded P1-4/P1-5/P2-3 features were changed. Remaining: human blind listening of matched pairs before any default switch, absolute/reference calibration and listening panel (P3-1), per-cylinder audio gating/reference timbre tuning, and optional further alias filter work if target hardware demands.
 Read `AGENTS.md`, `PROJECT_PLAN.md`, `PROGRESS.md`, `NEXT_STEPS.md` and the relevant reports before changing a subsystem. This file records the state at handoff, not a second source of truth for physics results.
 
 ## Current state

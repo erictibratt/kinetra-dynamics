@@ -131,11 +131,34 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
         << driveLayoutId(session.driveline().config().layout) << '\n';
 }
 
+void printAudioDiagnostics(const Acoustics& mixer, const AudioOptions& options) {
+    const auto d = mixer.diagnostics();
+    std::cout << std::setprecision(10)
+              << "audio_diag mastering=" << audioModeName(options.mastering)
+              << " gate_mode=" << audioModeName(options.startupGate)
+              << " propagation=" << audioModeName(options.propagation)
+              << " noise=" << audioModeName(options.flowNoise)
+              << " source=" << audioModeName(options.exhaustSource)
+              << " exhaust_ir=" << audioModeName(options.exhaustIr)
+              << " notches=" << (options.notchHalfOrder ? "h" : "") << (options.notchFirstOrder ? "f" : "")
+              << " directivity=" << (options.exhaustDirectivity ? 1 : 0)
+              << " raw_peak=" << d.rawExhaustPeak << " raw_rms=" << d.rawExhaustRms
+              << " mastered_peak=" << d.masteredExhaustPeak
+              << " mastered_rms=" << d.masteredExhaustRms
+              << " output_rms=" << d.outputRms << " gain_min=" << d.minAppliedGain
+              << " gain_max=" << d.maxAppliedGain << " gate=" << d.gateGain
+              << " gate_state=" << audioModeName(d.gateState)
+              << " active_banks=" << d.activeBanks
+              << " travel0_s=" << d.travelTimeSeconds[0]
+              << " travel1_s=" << d.travelTimeSeconds[1] << '\n';
+}
+
 int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned threads, bool cuda, bool autopilot,
              bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
-             std::filesystem::path irFile, ExhaustSource source, AudioMix mix, int rate, double listener,
-             bool profileEngine, std::filesystem::path recordReplay, std::filesystem::path playReplay,
-             std::filesystem::path ghostFile, GearboxType gearbox, TrackId track) {
+             std::filesystem::path irFile, AudioOptions audioOptions, AudioMix mix, int rate, double listener,
+             bool audioDiagnostics, bool profileEngine, std::filesystem::path recordReplay,
+             std::filesystem::path playReplay, std::filesystem::path ghostFile, GearboxType gearbox,
+             TrackId track) {
     Replay playback;
     const bool playing = !playReplay.empty();
     if (playing) playback = loadReplay(playReplay);
@@ -158,11 +181,13 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
     if (acoustics) {
-        mixer = std::make_unique<Acoustics>(rate, listener, 0, session.engine().config().intakeBranches() == 2,
-                                            inlineEvenFireLayout(session.engine().config()),
-                                            boxerSixLayout(session.engine().config()));
-        mixer->setExhaustSource(source);
-        if (!irFile.empty()) mixer->loadImpulseResponse(irFile);
+        AcousticsSetup setup;
+        setup.rate = rate;
+        setup.listenerDistance = listener;
+        setup.listenerOffset = 0.0;
+        setup.impulseResponse = irFile;
+        setup.options = audioOptions;
+        mixer = makeAcoustics(session.engine().config(), setup);
     }
     if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate);
     if (!traceFile.empty()) {
@@ -265,9 +290,12 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     if (ghostRecorder && useGhost)
         std::cout << "ghost_best_lap_s=" << ghostRecorder->best().lapTime
                   << " ghost_samples=" << ghostRecorder->best().samples.size() << '\n';
-    if (mixer) std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
-                         << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
-                         << " clipped_frames=" << clips << '\n';
+    if (mixer) {
+        std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
+                  << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
+                  << " clipped_frames=" << clips << '\n';
+        if (audioDiagnostics) printAudioDiagnostics(*mixer, audioOptions);
+    }
     return 0;
 }
 
@@ -280,12 +308,26 @@ int run(int argc, char** argv) {
     int rate = 48000;
     unsigned threads = 1;
     bool acoustics = false, cuda = false, drive = false, autopilot = false, profileEngine = false;
+    bool audioDiagnostics = false;
     GearboxType gearbox = GearboxType::automatic;
     TrackId trackChoice = TrackId::oval;
     bool trackExplicit = false;
     DriveLayout driveLayoutChoice = DriveLayout::allWheelDrive;
     bool driveLayoutExplicit = false;
-    ExhaustSource source = ExhaustSource::runner;
+    AudioOptions audioOptions;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--audio-candidate") {
+            audioOptions.mastering = MasteringMode::fixedGain;
+            audioOptions.startupGate = StartupGateMode::stateMachine;
+            audioOptions.propagation = PropagationMode::pathResolved;
+            audioOptions.flowNoise = FlowNoiseMode::stateDriven;
+            audioOptions.exhaustSource = ExhaustSource::outletRadiation;
+            audioOptions.exhaustIr = ExhaustIrMode::dry;
+            audioOptions.exhaustDirectivity = true;
+            audioOptions.outletRadiationGain = candidateOutletRadiationGain;
+            break;
+        }
+    }
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
     for (int i = 1; i < argc; ++i) {
@@ -293,7 +335,11 @@ int run(int argc, char** argv) {
         if (key == "--help") {
             std::cout << "kinetra_cli [--config FILE | --engine v8|v8-single-intake|inline4|inline6|boxer6] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
-                         "            [--ir FILE.wav] [--source runner|tailpipe]\n"
+                         "            [--ir FILE.wav] [--source runner|tailpipe|outlet-radiation]\n"
+                         "            [--mastering legacy|fixed|raw] [--gate legacy|state] [--propagation legacy|path]\n"
+                         "            [--noise legacy|state] [--exhaust-ir procedural|dry] [--notches all|none|half|first]\n"
+                         "            [--directivity] [--audio-candidate] [--audio-diagnostics]\n"
+                         "            [--exhaust-gain G] [--outlet-gain G] [--jet-gain G] [--intake-gain G]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--track oval|gp|drag]\n"
                          "            [--driveline awd|rwd|fwd] [--layout awd|rwd|fwd]\n"
@@ -316,6 +362,9 @@ int run(int argc, char** argv) {
         if (key == "--manual") { gearbox = GearboxType::manual; continue; }
         if (key == "--sequential") { gearbox = GearboxType::sequential; continue; }
         if (key == "--automatic") { gearbox = GearboxType::automatic; continue; }
+        if (key == "--directivity") { audioOptions.exhaustDirectivity = true; continue; }
+        if (key == "--audio-candidate") { continue; }
+        if (key == "--audio-diagnostics") { audioDiagnostics = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
@@ -351,11 +400,41 @@ int run(int argc, char** argv) {
         else if (key == "--listener-distance") listener = number(value);
         else if (key == "--ir") irFile = value;
         else if (key == "--source") {
-            const std::string_view requested = value;
-            if (requested == "runner") source = ExhaustSource::runner;
-            else if (requested == "tailpipe") source = ExhaustSource::tailpipe;
-            else throw std::invalid_argument("expected runner or tailpipe exhaust source");
+            if (!parseExhaustSource(value, audioOptions.exhaustSource))
+                throw std::invalid_argument("expected runner, tailpipe or outlet-radiation exhaust source");
         }
+        else if (key == "--mastering") {
+            if (!parseMasteringMode(value, audioOptions.mastering))
+                throw std::invalid_argument("expected mastering legacy, fixed or raw");
+        }
+        else if (key == "--gate") {
+            if (!parseStartupGateMode(value, audioOptions.startupGate))
+                throw std::invalid_argument("expected gate legacy or state");
+        }
+        else if (key == "--propagation") {
+            if (!parsePropagationMode(value, audioOptions.propagation))
+                throw std::invalid_argument("expected propagation legacy or path");
+        }
+        else if (key == "--noise") {
+            if (!parseFlowNoiseMode(value, audioOptions.flowNoise))
+                throw std::invalid_argument("expected noise legacy or state");
+        }
+        else if (key == "--exhaust-ir") {
+            if (!parseExhaustIrMode(value, audioOptions.exhaustIr))
+                throw std::invalid_argument("expected exhaust-ir procedural or dry");
+        }
+        else if (key == "--notches") {
+            const std::string_view mode = value;
+            if (mode == "all") { audioOptions.notchHalfOrder = audioOptions.notchFirstOrder = true; }
+            else if (mode == "none") { audioOptions.notchHalfOrder = audioOptions.notchFirstOrder = false; }
+            else if (mode == "half") { audioOptions.notchHalfOrder = true; audioOptions.notchFirstOrder = false; }
+            else if (mode == "first") { audioOptions.notchHalfOrder = false; audioOptions.notchFirstOrder = true; }
+            else throw std::invalid_argument("expected notches all, none, half or first");
+        }
+        else if (key == "--exhaust-gain") audioOptions.exhaustStaticGain = number(value);
+        else if (key == "--outlet-gain") audioOptions.outletRadiationGain = number(value);
+        else if (key == "--jet-gain") audioOptions.exhaustJetNoiseGain = number(value);
+        else if (key == "--intake-gain") audioOptions.intakeNoiseGain = number(value);
         else if (key == "--backend") {
             const std::string_view backend=value;
             if(backend!="cpu"&&backend!="cuda") throw std::invalid_argument("expected cpu or cuda backend");
@@ -379,6 +458,7 @@ int run(int argc, char** argv) {
     }
     if (!validScenario(name) || !(seconds > 0 && seconds < 600) || fixed < 0)
         throw std::invalid_argument("invalid scenario, duration or fixed timestep");
+    validateAudioOptions(audioOptions);
     if (!configFile.empty() && !enginePreset.empty())
         throw std::invalid_argument("cannot combine --config and --engine");
     if (!presetFile.empty() && !drive && writePresetFile.empty())
@@ -470,8 +550,8 @@ int run(int argc, char** argv) {
     }
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
-                        wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine,
-                        recordReplayFile, playReplayFile, ghostFile, gearbox,
+                        wavFile, traceFile, irFile, audioOptions, mix, rate, listener, audioDiagnostics,
+                        profileEngine, recordReplayFile, playReplayFile, ghostFile, gearbox,
                         trackExplicit ? trackChoice : (presetFile.empty() ? TrackId::oval : inferTrackId(presetFile)));
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
@@ -492,10 +572,13 @@ int run(int argc, char** argv) {
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
     if (acoustics) {
-        mixer = std::make_unique<Acoustics>(rate,listener,0,cfg.intakeBranches()==2,
-                                            inlineEvenFireLayout(cfg), boxerSixLayout(cfg));
-        mixer->setExhaustSource(source);
-        if (!irFile.empty()) mixer->loadImpulseResponse(irFile);
+        AcousticsSetup setup;
+        setup.rate = rate;
+        setup.listenerDistance = listener;
+        setup.listenerOffset = 0.0;
+        setup.impulseResponse = irFile;
+        setup.options = audioOptions;
+        mixer = makeAcoustics(cfg, setup);
     }
     if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate);
     if (!traceFile.empty()) {
@@ -572,9 +655,12 @@ int run(int argc, char** argv) {
     if (cuda) std::cout << "cuda_upload_s=" << profile.cudaUploadSeconds << " cuda_compute_s=" << profile.cudaComputeSeconds
                        << " cuda_download_s=" << profile.cudaDownloadSeconds << " cuda_sync_s=" << profile.cudaSyncSeconds
                        << " cuda_submit_s=" << profile.cudaSubmitSeconds << '\n';
-    if (mixer) std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
-                         << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
-                         << " clipped_frames=" << clips << '\n';
+    if (mixer) {
+        std::cout << "audio_frames=" << audioFrames << " peak=" << audioPeak
+                  << " rms=" << (audioFrames ? std::sqrt(squares / audioFrames) : 0)
+                  << " clipped_frames=" << clips << '\n';
+        if (audioDiagnostics) printAudioDiagnostics(*mixer, audioOptions);
+    }
     return 0;
 }
 

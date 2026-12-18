@@ -23,6 +23,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -30,6 +31,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -782,6 +784,15 @@ void workerParity(const EngineConfig& cfg) {
         parallel.step(control);
     }
     check(serial.state().rpm() == parallel.state().rpm(), "parallel engine RPM reproducibility");
+    check(serial.state().engineFlagsValid == parallel.state().engineFlagsValid
+          && serial.state().ignitionOn == parallel.state().ignitionOn
+          && serial.state().starterActive == parallel.state().starterActive
+          && serial.state().fuelEnabled == parallel.state().fuelEnabled
+          && serial.state().running == parallel.state().running
+          && serial.state().cylinderSpark == parallel.state().cylinderSpark
+          && serial.state().cylinderFueling == parallel.state().cylinderFueling
+          && serial.state().cylinderBurning == parallel.state().cylinderBurning,
+          "parallel engine read-only event flags parity");
     for (std::size_t p = 0; p < serial.pipes().size(); ++p) {
         const auto first = serial.pipes()[p].state();
         const auto second = parallel.pipes()[p].state();
@@ -880,7 +891,7 @@ void balance(const Engine& engine,Gas initial) {
     check(std::abs(mass)<2e-10&&std::abs(energy)<5e-5,"pipe/valve/junction mass or energy balance");
 }
 
-double sixHalfOrderRatio(const EngineConfig& cfg, int profile) {
+double sixHalfOrderRatio(const EngineConfig& cfg, int profile, bool pathResolved = false) {
     EngineState state;
     state.cylinderCount = 6;
     state.omega = 6000.0 * 2.0 * pi / 60.0;
@@ -889,7 +900,19 @@ double sixHalfOrderRatio(const EngineConfig& cfg, int profile) {
     for (int i = 0; i < 6; ++i) state.cylinderBank[static_cast<std::size_t>(i)] = layout[static_cast<std::size_t>(i)].bank;
     state.exhaustRunnerLength = cfg.exhaustRunner;
     state.exhaustTailLength = cfg.tailLength;
-    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2, profile == 1, profile == 2);
+    std::unique_ptr<Acoustics> mixerStorage;
+    if (pathResolved) {
+        AudioOptions options;
+        options.propagation = PropagationMode::pathResolved;
+        options.mastering = MasteringMode::raw;
+        options.flowNoise = FlowNoiseMode::stateDriven;
+        options.exhaustIr = ExhaustIrMode::dry;
+        options.exhaustStaticGain = 1.0;
+        mixerStorage = std::make_unique<Acoustics>(cfg, 48000, 1.65, 0.0, options);
+    } else {
+        mixerStorage = std::make_unique<Acoustics>(48000, 1.65, 0, cfg.intakeBranches() == 2, profile == 1, profile == 2);
+    }
+    Acoustics& mixer = *mixerStorage;
     constexpr double dt = 1.0 / 48000.0;
     constexpr int warmup = 2400, measure = 7680;
     state.time = dt;
@@ -965,10 +988,13 @@ void inline6Engine(const std::filesystem::path& file) {
           "inline-six short run has no numerical fallback");
     const double defaultHalf = sixHalfOrderRatio(cfg, 0);
     const double inlineHalf = sixHalfOrderRatio(cfg, 1);
+    const double pathHalf = sixHalfOrderRatio(cfg, 1, true);
     metric("inline-six half-order ratio V8-profile", defaultHalf);
     metric("inline-six half-order ratio inline-profile", inlineHalf);
+    metric("inline-six half-order ratio path-resolved", pathHalf);
     check(inlineHalf < 0.05 && inlineHalf < 0.25 * defaultHalf,
           "inline-six acoustic groups merge into the 3rd-order firing tone");
+    check(pathHalf < 0.05, "inline-six path-resolved candidate preserves merged firing tone");
 }
 
 void boxer6Engine(const std::filesystem::path& file) {
@@ -1012,10 +1038,13 @@ void boxer6Engine(const std::filesystem::path& file) {
           "boxer-six short run has no numerical fallback");
     const double defaultHalf = sixHalfOrderRatio(cfg, 0);
     const double boxerHalf = sixHalfOrderRatio(cfg, 2);
+    const double pathHalf = sixHalfOrderRatio(cfg, 2, true);
     metric("boxer-six half-order ratio V8-profile", defaultHalf);
     metric("boxer-six half-order ratio boxer-profile", boxerHalf);
+    metric("boxer-six half-order ratio path-resolved", pathHalf);
     check(boxerHalf < 0.05 && boxerHalf < 0.25 * defaultHalf,
           "boxer-six acoustic groups merge into the 3rd-order firing tone");
+    check(pathHalf < 0.05, "boxer-six path-resolved candidate preserves merged firing tone");
 }
 
 void thermalEngine(EngineConfig cfg,bool cuda) {
@@ -3624,6 +3653,746 @@ void startupAudioGateTest() {
     check(runningPeak > 0.01, "startup audio gate opens after the engine catches");
 }
 
+void audioRealismCandidates(const std::filesystem::path& configDir) {
+    const auto v8 = loadConfig(configDir / "v8.json");
+    const auto inline4 = loadConfig(configDir / "inline4.json");
+    const auto inline6 = loadConfig(configDir / "inline6.json");
+    const auto boxer6 = loadConfig(configDir / "boxer6.json");
+    // Option parsing, validation and rejection.
+    {
+        MasteringMode mastering{}; StartupGateMode gate{}; PropagationMode propagation{};
+        FlowNoiseMode noise{}; ExhaustSource source{}; ExhaustIrMode ir{};
+        check(parseMasteringMode("fixed", mastering) && mastering == MasteringMode::fixedGain,
+              "parse mastering fixed");
+        check(parseStartupGateMode("state", gate) && gate == StartupGateMode::stateMachine,
+              "parse gate state");
+        check(parsePropagationMode("path", propagation) && propagation == PropagationMode::pathResolved,
+              "parse propagation path");
+        check(parseFlowNoiseMode("state", noise) && noise == FlowNoiseMode::stateDriven,
+              "parse flow noise state");
+        check(parseExhaustSource("outlet-radiation", source) && source == ExhaustSource::outletRadiation,
+              "parse outlet radiation source");
+        check(parseExhaustIrMode("dry", ir) && ir == ExhaustIrMode::dry, "parse dry exhaust IR");
+        check(!parseMasteringMode("bogus", mastering) && !parseExhaustSource("bogus", source),
+              "reject invalid audio option values");
+        AudioOptions invalid;
+        invalid.exhaustStaticGain = 0.0;
+        bool rejectedLow = false;
+        try { validateAudioOptions(invalid); } catch (const std::invalid_argument&) { rejectedLow = true; }
+        invalid.exhaustStaticGain = std::numeric_limits<double>::quiet_NaN();
+        bool rejectedNan = false;
+        try { validateAudioOptions(invalid); } catch (const std::invalid_argument&) { rejectedNan = true; }
+        AudioOptions dryIr;
+        dryIr.exhaustIr = ExhaustIrMode::dry;
+        AcousticsSetup conflicting;
+        conflicting.impulseResponse = configDir / "not-used.wav";
+        conflicting.options = dryIr;
+        bool rejectedIr = false;
+        try { (void)makeAcoustics(v8, conflicting); } catch (const std::invalid_argument&) { rejectedIr = true; }
+        check(rejectedLow && rejectedNan && rejectedIr, "reject invalid audio configuration");
+    }
+    // P1-1 config topology metadata and inline-4 ghost-bank cleanup.
+    {
+        const auto t4 = acousticTopology(inline4);
+        const auto tv8 = acousticTopology(v8);
+        const auto t6 = acousticTopology(inline6);
+        const auto tb6 = acousticTopology(boxer6);
+        check(t4.activeBanks == 1 && t4.bankActive[0] && !t4.bankActive[1] && t4.bankGain[1] == 0.0
+              && t4.sourceX[0] == 0.0 && t4.sourceX[1] == 0.0, "inline-4 single-bank topology");
+        check(tv8.activeBanks == 2 && tv8.bankGain[0] == 1.0 && tv8.bankGain[1] == 0.86
+              && tv8.bankDelaySeconds[1] == 0.00045, "V8 asymmetric bank topology");
+        check(t6.activeBanks == 2 && t6.bankGain[0] == t6.bankGain[1]
+              && t6.bankDelaySeconds[0] == t6.bankDelaySeconds[1] && tb6.activeBanks == 2
+              && tb6.bankGain[0] == tb6.bankGain[1], "inline/boxer six merged-group topology");
+    }
+    // Helpers for synthetic deterministic states and runs.
+    auto makeState = [](double rpm, double time) {
+        EngineState state;
+        state.cylinderCount = 4;
+        state.cylinderBank.fill(0);
+        state.exhaustRunnerLength = 0.34;
+        state.exhaustTailLength = 1.24;
+        state.exhaustOutletRadius = 0.0355;
+        state.omega = rpm * 2.0 * pi / 60.0;
+        state.time = time;
+        return state;
+    };
+    constexpr double dt48 = 1.0 / 48000.0;
+    auto runSynthetic = [&](Acoustics& mixer, double speakerPressure, int frames, double dt,
+                            bool flagsValid = false, std::function<void(EngineState&, int)> mutate = {}) {
+        EngineState state = makeState(4000.0, dt);
+        state.engineFlagsValid = flagsValid;
+        if (flagsValid) { state.ignitionOn = true; state.running = true; }
+        double peak = 0.0, squares = 0.0;
+        std::vector<AudioFrame> output;
+        output.reserve(static_cast<std::size_t>(frames));
+        for (int i = 0; i < frames; ++i) {
+            if (mutate) mutate(state, i);
+            for (int c = 0; c < state.cylinderCount; ++c)
+                state.exhaustRunnerPressure[static_cast<std::size_t>(c)] =
+                    speakerPressure * std::sin(2.0 * pi * 100.0 * state.time + 0.5 * c);
+            const auto result = mixer.update(state, AudioMix{true, false, false, false});
+            for (int f = 0; f < result.count; ++f) {
+                const auto frame = result.values[f];
+                peak = std::max({peak, double(std::abs(frame.left)), double(std::abs(frame.right))});
+                squares += 0.5 * (frame.left * frame.left + frame.right * frame.right);
+                output.push_back(frame);
+            }
+            state.time += dt;
+            state.angle = wrap(state.angle + state.omega * dt, cycle);
+        }
+        const double rms = output.empty() ? 0.0 : std::sqrt(squares / output.size());
+        return std::make_pair(peak, rms);
+    };
+    // P0-2 fixed-gain mastering, constant pre-limiter gain, limiter safety,
+    // legacy envelope contrast, notches and raw diagnostic.
+    {
+        AudioOptions fixed;
+        fixed.mastering = MasteringMode::fixedGain;
+        fixed.flowNoise = FlowNoiseMode::stateDriven;
+        fixed.exhaustIr = ExhaustIrMode::dry;
+        fixed.exhaustStaticGain = 0.013;
+        auto small = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, fixed);
+        auto large = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, fixed);
+        const auto low = runSynthetic(*small, 3000.0, 2400, dt48);
+        const auto high = runSynthetic(*large, 6000.0, 2400, dt48);
+        const auto dSmall = small->diagnostics();
+        const auto dLarge = large->diagnostics();
+        const double gainDb = 20.0 * std::log10(std::max(1e-12, high.second / std::max(1e-12, low.second)));
+        metric("fixed-gain amplitude step ratio dB", gainDb);
+        check(std::abs(gainDb - 6.0206) < 0.1, "fixed-gain transfer is linear before the limiter");
+        check(dSmall.minAppliedGain == dSmall.maxAppliedGain
+              && std::abs(dSmall.appliedGain - fixed.exhaustStaticGain) < 1e-15
+              && dLarge.minAppliedGain == dLarge.maxAppliedGain,
+              "fixed-gain pre-limiter gain constant");
+        check(dSmall.rawExhaustPeak * fixed.exhaustStaticGain < 0.82, "fixed-gain test below limiter knee");
+        auto legacy = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0);
+        (void)runSynthetic(*legacy, 3000.0, 2400, dt48);
+        const auto dLegacy = legacy->diagnostics();
+        check(dLegacy.minAppliedGain < dLegacy.maxAppliedGain * 0.99,
+              "legacy AGC gain envelope varies on amplitude step");
+        auto loud = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, fixed);
+        const auto loudStep = runSynthetic(*loud, 3.0e6, 2400, dt48);
+        const auto dLoud = loud->diagnostics();
+        metric("fixed-gain soft-limiter peak", loudStep.first);
+        check(std::isfinite(loudStep.first) && loudStep.first < 0.97 && loudStep.first > 0.85
+              && dLoud.minAppliedGain == dLoud.maxAppliedGain,
+              "soft limiter bounds overload without AGC recovery");
+        AudioOptions raw = fixed;
+        raw.mastering = MasteringMode::raw;
+        raw.notchHalfOrder = raw.notchFirstOrder = false;
+        auto rawMixer = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, raw);
+        AudioOptions fixedNoNotch = fixed;
+        fixedNoNotch.notchHalfOrder = fixedNoNotch.notchFirstOrder = false;
+        auto fixedNoNotchMixer = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, fixedNoNotch);
+        (void)runSynthetic(*rawMixer, 3000.0, 1200, dt48);
+        (void)runSynthetic(*fixedNoNotchMixer, 3000.0, 1200, dt48);
+        check(rawMixer->diagnostics().outputRms == fixedNoNotchMixer->diagnostics().outputRms,
+              "raw diagnostic matches fixed-gain without notches/gate");
+        AudioOptions notchOn = fixed;
+        notchOn.notchHalfOrder = notchOn.notchFirstOrder = true;
+        AudioOptions notchOff = fixed;
+        notchOff.notchHalfOrder = notchOff.notchFirstOrder = false;
+        auto notchA = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, notchOn);
+        auto notchB = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, notchOff);
+        // One-cylinder four-stroke firing at 1,200 RPM excites the 0.5 shaft
+        // order (10 Hz) removed by the half-order tracking notch.
+        auto runOneCylinder = [&](Acoustics& mixer) {
+            EngineState state = makeState(1200.0, dt48);
+            state.cylinderCount = 1;
+            double squares = 0.0;
+            int measured = 0;
+            for (int i = 0; i < 24000; ++i) {
+                state.exhaustRunnerPressure[0] = 1.0e4 * std::sin(0.5 * state.angle);
+                const auto result = mixer.update(state, AudioMix{true, false, false, false});
+                for (int f = 0; f < result.count; ++f) {
+                    if (i >= 12000) {
+                        squares += 0.5 * (result.values[f].left * result.values[f].left
+                                        + result.values[f].right * result.values[f].right);
+                        ++measured;
+                    }
+                }
+                state.time += dt48;
+                state.angle = wrap(state.angle + state.omega * dt48, cycle);
+            }
+            return std::sqrt(squares / std::max(1, measured));
+        };
+        const double notchRmsOn = runOneCylinder(*notchA);
+        const double notchRmsOff = runOneCylinder(*notchB);
+        metric("notch 0.5/1.0 order one-cylinder RMS ratio", notchRmsOn / std::max(1e-12, notchRmsOff));
+        check(notchRmsOn < notchRmsOff && notchRmsOn > 0.0, "order notches suppress low-order content");
+        // Repeat determinism and 48/96 frame contracts for the full candidate.
+        AudioOptions candidate;
+        candidate.mastering = MasteringMode::fixedGain;
+        candidate.startupGate = StartupGateMode::stateMachine;
+        candidate.propagation = PropagationMode::pathResolved;
+        candidate.flowNoise = FlowNoiseMode::stateDriven;
+        candidate.exhaustSource = ExhaustSource::outletRadiation;
+        candidate.exhaustIr = ExhaustIrMode::dry;
+        candidate.exhaustDirectivity = true;
+        candidate.outletRadiationGain = candidateOutletRadiationGain;
+        auto runCandidate = [&](int rate, double dt, int frames) {
+            std::vector<AudioFrame> framesOut;
+            Acoustics mixer(v8, rate, 1.65, 0.0, candidate);
+            EngineState state = makeState(4000.0, dt);
+            state.engineFlagsValid = true;
+            state.ignitionOn = state.running = true;
+            state.exhaustTemperature = 650.0;
+            double peak = 0.0;
+            bool finite = true;
+            for (int i = 0; i < frames; ++i) {
+                state.exhaustFlow[0] = 0.01 * std::sin(2.0 * pi * 160.0 * state.time);
+                state.exhaustFlow[1] = 0.01 * std::sin(2.0 * pi * 160.0 * state.time + 0.4);
+                state.exhaustVelocity[0] = state.exhaustVelocity[1] = 20.0;
+                state.exhaustRunnerPressure[0] = 5000.0 * std::sin(2.0 * pi * 200.0 * state.time);
+                const auto result = mixer.update(state, AudioMix{true, true, true, true});
+                for (int f = 0; f < result.count; ++f) {
+                    const auto frame = result.values[f];
+                    finite = finite && std::isfinite(frame.left) && std::isfinite(frame.right);
+                    peak = std::max({peak, double(std::abs(frame.left)), double(std::abs(frame.right))});
+                    framesOut.push_back(frame);
+                }
+                state.time += dt;
+                state.angle = wrap(state.angle + state.omega * dt, cycle);
+            }
+            check(finite && peak < 1.0 && peak >= 0.0, "candidate audio finite and bounded");
+            metric(rate == 48000 ? "candidate 48 kHz peak" : "candidate 96 kHz peak", peak);
+            return framesOut;
+        };
+        const auto frames48 = runCandidate(48000, 1.0 / 48000.0, 2400);
+        const auto repeat48 = runCandidate(48000, 1.0 / 48000.0, 2400);
+        const auto frames96 = runCandidate(96000, 1.0 / 96000.0, 4800);
+        check(!frames48.empty() && frames48.size() == repeat48.size(), "candidate repeat frame count");
+        for (std::size_t i = 0; i < frames48.size(); ++i)
+            check(frames48[i].left == repeat48[i].left && frames48[i].right == repeat48[i].right,
+                  "candidate repeat determinism");
+        check(std::abs(static_cast<long long>(frames96.size())
+                       - 2 * static_cast<long long>(frames48.size())) <= 2,
+              "candidate 48/96 frame count");
+        // Options must be configured before the first update.
+        auto configured = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, candidate);
+        (void)runSynthetic(*configured, 1000.0, 64, dt48);
+        bool configureRejected = false;
+        try { configured->configure(candidate); } catch (const std::logic_error&) { configureRejected = true; }
+        check(configureRejected, "reject configuring audio options after first update");
+    }
+    // P0-3 startup/shutdown state machine with re-arm, reset and continuity.
+    {
+        AudioOptions gate;
+        gate.mastering = MasteringMode::fixedGain;
+        gate.startupGate = StartupGateMode::stateMachine;
+        gate.flowNoise = FlowNoiseMode::stateDriven;
+        gate.exhaustIr = ExhaustIrMode::dry;
+        gate.exhaustStaticGain = 0.013;
+        auto mixerPtr = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, gate);
+        Acoustics& mixer = *mixerPtr;
+        EngineState state = makeState(250.0, dt48);
+        state.engineFlagsValid = true;
+        state.ignitionOn = true;
+        state.starterActive = true;
+        state.running = false;
+        state.fuelEnabled = false;
+        double crankingPeak = 0.0, maxGateStep = 0.0;
+        auto press = [&] {
+            for (int c = 0; c < state.cylinderCount; ++c)
+                state.exhaustRunnerPressure[static_cast<std::size_t>(c)] =
+                    1.0e5 * std::sin(20.0 * state.angle);
+        };
+        auto advance = [&](int frames, double& peak) {
+            peak = 0.0;
+            for (int i = 0; i < frames; ++i) {
+                press();
+                const double before = mixer.startupGateGain();
+                const auto result = mixer.update(state, AudioMix{true, false, false, false});
+                maxGateStep = std::max(maxGateStep, std::abs(mixer.startupGateGain() - before));
+                for (int f = 0; f < result.count; ++f)
+                    peak = std::max({peak, double(std::abs(result.values[f].left)),
+                                     double(std::abs(result.values[f].right))});
+                state.time += dt48;
+                state.angle = wrap(state.angle + state.omega * dt48, cycle);
+            }
+        };
+        double peak = 0.0;
+        advance(2400, peak);
+        crankingPeak = peak;
+        metric("state gate cranking peak", crankingPeak);
+        check(mixer.startupGateState() == StartupGateState::cranking && crankingPeak == 0.0,
+              "state gate suppresses cranking chatter");
+        state.starterActive = false;
+        state.running = true;
+        state.fuelEnabled = true;
+        state.omega = 900.0 * 2.0 * pi / 60.0;
+        advance(33600, peak);
+        const double runningPeak = peak;
+        metric("state gate running peak", runningPeak);
+        check(mixer.startupGateState() == StartupGateState::running && runningPeak > 0.01
+              && maxGateStep <= 0.01, "state gate opens after catch without discontinuities");
+        // Ignition off while still spinning: fade out and re-arm to off.
+        state.ignitionOn = false;
+        state.running = false;
+        state.fuelEnabled = false;
+        advance(2400, peak);
+        check(mixer.startupGateState() == StartupGateState::stopped && mixer.startupGateGain() < 1.0,
+              "ignition-off enters stopped and fades exhaust");
+        state.omega = 0.0;
+        advance(24000, peak);
+        double quietRms = 0.0;
+        {
+            double squares = 0.0;
+            int count = 0;
+            for (int i = 0; i < 9600; ++i) {
+                press();
+                const auto result = mixer.update(state, AudioMix{true, false, false, false});
+                const double scale = i >= 4800 ? 1.0 : 0.0;
+                for (int f = 0; f < result.count; ++f) {
+                    squares += scale * 0.5 * (result.values[f].left * result.values[f].left
+                                            + result.values[f].right * result.values[f].right);
+                    count += static_cast<int>(scale);
+                }
+                state.time += dt48;
+            }
+            quietRms = count > 0 ? std::sqrt(squares / count) : 0.0;
+        }
+        metric("state gate shutdown late RMS", quietRms);
+        check(mixer.startupGateState() == StartupGateState::off && quietRms < 0.001,
+              "shutdown settles below -60 dBFS and re-arms");
+        // Cold restart after off: cranking must be muted again, then open.
+        state.ignitionOn = true;
+        state.starterActive = true;
+        state.running = false;
+        state.fuelEnabled = false;
+        state.omega = 250.0 * 2.0 * pi / 60.0;
+        advance(1200, peak);
+        check(mixer.startupGateState() == StartupGateState::cranking && peak == 0.0,
+              "restart re-arms cranking mute");
+        state.starterActive = false;
+        state.running = true;
+        state.omega = 900.0 * 2.0 * pi / 60.0;
+        advance(33600, peak);
+        check(mixer.startupGateState() == StartupGateState::running && peak > 0.01,
+              "restart opens after catch");
+        // Stall with ignition on.
+        state.running = false;
+        state.fuelEnabled = false;
+        state.omega = 200.0 * 2.0 * pi / 60.0;
+        advance(24000, peak);
+        check(mixer.startupGateState() == StartupGateState::off && mixer.startupGateGain() == 0.0,
+              "stall re-arms the gate");
+        // Warm first state opens immediately; reset re-arms.
+        auto warmPtr = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, gate);
+        Acoustics& warm = *warmPtr;
+        EngineState warmState = makeState(900.0, dt48);
+        warmState.engineFlagsValid = true;
+        warmState.ignitionOn = true;
+        warmState.running = true;
+        for (int c = 0; c < warmState.cylinderCount; ++c)
+            warmState.exhaustRunnerPressure[static_cast<std::size_t>(c)] =
+                1.0e5 * std::sin(20.0 * warmState.angle);
+        const auto first = warm.update(warmState, AudioMix{true, false, false, false});
+        check(warm.startupGateState() == StartupGateState::running && warm.startupGateGain() == 1.0
+              && first.count > 0, "warm first state opens immediately");
+        warm.resetStartupGate();
+        check(warm.startupGateState() == StartupGateState::off && warm.startupGateGain() == 0.0,
+              "reset re-arms startup gate");
+        check(maxGateStep <= 0.01, "state gate sample-to-sample continuity");
+    }
+    // P1-1 temperature/path-resolved travel time and inline-4 ghost removal.
+    {
+        AudioOptions path;
+        path.propagation = PropagationMode::pathResolved;
+        path.mastering = MasteringMode::raw;
+        path.flowNoise = FlowNoiseMode::stateDriven;
+        path.exhaustIr = ExhaustIrMode::dry;
+        path.exhaustStaticGain = 1.0;
+        auto travelTime = [&](const EngineConfig& cfg, double temperature, double lengthScale, const AudioOptions& options) {
+            auto mixer = std::make_unique<Acoustics>(cfg, 48000, 1.65, 0.0, options);
+            EngineState state = makeState(4000.0, dt48);
+            state.exhaustRunnerLength = 0.34 * lengthScale;
+            state.exhaustTailLength = 1.24 * lengthScale;
+            state.exhaustTemperature = temperature;
+            for (int i = 0; i < 64; ++i) {
+                (void)mixer->update(state, AudioMix{true, false, false, false});
+                state.time += dt48;
+            }
+            return mixer->diagnostics();
+        };
+        const double totalLength = 0.34 + 1.24;
+        const double speed800 = std::sqrt(gammaGas * gasR * 800.0);
+        const double expected = totalLength / speed800;
+        const auto d800 = travelTime(v8, 800.0, 1.0, path);
+        const auto d400 = travelTime(v8, 400.0, 1.0, path);
+        const auto d800Long = travelTime(v8, 800.0, 2.0, path);
+        const auto legacyT = travelTime(v8, 800.0, 1.0, AudioOptions{});
+        metric("path-resolved travel time 800 K s", d800.travelTimeSeconds[0]);
+        check(std::abs(d800.travelTimeSeconds[0] - expected) / expected < 0.01,
+              "uniform-temperature travel time matches L/c(T)");
+        check(d400.travelTimeSeconds[0] > d800.travelTimeSeconds[0]
+              && std::abs(d400.travelTimeSeconds[0] / d800.travelTimeSeconds[0]
+                          - std::sqrt(800.0 / 400.0)) < 0.01,
+              "travel time tracks temperature");
+        check(std::abs(d800Long.travelTimeSeconds[0] / d800.travelTimeSeconds[0] - 2.0) < 0.01,
+              "travel time tracks path length");
+        check(std::abs(legacyT.travelTimeSeconds[0] - totalLength / 343.2) < 1e-6,
+              "legacy constant travel-time path remains available");
+        // Inline-4: single centered bank, no ghost-bank radiation; legacy stays A/B selectable.
+        AudioOptions pathInline = path;
+        auto runInline4 = [&](const AudioOptions& options) {
+            auto mixer = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, options);
+            EngineState state = makeState(4000.0, dt48);
+            state.cylinderCount = 1;
+            state.cylinderBank[0] = 0;
+            double leftSquares = 0.0, rightSquares = 0.0, diff = 0.0, peak = 0.0;
+            for (int i = 0; i < 2400; ++i) {
+                state.exhaustRunnerPressure[0] = 1.0e4 * std::sin(2.0 * pi * 200.0 * state.time);
+                const auto result = mixer->update(state, AudioMix{true, false, false, false});
+                for (int f = 0; f < result.count; ++f) {
+                    const auto frame = result.values[f];
+                    leftSquares += frame.left * frame.left;
+                    rightSquares += frame.right * frame.right;
+                    diff = std::max(diff, double(std::abs(frame.left - frame.right)));
+                    peak = std::max({peak, double(std::abs(frame.left)), double(std::abs(frame.right))});
+                }
+                state.time += dt48;
+                state.angle = wrap(state.angle + state.omega * dt48, cycle);
+            }
+            return std::tuple<double, double, double, double>{std::sqrt(leftSquares / 2400.0),
+                std::sqrt(rightSquares / 2400.0), diff, peak};
+        };
+        const auto [lPath, rPath, diffPath, peakPath] = runInline4(pathInline);
+        AudioOptions legacyInline = path;
+        legacyInline.propagation = PropagationMode::legacy;
+        const auto [lLegacy, rLegacy, diffLegacy, peakLegacy] = runInline4(legacyInline);
+        metric("inline-4 path stereo difference", diffPath);
+        metric("inline-4 legacy stereo difference", diffLegacy);
+        check(peakPath > 0.001 && std::abs(lPath - rPath) < 1e-5 * std::max(1.0, peakPath),
+              "inline-4 path-resolved single centered bank is symmetric");
+        check(diffLegacy > 1e-5 && std::abs(lLegacy - rLegacy) > 1e-6,
+              "inline-4 legacy V8-offset source remains selectable for A/B");
+        auto inlineChecker = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, pathInline);
+        EngineState ghostState = makeState(4000.0, dt48);
+        ghostState.cylinderCount = 1;
+        ghostState.cylinderBank[0] = 1;
+        double ghostPeak = 0.0;
+        for (int i = 0; i < 480; ++i) {
+            ghostState.exhaustRunnerPressure[0] = 1.0e4 * std::sin(2.0 * pi * 200.0 * ghostState.time);
+            const auto result = inlineChecker->update(ghostState, AudioMix{true, false, false, false});
+            for (int f = 0; f < result.count; ++f)
+                ghostPeak = std::max({ghostPeak, double(std::abs(result.values[f].left)),
+                                      double(std::abs(result.values[f].right))});
+            ghostState.time += dt48;
+        }
+        check(ghostPeak == 0.0 && inlineChecker->topology().activeBanks == 1,
+              "inline-4 inactive bank cannot radiate a ghost source");
+    }
+    // P1-2 outlet radiation, analytical directivity and dry modal IR.
+    {
+        const double dOn = radiationDirectivity(1.0, 0.0);
+        const double dQuarter = radiationDirectivity(0.0, 0.0);
+        const double dBack = radiationDirectivity(-1.0, 0.0);
+        const double dMach = radiationDirectivity(1.0, 0.4);
+        metric("directivity on-axis M0", dOn);
+        metric("directivity 90deg", dQuarter);
+        metric("directivity on-axis M0.4", dMach);
+        check(std::abs(dOn - 1.0) < 1e-12 && std::abs(dQuarter - 0.5) < 1e-12
+              && std::abs(dBack) < 1e-12 && std::abs(dMach - 1.0 / 0.36) < 1e-9,
+              "analytical open-pipe directivity law");
+        AudioOptions outlet;
+        outlet.mastering = MasteringMode::raw;
+        outlet.propagation = PropagationMode::pathResolved;
+        outlet.flowNoise = FlowNoiseMode::stateDriven;
+        outlet.exhaustSource = ExhaustSource::outletRadiation;
+        outlet.exhaustIr = ExhaustIrMode::dry;
+        outlet.exhaustStaticGain = 1.0;
+        outlet.exhaustJetNoiseGain = 1e-12;
+        auto runFlow = [&](Acoustics& mixer, double flowAmplitude, int frames, double dt, bool tails = false) {
+            EngineState state = makeState(4000.0, dt);
+            state.cylinderCount = 1;
+            state.cylinderBank[0] = 0;
+            state.exhaustTemperature = 600.0;
+            state.exhaustPressure = atmosphere;
+            double squares = 0.0, peak = 0.0, tailSquares = 0.0;
+            int measured = 0, tailFrames = 0;
+            for (int i = 0; i < frames; ++i) {
+                const double time = state.time;
+                const double amplitude = flowAmplitude * (tails && i >= frames / 2 ? 0.0 : 1.0);
+                state.exhaustFlow[0] = amplitude * std::sin(2.0 * pi * 137.0 * time);
+                const auto result = mixer.update(state, AudioMix{true, false, false, false});
+                for (int f = 0; f < result.count; ++f) {
+                    const auto frame = result.values[f];
+                    if (!tails || i < frames / 2) {
+                        if (i >= frames / 4) {
+                            squares += frame.left * frame.left;
+                            ++measured;
+                        }
+                    }
+                    if (tails && i >= frames / 2 + 480) {
+                        tailSquares += frame.left * frame.left;
+                        ++tailFrames;
+                    }
+                    peak = std::max({peak, double(std::abs(frame.left)), double(std::abs(frame.right))});
+                }
+                state.time += dt;
+            }
+            const double tailRms = tailFrames > 0 ? std::sqrt(tailSquares / tailFrames) : 0.0;
+            return std::tuple<double, double, double>{peak, measured > 0 ? std::sqrt(squares / measured) : 0.0,
+                                                      tailRms};
+        };
+        auto flowSmall = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, outlet);
+        auto flowLarge = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, outlet);
+        const auto [peakSmall, rmsSmall, tailSmall] = runFlow(*flowSmall, 0.005, 9600, dt48);
+        const auto [peakLarge, rmsLarge, tailLarge] = runFlow(*flowLarge, 0.010, 9600, dt48);
+        check(rmsSmall > 1e-5 && std::abs(rmsLarge / rmsSmall - 2.0) < 0.02,
+              "outlet radiation source scales linearly with volume flow acceleration");
+        metric("outlet radiation tail RMS", tailSmall);
+        check(peakLarge < 1.0, "outlet radiation source bounded");
+        // Zero flow and zero exit velocity produce no exhaust radiation or jet noise.
+        auto zeroFlow = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, outlet);
+        EngineState zeroState = makeState(4000.0, dt48);
+        zeroState.cylinderCount = 1;
+        zeroState.exhaustTemperature = 600.0;
+        double zeroPeak = 0.0;
+        for (int i = 0; i < 2400; ++i) {
+            const auto result = zeroFlow->update(zeroState, AudioMix{true, false, false, false});
+            for (int f = 0; f < result.count; ++f)
+                zeroPeak = std::max({zeroPeak, double(std::abs(result.values[f].left)),
+                                     double(std::abs(result.values[f].right))});
+            zeroState.time += dt48;
+        }
+        check(zeroPeak == 0.0, "zero outlet flow gives zero state-driven exhaust output");
+        // Dry modal IR removes the procedural modal tail while remaining deterministic.
+        AudioOptions procedural = outlet;
+        procedural.exhaustIr = ExhaustIrMode::procedural;
+        auto flowDry = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, outlet);
+        auto flowProc = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, procedural);
+        const auto [pDry, rDry, tailDry] = runFlow(*flowDry, 0.01, 12000, dt48, true);
+        const auto [pProc, rProc, tailProc] = runFlow(*flowProc, 0.01, 12000, dt48, true);
+        metric("dry IR tail RMS", tailDry);
+        metric("procedural IR tail RMS", tailProc);
+        check(tailDry < tailProc * 0.1 && pDry != pProc && rDry > 0.0 && rProc > 0.0,
+              "dry exhaust IR removes duplicate procedural modal tail");
+        // Analytical directivity test through the spatial paths (one centered bank).
+        auto directivityTest = [&](double listenerOffset, double exitVelocity) {
+            AudioOptions without = outlet;
+            without.exhaustDirectivity = false;
+            AudioOptions with = outlet;
+            with.exhaustDirectivity = true;
+            auto plain = std::make_unique<Acoustics>(inline4, 48000, 1.65, listenerOffset, without);
+            auto shaped = std::make_unique<Acoustics>(inline4, 48000, 1.65, listenerOffset, with);
+            auto run = [&](Acoustics& mixer) {
+                EngineState state = makeState(4000.0, dt48);
+                state.cylinderCount = 1;
+                state.cylinderBank[0] = 0;
+                state.exhaustTemperature = 600.0;
+                state.exhaustPressure = atmosphere;
+                state.exhaustVelocity[0] = exitVelocity;
+                double l = 0.0, r = 0.0; int n = 0;
+                for (int i = 0; i < 9600; ++i) {
+                    state.exhaustFlow[0] = 0.01 * std::sin(2.0 * pi * 137.0 * state.time);
+                    const auto result = mixer.update(state, AudioMix{true, false, false, false});
+                    for (int f = 0; f < result.count; ++f) {
+                        if (i >= 4800) {
+                            l += result.values[f].left * result.values[f].left;
+                            r += result.values[f].right * result.values[f].right;
+                            ++n;
+                        }
+                    }
+                    state.time += dt48;
+                }
+                return std::pair<double, double>{std::sqrt(l / n), std::sqrt(r / n)};
+            };
+            const auto base = run(*plain);
+            const auto dir = run(*shaped);
+            const double hot = std::sqrt(gammaGas * gasR * 600.0);
+            const double mach = exitVelocity / hot;
+            for (int ear = 0; ear < 2; ++ear) {
+                const double earX = listenerOffset + (ear == 0 ? -0.0875 : 0.0875);
+                const double dx = 1.65, dy = earX, dz = 1.18 - 0.29;
+                const double cosTheta = dx / std::sqrt(dx * dx + dy * dy + dz * dz);
+                const double expected = radiationDirectivity(cosTheta, mach);
+                const double measured = (ear == 0 ? dir.first / base.first : dir.second / base.second);
+                const double errorDb = std::abs(20.0 * std::log10(std::max(1e-9, measured / expected)));
+                metric("directivity measured/expected error dB", errorDb);
+                check(errorDb < 1.0, "pipe directivity matches analytical law within 1 dB");
+            }
+        };
+        directivityTest(0.0, 25.0);
+        directivityTest(0.8, 25.0);
+    }
+    // P1-3 state-driven flow noise, velocity exponents and load mix.
+    {
+        AudioOptions noise;
+        noise.mastering = MasteringMode::raw;
+        noise.propagation = PropagationMode::pathResolved;
+        noise.flowNoise = FlowNoiseMode::stateDriven;
+        noise.exhaustIr = ExhaustIrMode::dry;
+        noise.exhaustStaticGain = 1.0;
+        noise.exhaustJetNoiseGain = 1e-12;
+        noise.intakeNoiseGain = 1e-9;
+        // Zero flow/load: intake/turbulence and exhaust jet noise are exactly zero.
+        auto zeroIntake = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, noise);
+        EngineState zeroIntakeState = makeState(0.0, dt48);
+        zeroIntakeState.engineFlagsValid = true;
+        zeroIntakeState.ignitionOn = true;
+        zeroIntakeState.running = true;
+        zeroIntakeState.pedal = zeroIntakeState.throttle = 0.0;
+        double zeroIntakePeak = 0.0;
+        for (int i = 0; i < 2400; ++i) {
+            const auto result = zeroIntake->update(zeroIntakeState, AudioMix{false, true, false, true});
+            for (int f = 0; f < result.count; ++f)
+                zeroIntakePeak = std::max({zeroIntakePeak, double(std::abs(result.values[f].left)),
+                                           double(std::abs(result.values[f].right))});
+            zeroIntakeState.time += dt48;
+        }
+        check(zeroIntakePeak == 0.0, "zero flow/load state-driven flow noise is silent");
+        // Intake turbulence RMS scales with velocity^2 when bandwidth is saturated.
+        auto intakeRms = [&](double velocity, const AudioOptions& options) {
+            auto mixer = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, options);
+            EngineState state = makeState(4000.0, dt48);
+            state.inletVelocity[0] = state.inletVelocity[1] = velocity;
+            double squares = 0.0;
+            for (int i = 0; i < 24000; ++i) {
+                const auto result = mixer->update(state, AudioMix{false, false, false, true});
+                for (int f = 0; f < result.count; ++f) {
+                    if (i >= 12000)
+                        squares += 0.5 * (result.values[f].left * result.values[f].left
+                                        + result.values[f].right * result.values[f].right);
+                }
+                state.time += dt48;
+            }
+            return std::sqrt(squares / 12000.0);
+        };
+        const double intake300 = intakeRms(300.0, noise);
+        const double intake600 = intakeRms(600.0, noise);
+        metric("intake turbulence velocity^2 RMS ratio", intake600 / std::max(1e-30, intake300));
+        check(intake300 > 0.0 && std::abs(intake600 / intake300 - 4.0) < 0.02,
+              "intake turbulence amplitude follows velocity squared");
+        // Exhaust jet noise RMS scales with exit velocity^4 (Lighthill scaling).
+        AudioOptions jet = noise;
+        jet.exhaustJetNoiseGain = 1e-3;
+        auto jetRms = [&](double velocity) {
+            auto mixer = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, jet);
+            EngineState state = makeState(4000.0, dt48);
+            state.cylinderCount = 1;
+            state.cylinderBank[0] = 0;
+            state.exhaustTemperature = 600.0;
+            state.exhaustPressure = atmosphere;
+            state.exhaustVelocity[0] = velocity;
+            double squares = 0.0;
+            for (int i = 0; i < 24000; ++i) {
+                const auto result = mixer->update(state, AudioMix{true, false, false, false});
+                for (int f = 0; f < result.count; ++f) {
+                    if (i >= 12000)
+                        squares += 0.5 * (result.values[f].left * result.values[f].left
+                                        + result.values[f].right * result.values[f].right);
+                }
+                state.time += dt48;
+            }
+            return std::sqrt(squares / 12000.0);
+        };
+        const double jet10 = jetRms(10.0);
+        const double jet20 = jetRms(20.0);
+        metric("exhaust jet noise velocity^4 RMS ratio", jet20 / std::max(1e-30, jet10));
+        check(jet10 > 0.0 && std::abs(jet20 / jet10 - 16.0) < 0.5,
+              "exhaust jet noise amplitude follows velocity fourth power");
+        // Load-dependent intake/mechanical mix.
+        auto layerGainFor = [&](double pedal, const AudioOptions& options) {
+            auto mixer = std::make_unique<Acoustics>(inline4, 48000, 1.65, 0.0, options);
+            EngineState state = makeState(4000.0, dt48);
+            state.pedal = pedal;
+            state.throttle = pedal;
+            for (int i = 0; i < 12000; ++i) {
+                (void)mixer->update(state, AudioMix{false, true, true, false});
+                state.time += dt48;
+            }
+            return mixer->diagnostics().layerGain;
+        };
+        const auto lowLoad = layerGainFor(0.0, noise);
+        const auto highLoad = layerGainFor(1.0, noise);
+        metric("load-mix intake low load gain", lowLoad[1]);
+        metric("load-mix intake high load gain", highLoad[1]);
+        check(std::abs(lowLoad[1] - 0.35) < 0.01 && std::abs(highLoad[1] - 1.0) < 0.01
+              && lowLoad[2] < highLoad[2], "load-dependent layer mix follows pedal/throttle");
+    }
+    // P2-4 48/96 consistency for deterministic state-driven chain is covered by
+    // runCandidate above; the mechanical structural layer must also stay at
+    // the same physical gain across rates, and repeats must remain identical.
+    {
+        AudioOptions same;
+        same.mastering = MasteringMode::fixedGain;
+        same.flowNoise = FlowNoiseMode::stateDriven;
+        auto a = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, same);
+        auto b = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, same);
+        const auto ra = runSynthetic(*a, 4000.0, 1200, dt48);
+        const auto rb = runSynthetic(*b, 4000.0, 1200, dt48);
+        check(ra.first == rb.first && ra.second == rb.second, "fixed-gain repeatability");
+        auto mechanicalRms = [&](int rate) {
+            auto mixer = std::make_unique<Acoustics>(v8, rate, 1.65, 0.0, same);
+            const double dt = 1.0 / rate;
+            EngineState state = makeState(4000.0, dt);
+            state.engineFlagsValid = true;
+            state.ignitionOn = state.running = true;
+            double squares = 0.0;
+            int frames = 0;
+            const int durationFrames = rate / 20;
+            for (int i = 0; i < durationFrames; ++i) {
+                state.mechanicalForce = 400.0 * std::sin(2.0 * pi * 400.0 * state.time);
+                const auto result = mixer->update(state, AudioMix{false, false, true, false});
+                for (int f = 0; f < result.count; ++f) {
+                    squares += 0.5 * (result.values[f].left * result.values[f].left
+                                    + result.values[f].right * result.values[f].right);
+                    ++frames;
+                }
+                state.time += dt;
+            }
+            return std::sqrt(squares / std::max(1, frames));
+        };
+        const double mech48 = mechanicalRms(48000);
+        const double mech96 = mechanicalRms(96000);
+        const double ratioDb = 20.0 * std::log10(mech96 / std::max(1e-30, mech48));
+        metric("mechanical 96/48 kHz level ratio dB", ratioDb);
+        check(mech48 > 0.0 && std::abs(ratioDb) < 0.5,
+              "mechanical structural layer physical gain is rate independent");
+    }
+}
+
+void engineEventFlags(const std::filesystem::path& configDir) {
+    const auto cfg = loadConfig(configDir / "v8.json");
+    Engine engine(cfg);
+    engine.setThreadCount(2);
+    bool sawCrankFlag = false, sawSpark = false, sawFueling = false, sawBurning = false;
+    auto run = [&](double duration, Control control) {
+        const double stop = engine.state().time + duration;
+        while (engine.state().time < stop - 1e-12) {
+            engine.step(control, std::min(stop - engine.state().time, 1.0 / 30000.0));
+            const auto& state = engine.state();
+            check(state.engineFlagsValid, "engine read-only event flags valid");
+            if (state.starterActive) {
+                sawCrankFlag = true;
+                check(state.ignitionOn && !state.running, "cranking event flags consistent");
+            }
+            for (int i = 0; i < state.cylinderCount; ++i) {
+                const auto index = static_cast<std::size_t>(i);
+                sawSpark |= state.cylinderSpark[index];
+                sawFueling |= state.cylinderFueling[index];
+                sawBurning |= state.cylinderBurning[index];
+                if (state.cylinderFueling[index]) check(state.fuelEnabled, "fueling implies fuel enabled");
+            }
+        }
+    };
+    run(0.18, {0.0, 0.0, true, true, {}});
+    const bool crankObserved = sawCrankFlag;
+    run(0.30, {0.0, 0.0, true, false, {}});
+    const auto runningState = engine.state();
+    check(runningState.ignitionOn && runningState.running && !runningState.starterActive,
+          "running event flags after start");
+    check(crankObserved && sawSpark && sawFueling && sawBurning,
+          "per-cylinder spark/fueling/combustion flags observed");
+    run(0.12, {0.0, 0.0, false, false, {}});
+    const auto stoppedState = engine.state();
+    check(!stoppedState.ignitionOn && !stoppedState.running && !stoppedState.fuelEnabled
+          && !stoppedState.starterActive, "ignition-off clears running/fuel flags");
+}
+
 void replayAndGhost() {
     const auto path = std::filesystem::temp_directory_path() / "kinetra-replay-validation.tmp";
     const auto ghostPath = std::filesystem::temp_directory_path() / "kinetra-ghost-validation.tmp";
@@ -3727,6 +4496,11 @@ void engineOperations(EngineConfig cfg,bool cuda) {
         engine.refreshFields();
         balance(engine,before);
         check(engine.state().rpm()>100,"CUDA cranking");
+        check(engine.state().engineFlagsValid && engine.state().ignitionOn
+              && (engine.state().starterActive || engine.state().running),
+              "CUDA engine read-only event flags");
+        check(std::abs(engine.state().exhaustOutletRadius - 0.5 * engine.config().tailDiameter) < 1e-12,
+              "CUDA engine outlet metadata");
 #ifdef KINETRA_HAS_CUDA
         camPhasing(cfg,true);
         cudaPipe(53);
@@ -3817,6 +4591,8 @@ int main(int argc, char** argv) {
             trackTest();
             tireAudioTest();
             startupAudioGateTest();
+            audioRealismCandidates(std::filesystem::path(argv[1]).parent_path());
+            engineEventFlags(std::filesystem::path(argv[1]).parent_path());
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
             driveLayoutSelection(loadConfig(argv[1]), std::filesystem::path(argv[1]).parent_path());

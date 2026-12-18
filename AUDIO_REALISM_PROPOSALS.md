@@ -3,6 +3,10 @@
 Datum: 2026-12-18
 Underlag: read-only analys av `master` (`4378b1d`), Agent 12. Inga kildekoder, byggen eller mätningar ändrades under analysen.
 
+## Implementationsstatus (2026-12-19, Agent 13)
+
+P0-1/P0-2/P0-3/P1-1/P1-2/P1-3/P2-1 Fas A/P2-4/P3-1-grund är implementerade **bakom explicita flaggor**; nuvarande standardljud (legacy AGC/notchar/gate/runner/343.2 m/s/procedur-IR) och zero-load-motor trace är oförändrade och bit-identiska. `--audio-candidate` aktiverar hela kandidatkedjan (fixed gain, state gate, path-resolved propagation, state-driven flow noise/load mix, outlet radiation, dry modal IR, directivity). Detaljer, flaggor, kalibreringsvärden, A/B- och 48/96-mätresultat, begränsningar och kvarvarande lyssnar-/P3-1-gap finns i [AUDIO_REALISM_PHASE1.md](AUDIO_REALISM_PHASE1.md). Ny harness: `scripts/audio_regression.py`, `scripts/audio_ab_report.py`, golden `tests/audio_baseline_v1.json`/`tests/audio_baseline_candidate_v1.json`.
+
 ## Sammanfattning
 
 Nuvarande ljudkedja gör flera saker bra: 1D-CFD-nätverket ger per-cylinder avgastryck, cross-plane V8-tändföljd bevaras till utgången, inline6/boxer6-halvordningsundertryckning har regressionsskydd, och den nya procedurmässiga avgaskedjan matchar GM LS hållload-oktavband vid 4 000 RPM. Tomgångsresonansfixen är en fysikalisk rörgeometrikorrigering, inte en ljudworkaround.

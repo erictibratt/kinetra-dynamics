@@ -50,6 +50,13 @@ struct EngineState {
     double intakeFlapClosure{};
     double mechanicalForce{}, valveSeatVelocity{};
     bool limiter{};
+    // Read-only event/state observability for audio gating and diagnostics.
+    // engineFlagsValid distinguishes states produced by Engine from synthetic
+    // EngineState values constructed by tests or tools.
+    bool engineFlagsValid{};
+    bool ignitionOn{}, starterActive{}, fuelEnabled{}, running{};
+    std::array<bool, maxAcousticCylinders> cylinderSpark{}, cylinderFueling{}, cylinderBurning{};
+    double exhaustOutletRadius{0.031}; // m, metadata copied from the engine configuration
     [[nodiscard]] double rpm() const { return omega * 60 / (2 * pi); }
 };
 
