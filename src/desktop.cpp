@@ -443,6 +443,7 @@ void Application::paint() {
         p.str(rectangle(35,40,230,16),L"ENGINE TEST BENCH",muted,p.small);
         const std::wstring label=config_.banks.size()==8?L"4.2 CROSSPLANE V8":
             config_.banks.size()==6&&config_.bankAngle==0?L"3.2 INLINE-6":
+            config_.banks.size()==6&&config_.bankAngle==180?L"4.0 BOXER-6":
             config_.banks.size()==4&&config_.bankAngle==0?L"INLINE-4":
             std::to_wstring(config_.banks.size())+L"-CYLINDER ENGINE";
         p.str(rectangle(264,16,260,32),label,accent,p.label);
@@ -986,7 +987,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
                 else if(name==L"v8-single-intake") options.engine="v8-single-intake";
                 else if(name==L"inline4") options.engine="inline4";
                 else if(name==L"inline6") options.engine="inline6";
-                else throw std::invalid_argument("expected engine v8, v8-single-intake, inline4 or inline6");
+                else if(name==L"boxer6") options.engine="boxer6";
+                else throw std::invalid_argument("expected engine v8, v8-single-intake, inline4, inline6 or boxer6");
             }
             else if(option==L"--capture") options.capture=argv[++i];
             else if(option==L"--log") options.log=argv[++i];

@@ -153,7 +153,8 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     std::ofstream trace;
     if (acoustics) {
         mixer = std::make_unique<Acoustics>(rate, listener, 0, session.engine().config().intakeBranches() == 2,
-                                            inlineEvenFireLayout(session.engine().config()));
+                                            inlineEvenFireLayout(session.engine().config()),
+                                            boxerSixLayout(session.engine().config()));
         mixer->setExhaustSource(source);
         if (!irFile.empty()) mixer->loadImpulseResponse(irFile);
     }
@@ -274,7 +275,7 @@ int run(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
         if (key == "--help") {
-            std::cout << "kinetra_cli [--config FILE | --engine v8|inline6|inline4] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
+            std::cout << "kinetra_cli [--config FILE | --engine v8|inline6|boxer6|inline4] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
@@ -378,7 +379,8 @@ int run(int argc, char** argv) {
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
     if (acoustics) {
-        mixer = std::make_unique<Acoustics>(rate,listener,0,cfg.intakeBranches()==2,inlineEvenFireLayout(cfg));
+        mixer = std::make_unique<Acoustics>(rate,listener,0,cfg.intakeBranches()==2,
+                                            inlineEvenFireLayout(cfg), boxerSixLayout(cfg));
         mixer->setExhaustSource(source);
         if (!irFile.empty()) mixer->loadImpulseResponse(irFile);
     }

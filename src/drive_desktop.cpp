@@ -904,7 +904,8 @@ private:
                 output_->visual = visual;
             }
             Acoustics mixer(deviceRate, 1.65, 0, session.engine().config().intakeBranches() == 2,
-                            inlineEvenFireLayout(session.engine().config()));
+                            inlineEvenFireLayout(session.engine().config()),
+                            boxerSixLayout(session.engine().config()));
             mixer.setExhaustSource(options_.source);
             if (!options_.ir.empty()) mixer.loadImpulseResponse(options_.ir);
             const auto begin = Clock::now();
@@ -2425,10 +2426,12 @@ private:
         y += 34.0f;
         const bool inlineLabel = frame.visual.valid && std::abs(frame.visual.bankAngle) < 1e-6
             && (frame.visual.count == 6 || frame.visual.count == 4);
-        const std::string engineLabel = inlineLabel
-            ? (frame.visual.count == 6 ? "INLINE-6" : "INLINE-4")
+        const bool boxerLabel = frame.visual.valid && frame.visual.count == 6
+            && std::abs(std::abs(frame.visual.bankAngle) - 180.0) < 1e-6;
+        const std::string engineLabel = boxerLabel ? "BOXER-6"
+            : inlineLabel ? (frame.visual.count == 6 ? "INLINE-6" : "INLINE-4")
             : "V8";
-        addText(b, fontInfo_, sx + 18, y, inlineLabel ? 1.52f : 1.75f,
+        addText(b, fontInfo_, sx + 18, y, (inlineLabel || boxerLabel) ? 1.52f : 1.75f,
                 "DRIVELINE VIEW  /  14-DOF AWD " + engineLabel, accent);
         y += 34.0f;
         // Speed and gear.
@@ -3102,7 +3105,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else if (name == L"v8-single-intake") options.engine = "v8-single-intake";
                 else if (name == L"inline4") options.engine = "inline4";
                 else if (name == L"inline6") options.engine = "inline6";
-                else throw std::invalid_argument("expected engine v8, v8-single-intake, inline4 or inline6");
+                else if (name == L"boxer6") options.engine = "boxer6";
+                else throw std::invalid_argument("expected engine v8, v8-single-intake, inline4, inline6 or boxer6");
             }
             else if (option == L"--preset") options.preset = argv[++i];
             else if (option == L"--ghost") options.ghost = argv[++i];

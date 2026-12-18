@@ -46,6 +46,7 @@ configure_file(configs/v8.json configs/v8.json COPYONLY)
 configure_file(configs/v8-single-intake.json configs/v8-single-intake.json COPYONLY)
 configure_file(configs/inline4.json configs/inline4.json COPYONLY)
 configure_file(configs/inline6.json configs/inline6.json COPYONLY)
+configure_file(configs/boxer6.json configs/boxer6.json COPYONLY)
 
 if(WIN32)
   add_library(kinetra_win_audio STATIC src/win_audio.cpp)

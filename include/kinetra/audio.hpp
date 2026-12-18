@@ -76,16 +76,19 @@ struct AudioFrames {
     int count{};
 };
 
-// Inline even-fire six-cylinder engines use two logical 3-cylinder exhaust
-// groups whose pulses must combine evenly into the 3rd-order inline-six tone.
+// Inline and boxer even-fire six-cylinder engines use two logical 3-cylinder
+// exhaust groups whose pulses must combine evenly into the 3rd-order tone.
 [[nodiscard]] inline bool inlineEvenFireLayout(const EngineConfig& config) {
     return config.bankAngle == 0.0 && config.banks.size() == 6;
+}
+[[nodiscard]] inline bool boxerSixLayout(const EngineConfig& config) {
+    return config.bankAngle == 180.0 && config.banks.size() == 6;
 }
 
 class Acoustics {
 public:
     explicit Acoustics(int sampleRate = 48000, double listenerDistance = 1.65, double listenerOffset = 0,
-                       bool twinIntake = false, bool inlineEvenFire = false);
+                       bool twinIntake = false, bool inlineEvenFire = false, bool boxerSix = false);
     // Sample intervals must not exceed 1 / 30000 s.
     AudioFrames update(const EngineState& state, AudioMix layers = {});
     [[nodiscard]] int rate() const { return sampleRate_; }

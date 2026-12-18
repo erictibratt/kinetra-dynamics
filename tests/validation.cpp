@@ -135,8 +135,28 @@ void mechanics(const std::filesystem::path& file) {
           && six.banks[0] == 0 && six.banks[5] == 1 && six.intakeBranches() == 2,
           "inline-six configuration dimensions and twin exhaust groups");
     check(inlineStations && inlinePhases, "inline-six uniform cylinder row and even firing phases");
+    const auto boxer = loadConfig(file.parent_path() / "boxer6.json");
+    const auto boxerGeometry = geometry(boxer);
+    bool boxerPhases = boxerGeometry.size() == 6;
+    bool boxerOpposed = boxerGeometry.size() == 6;
+    for (std::size_t i = 0; i < boxerGeometry.size(); ++i) {
+        boxerOpposed = boxerOpposed
+            && std::abs(boxerGeometry[i].bankAngle - (i < 3 ? -0.5 * pi : 0.5 * pi)) < 1e-12;
+        if (i < boxer.firingOrder.size()) {
+            const auto& firing = boxerGeometry[static_cast<std::size_t>(boxer.firingOrder[i] - 1)];
+            boxerPhases = boxerPhases && std::abs(firing.firingAngle - cycle * static_cast<double>(i) / 6.0) < 1e-12;
+        }
+    }
+    const double boxerBankSpacing = std::abs(boxerGeometry[1].station - boxerGeometry[0].station);
+    check(boxer.firingOrder.size() == 6 && boxer.banks.size() == 6 && boxer.bankAngle == 180
+          && std::abs(boxer.displacement() - 0.003996) < 2e-5
+          && boxer.banks[0] == 0 && boxer.banks[5] == 1 && boxer.intakeBranches() == 2
+          && std::abs(boxerBankSpacing - boxer.cylinderSpacing) < 1e-12,
+          "boxer-six dimensions, opposed banks and twin exhaust groups");
+    check(boxerOpposed && boxerPhases, "boxer-six horizontal banks and even firing phases");
     metric("V8 displacement m3", cfg.displacement());
     metric("inline-six displacement m3", six.displacement());
+    metric("boxer-six displacement m3", boxer.displacement());
 }
 
 Primitive exactSod(double x) {
@@ -544,7 +564,7 @@ void balance(const Engine& engine,Gas initial) {
     check(std::abs(mass)<2e-10&&std::abs(energy)<5e-5,"pipe/valve/junction mass or energy balance");
 }
 
-double inline6HalfOrderRatio(const EngineConfig& cfg, bool inlineProfile) {
+double sixHalfOrderRatio(const EngineConfig& cfg, int profile) {
     EngineState state;
     state.cylinderCount = 6;
     state.omega = 6000.0 * 2.0 * pi / 60.0;
@@ -553,7 +573,7 @@ double inline6HalfOrderRatio(const EngineConfig& cfg, bool inlineProfile) {
     for (int i = 0; i < 6; ++i) state.cylinderBank[static_cast<std::size_t>(i)] = layout[static_cast<std::size_t>(i)].bank;
     state.exhaustRunnerLength = cfg.exhaustRunner;
     state.exhaustTailLength = cfg.tailLength;
-    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2, inlineProfile);
+    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2, profile == 1, profile == 2);
     constexpr double dt = 1.0 / 48000.0;
     constexpr int warmup = 2400, measure = 7680;
     state.time = dt;
@@ -627,12 +647,59 @@ void inline6Engine(const std::filesystem::path& file) {
           "inline-six stereo audio is present and bounded");
     check(engine.profile().firstOrder * 200 < engine.profile().steps && engine.profile().retries == 0,
           "inline-six short run has no numerical fallback");
-    const double defaultHalf = inline6HalfOrderRatio(cfg, false);
-    const double inlineHalf = inline6HalfOrderRatio(cfg, true);
+    const double defaultHalf = sixHalfOrderRatio(cfg, 0);
+    const double inlineHalf = sixHalfOrderRatio(cfg, 1);
     metric("inline-six half-order ratio V8-profile", defaultHalf);
     metric("inline-six half-order ratio inline-profile", inlineHalf);
     check(inlineHalf < 0.05 && inlineHalf < 0.25 * defaultHalf,
           "inline-six acoustic groups merge into the 3rd-order firing tone");
+}
+
+void boxer6Engine(const std::filesystem::path& file) {
+    const auto cfg = loadConfig(file);
+    Engine engine(cfg);
+    engine.setThreadCount(2);
+    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2, false, boxerSixLayout(cfg));
+    const auto initial = engine.inventory();
+    double peakAudio = 0.0, peakLeft = 0.0, peakRight = 0.0;
+    double peakFlow0 = 0.0, peakFlow1 = 0.0;
+    auto run = [&](double duration, Control input) {
+        const double stop = engine.state().time + duration;
+        while (engine.state().time < stop - 1e-12) {
+            engine.step(input, std::min(stop - engine.state().time, 1.0 / 30000.0));
+            const auto& state = engine.state();
+            peakFlow0 = std::max(peakFlow0, std::abs(state.exhaustFlow[0]));
+            peakFlow1 = std::max(peakFlow1, std::abs(state.exhaustFlow[1]));
+            const auto audio = mixer.update(state);
+            for (int i = 0; i < audio.count; ++i) {
+                const auto frame = audio.values[i];
+                check(std::isfinite(frame.left) && std::isfinite(frame.right), "boxer-six audio remains finite");
+                peakLeft = std::max(peakLeft, std::abs(double(frame.left)));
+                peakRight = std::max(peakRight, std::abs(double(frame.right)));
+                peakAudio = std::max({peakAudio, std::abs(double(frame.left)), std::abs(double(frame.right))});
+            }
+        }
+    };
+    run(0.35, {0.35, 0, true, true, {}});
+    run(0.35, {0.55, 0, true, false, {}});
+    engine.refreshFields();
+    balance(engine, initial);
+    metric("boxer-six short-run RPM", engine.state().rpm());
+    metric("boxer-six twin exhaust peak flow m3/s", std::min(peakFlow0, peakFlow1));
+    metric("boxer-six offline audio peak", peakAudio);
+    check(engine.state().rpm() > cfg.starterRpm && engine.balance().combustion > 0.0,
+          "boxer-six fires and runs on both exhaust groups");
+    check(peakFlow0 > 1e-5 && peakFlow1 > 1e-5, "boxer-six uses both logical exhaust collectors");
+    check(peakAudio > 0.005 && peakAudio < 0.98 && peakLeft > 0.0 && peakRight > 0.0,
+          "boxer-six stereo audio is present and bounded");
+    check(engine.profile().firstOrder * 200 < engine.profile().steps && engine.profile().retries == 0,
+          "boxer-six short run has no numerical fallback");
+    const double defaultHalf = sixHalfOrderRatio(cfg, 0);
+    const double boxerHalf = sixHalfOrderRatio(cfg, 2);
+    metric("boxer-six half-order ratio V8-profile", defaultHalf);
+    metric("boxer-six half-order ratio boxer-profile", boxerHalf);
+    check(boxerHalf < 0.05 && boxerHalf < 0.25 * defaultHalf,
+          "boxer-six acoustic groups merge into the 3rd-order firing tone");
 }
 
 void thermalEngine(EngineConfig cfg,bool cuda) {
@@ -2007,6 +2074,7 @@ int main(int argc, char** argv) {
             preparedStepLimit();
             preparedStepLimit(true);
             inline6Engine(std::filesystem::path(argv[1]).parent_path() / "inline6.json");
+            boxer6Engine(std::filesystem::path(argv[1]).parent_path() / "boxer6.json");
             auto cfg=loadConfig(argv[1]);
             workerParity(cfg);
             camPhasing(cfg);

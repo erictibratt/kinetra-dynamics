@@ -110,7 +110,7 @@ void Bench::run(std::stop_token stop,EngineConfig config) {
         auto engine=std::make_unique<Engine>(std::move(config));
         const auto makeMixer = [&] {
             auto mixer=std::make_unique<Acoustics>(deviceRate,1.65,0,engine->config().intakeBranches()==2,
-                                                   inlineEvenFireLayout(engine->config()));
+                                                   inlineEvenFireLayout(engine->config()), boxerSixLayout(engine->config()));
             mixer->setExhaustSource(exhaustSource_);
             if(!impulseResponse_.empty()) mixer->loadImpulseResponse(impulseResponse_);
             return mixer;
