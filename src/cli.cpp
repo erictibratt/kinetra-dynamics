@@ -180,9 +180,11 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
             audioSeconds += std::chrono::duration<double>(Clock::now() - begin).count();
             for (int i = 0; i < frames.count; ++i) {
                 auto frame = frames.values[i];
-                const auto squeal = tireAudio.sample();
-                frame.left += squeal.left;
-                frame.right += squeal.right;
+                if constexpr (tireSquealMixEnabled) {
+                    const auto squeal = tireAudio.sample();
+                    frame.left += squeal.left;
+                    frame.right += squeal.right;
+                }
                 const double peak = std::max(std::abs(frame.left), std::abs(frame.right));
                 audioPeak = std::max(audioPeak, peak);
                 if (peak >= 1) ++clips;

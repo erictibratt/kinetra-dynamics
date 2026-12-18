@@ -157,6 +157,10 @@ private:
     std::array<Butterworth4, 2> outputLowpass_{};
 };
 
+// Temporary master mix switch for the procedural tire-squeal layer. The synth
+// and its unit validation remain available while disabled for tuning.
+inline constexpr bool tireSquealMixEnabled = false;
+
 // Procedural tire-squeal layer driven by wheel slip and road speed. It is
 // renderer-independent and can be mixed with Acoustics::update output.
 class TireAudio {

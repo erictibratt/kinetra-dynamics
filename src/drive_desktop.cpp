@@ -920,9 +920,11 @@ private:
                         const auto frames = mixer.update(packet.engine);
                         for (int i = 0; i < frames.count; ++i) {
                             auto frame = frames.values[i];
-                            const auto squeal = tireAudio.sample();
-                            frame.left += squeal.left;
-                            frame.right += squeal.right;
+                            if constexpr (tireSquealMixEnabled) {
+                                const auto squeal = tireAudio.sample();
+                                frame.left += squeal.left;
+                                frame.right += squeal.right;
+                            }
                             if (audio_.size() < 16384) audio_.push(frame);
                         }
                     }
