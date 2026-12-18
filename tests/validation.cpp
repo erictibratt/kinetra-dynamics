@@ -1726,6 +1726,65 @@ void driveSession(const EngineConfig& cfg) {
     check(manual.gear() == 1 && manual.targetGear() == 1,
           "reverse request rejected while moving forward");
 
+    // Full manual transmission: the clutch pedal (input.clutch below 0.5)
+    // disengages, sequential up/downshift requests require the clutch, and
+    // releasing it allows an auto-assisted launch without an automatic shift.
+    DriveOptions fullManual;
+    fullManual.automaticClutch = false;
+    fullManual.automaticShift = false;
+    fullManual.threads = options.threads;
+    DriveSession stick(cfg, {}, {}, defaultTrackConfig(), fullManual);
+    DriverInput pedalDown; // default clutch = 0, fully pressed/disengaged
+    for (int i = 0; i < 85; ++i) stick.advance(pedalDown, 0.02);
+    check(stick.telemetry().engineRunning && stick.engineState().rpm() > 600
+          && stick.telemetry().clutch < 0.05 && std::abs(stick.vehicleState().speed()) < 1e-3,
+          "manual clutch start idles disengaged");
+    DriverInput stickLaunch;
+    stickLaunch.clutch = 1.0;
+    stickLaunch.throttle = 0.85;
+    for (int i = 0; i < 240; ++i) stick.advance(stickLaunch, 0.005);
+    const auto manualLaunch = stick.telemetry();
+    metric("full manual launch speed km/h", manualLaunch.speedKmh);
+    metric("full manual launch RPM", manualLaunch.rpm);
+    metric("full manual launch clutch", manualLaunch.clutch);
+    check(manualLaunch.gear == 1 && manualLaunch.targetGear == 1 && manualLaunch.speedKmh > 25
+          && manualLaunch.clutch > 0.85 && !manualLaunch.autoHolding,
+          "full manual launch stays in selected gear and engages clutch");
+    DriverInput deniedShift = stickLaunch;
+    deniedShift.shiftUp = true;
+    stick.advance(deniedShift, 0.005);
+    check(stick.gear() == 1 && stick.targetGear() == 1 && !stick.shifting(),
+          "manual shift without clutch pedal is rejected");
+    DriverInput clutchedShift;
+    clutchedShift.clutch = 0.0;
+    clutchedShift.shiftUp = true;
+    stick.advance(clutchedShift, 0.005);
+    check(stick.targetGear() == 2 && stick.gear() == 1 && stick.shifting(),
+          "manual upshift with clutch pedal requests next gear");
+    clutchedShift.shiftUp = false;
+    for (int i = 0; i < 30; ++i) stick.advance(clutchedShift, 0.005);
+    check(stick.gear() == 2 && !stick.shifting() && stick.telemetry().clutch < 0.05,
+          "clutched upshift engages after shift time with clutch held");
+    DriverInput manualSecond;
+    manualSecond.clutch = 1.0;
+    manualSecond.throttle = 0.85;
+    for (int i = 0; i < 120; ++i) stick.advance(manualSecond, 0.005);
+    metric("full manual second speed km/h", stick.telemetry().speedKmh);
+    check(stick.gear() == 2 && stick.targetGear() == 2 && stick.telemetry().clutch > 0.85
+          && stick.telemetry().speedKmh > manualLaunch.speedKmh,
+          "manual second gear accelerates after clutch release");
+    DriverInput clutchedDown;
+    clutchedDown.clutch = 0.0;
+    clutchedDown.brake = 0.3;
+    clutchedDown.shiftDown = true;
+    stick.advance(clutchedDown, 0.005);
+    check(stick.targetGear() == 1 && stick.shifting(),
+          "manual downshift requires clutch and passes shift timer");
+    clutchedDown.shiftDown = false;
+    for (int i = 0; i < 30; ++i) stick.advance(clutchedDown, 0.005);
+    check(stick.gear() == 1 && !stick.shifting(), "manual downshift engages after shift time");
+    check(stick.engine().profile().retries == 0, "manual clutch transmission stability");
+
     // Elevated banked 3D oval: the session places the car on the local
     // surface plane and keeps the 14-DOF state finite while driving.
     TrackConfig bankedOval = defaultTrackConfig();

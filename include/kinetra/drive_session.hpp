@@ -45,7 +45,7 @@ struct DriverInput {
     double brake{};
     double steer{};      // -1..1, positive left
     double handbrake{};
-    double clutch{};     // used when automaticClutch is false
+    double clutch{};     // 0 pressed/disengaged .. 1 released; below 0.5 disengages when automaticClutch is false
     bool shiftUp{};
     bool shiftDown{};
     bool reset{};

@@ -198,7 +198,10 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
             }
         }
     } else {
-        auto request = [&](int candidate) {
+        const double clutchPedal = std::clamp(std::isfinite(input.clutch) ? input.clutch : 0.0, 0.0, 1.0);
+        const bool clutchPedalPressed = !options_.automaticClutch && clutchPedal < 0.5;
+        auto request = [&](int candidate, bool requireClutch = false) {
+            if (requireClutch && !options_.automaticClutch && !clutchPedalPressed) return;
             if (candidate < -1 || candidate > driveline_.config().gearCount()) return;
             if (candidate == -1 && speed > 1.5) return;
             if (candidate == gear_) return;
@@ -223,10 +226,10 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
             if (speed <= 1.5) request(-1);
             reverseRequested_ = false;
         } else if (shiftUp) {
-            request(gear_ == -1 ? 1 : gear_ + 1);
+            request(gear_ == -1 ? 1 : gear_ + 1, true);
         } else if (shiftDown) {
-            if (gear_ == 1 && speed <= 1.5 && throttleDemand_ < 0.05) request(-1);
-            else request(gear_ - 1);
+            if (gear_ == 1 && speed <= 1.5 && throttleDemand_ < 0.05) request(-1, true);
+            else request(gear_ - 1, true);
         } else if (options_.automaticShift && gear_ >= 1 && !revMatchCut_ && revMatchBlipTimer_ <= 0.0) {
             const double predicted = predictedEngineRpm(speed, gear_);
             const bool locked = speed > 2.0 && clutch_ > 0.99 && drivelineOutput_.locked
@@ -279,13 +282,8 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
 
     double desired = 0;
     bool declutching = false;
-    if (shiftTimer_ > 0 || gear_ == 0) {
-        desired = 0;
-    } else if (!options_.automaticClutch) {
-        desired = std::clamp(std::isfinite(input.clutch) ? input.clutch : 0.0, 0.0, 1.0);
-    } else if (starting_ || rpm < 250) {
-        desired = 0;
-    } else {
+    const double clutchPedal = std::clamp(std::isfinite(input.clutch) ? input.clutch : 0.0, 0.0, 1.0);
+    auto assistClutch = [&]() -> double {
         const double predicted = predictedEngineRpm(speed, gear_);
         const bool coasting = throttleDemand_ < 0.05;
         const bool braking = input.brake > 0.03 || input.handbrake > 0.03;
@@ -294,14 +292,22 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
         // release, keeping the engine out of the 600-800 RPM rough idle band.
         const double disengageRpm = idle * (braking ? 1.8 : 1.15);
         declutching = coasting && gear_ >= 1 && predicted < disengageRpm;
-        if (declutching) {
-            desired = 0.0;
-        } else if (speed < 1.5 || predicted < idle * 1.1) {
-            desired = std::clamp(engineThrottleCommand_ * 1.4, 0.0, 1.0);
-            if (input.brake > 0.15) desired = 0.0;
-        } else {
-            desired = 1.0;
+        if (declutching) return 0.0;
+        if (speed < 1.5 || predicted < idle * 1.1) {
+            double result = std::clamp(engineThrottleCommand_ * 1.4, 0.0, 1.0);
+            if (input.brake > 0.15) result = 0.0;
+            return result;
         }
+        return 1.0;
+    };
+    if (shiftTimer_ > 0 || gear_ == 0) {
+        desired = 0;
+    } else if (!options_.automaticClutch && clutchPedal < 0.5) {
+        desired = 0;
+    } else if (starting_ || rpm < 250) {
+        desired = 0;
+    } else {
+        desired = assistClutch();
     }
     if (rpm < idle * 0.75 && !starting_)
         desired = std::min(desired, std::clamp((rpm - idle * 0.45) / (idle * 0.3), 0.0, 1.0));

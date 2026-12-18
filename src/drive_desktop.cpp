@@ -797,6 +797,7 @@ struct Options {
     unsigned threads{};
     bool autopilot{};
     bool cuda{};
+    bool manual{true}; // interactive drive uses manual sequential gearbox + Shift clutch; autopilot is automatic
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
     ExhaustSource source{ExhaustSource::runner};
 };
@@ -804,6 +805,7 @@ struct Options {
 struct SharedInput {
     std::mutex mutex;
     double throttle{}, brake{}, steer{}, handbrake{};
+    double clutch{1.0}; // 0 pressed/disengaged .. 1 released
     bool shiftUp{}, shiftDown{}, reset{}, reverse{};
 };
 
@@ -891,6 +893,9 @@ private:
             const bool useGhost = !options_.ghost.empty();
             if (useGhost && std::filesystem::exists(options_.ghost)) ghost = loadLapGhost(options_.ghost);
             DriveOptions driveOptions;
+            const bool manualTransmission = options_.manual && !options_.autopilot;
+            driveOptions.automaticClutch = !manualTransmission;
+            driveOptions.automaticShift = !manualTransmission;
             driveOptions.threads = options_.threads;
             driveOptions.cuda = options_.cuda;
             driveOptions.seededBestLap = ghost.lapTime;
@@ -962,6 +967,7 @@ private:
                     input.brake = input_->brake;
                     input.steer = input_->steer;
                     input.handbrake = input_->handbrake;
+                    input.clutch = input_->clutch;
                     input.shiftUp = input_->shiftUp;
                     input.shiftDown = input_->shiftDown;
                     input.reset = input_->reset;
@@ -2528,9 +2534,9 @@ private:
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
         y += 10.0f;
         addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S THROTTLE / BRAKE  A/D STEER", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "E/Q SHIFT  SPACE HANDBRAKE  R REV", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "1-4 CAMERA  F1 ENGINE  ESC QUIT", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "R REVERSE  BKSP RESET  3+DRAG ZOOM", muted);
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "SHIFT CLUTCH  E/Q SHIFT UP/DOWN", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "SPACE HANDBRAKE  R REV  BKSP RESET", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "1-4 CAMERA  F1 ENGINE  ESC QUIT", muted);
         // Bottom status.
         const float bottom = height - 88.0f;
         addText(b, fontInfo_, sx + 18, bottom, hudSmall,
@@ -2893,11 +2899,16 @@ private:
             cycleEngine();
             return;
         }
-        keys_[static_cast<std::size_t>(key)] = true;
+        if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) {
+            keys_[VK_SHIFT] = keys_[VK_LSHIFT] = keys_[VK_RSHIFT] = true;
+        } else {
+            keys_[static_cast<std::size_t>(key)] = true;
+        }
         if (first) {
+            syncInput(); // update the clutch level before dispatching a simultaneous shift pulse
             std::lock_guard lock(input_->mutex);
-            if (key == 'E' || key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) input_->shiftUp = true;
-            if (key == 'Q' || key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL) input_->shiftDown = true;
+            if (key == 'E') input_->shiftUp = true;
+            if (key == 'Q') input_->shiftDown = true;
             if (key == 'R') input_->reverse = true;
             if (key == VK_BACK) input_->reset = true;
             if (key == 'V') camera_.mode = (camera_.mode + 1) % 4;
@@ -2907,7 +2918,11 @@ private:
         syncInput();
     }
     void keyUp(int key) {
-        if (key >= 0 && key < static_cast<int>(keys_.size())) keys_[static_cast<std::size_t>(key)] = false;
+        if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) {
+            keys_[VK_SHIFT] = keys_[VK_LSHIFT] = keys_[VK_RSHIFT] = false;
+        } else if (key >= 0 && key < static_cast<int>(keys_.size())) {
+            keys_[static_cast<std::size_t>(key)] = false;
+        }
         syncInput();
     }
     bool keyPressed(std::initializer_list<int> codes) const {
@@ -2940,6 +2955,7 @@ private:
         gamepad_.steer = -lx; // XInput positive X is right; Kinetra steer is positive left.
         gamepad_.throttle = std::max(rt, std::max(0.0f, ly));
         gamepad_.brake = std::max(lt, std::max(0.0f, -ly));
+        gamepad_.clutch = (state.Gamepad.wButtons & 0x0100) != 0; // LB
         if (state.Gamepad.wButtons & 0x4000) gamepad_.handbrake = 1.0; // A
         const bool up = (state.Gamepad.wButtons & 0x2000) != 0; // X
         const bool down = (state.Gamepad.wButtons & 0x1000) != 0; // B
@@ -2966,11 +2982,13 @@ private:
         const double keyThrottle = keyPressed({'W', VK_UP}) ? 1.0 : 0.0;
         const double keyBrake = keyPressed({'S', VK_DOWN}) ? 1.0 : 0.0;
         const double keyHandbrake = keyPressed({VK_SPACE}) ? 1.0 : 0.0;
+        const bool clutchHeld = keyPressed({VK_SHIFT, VK_LSHIFT, VK_RSHIFT}) || gamepad_.clutch;
         std::lock_guard lock(input_->mutex);
         input_->throttle = std::max(keyThrottle, static_cast<double>(gamepad_.throttle));
         input_->brake = std::max(keyBrake, static_cast<double>(gamepad_.brake));
         input_->steer = std::clamp(keyboardSteer_ + static_cast<double>(gamepad_.steer), -1.0, 1.0);
         input_->handbrake = std::max(keyHandbrake, static_cast<double>(gamepad_.handbrake));
+        input_->clutch = clutchHeld ? 0.0 : 1.0;
     }
 
     void tick() {
@@ -3113,6 +3131,7 @@ private:
         out << std::setprecision(9)
             << "scenario=drive3d autopilot=" << (options_.autopilot ? 1 : 0)
             << "\nengine_preset=" << engineChoiceId_
+            << "\ntransmission=" << ((options_.manual && !options_.autopilot) ? "manual" : "automatic")
             << "\nbackend=opengl\nthreads=" << options_.threads
             << "\nsimulated_s=" << frame_.telemetry.time
             << "\nspeed_kmh=" << frame_.telemetry.speedKmh
@@ -3222,7 +3241,7 @@ private:
     bool engineButtonPressed_{};
     int lastMouseX_{}, lastMouseY_{};
     std::string error_;
-    struct PadState { float throttle{}, brake{}, steer{}, handbrake{}; } gamepad_;
+    struct PadState { float throttle{}, brake{}, steer{}, handbrake{}; bool clutch{}; } gamepad_;
     bool gamepadUp_{}, gamepadDown_{}, gamepadReset_{}, gamepadReverse_{}, xinputLoaded_{};
     HMODULE xinputModule_{};
     XInputGetStateFn xinputGetState_{};
@@ -3240,6 +3259,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             const std::wstring option = argv[i];
             if (option == L"--autopilot") { options.autopilot = true; continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
+            if (option == L"--manual") { options.manual = true; continue; }
+            if (option == L"--automatic") { options.manual = false; continue; }
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
