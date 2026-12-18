@@ -77,14 +77,16 @@
       "name": "Optimization audit",
       "task": "Read-only audit of performance, architecture, tests and documentation optimization opportunities",
       "mode": "read-only",
-      "status": "active"
+      "status": "done",
+      "notes": "Report: OPTIMIZATION_AUDIT.md"
     },
     {
       "id": 12,
       "name": "Acoustic realism proposals",
       "task": "Read-only road map for physically grounded engine/exhaust/vehicle audio realism improvements",
       "mode": "read-only",
-      "status": "active"
+      "status": "done",
+      "notes": "Report: AUDIO_REALISM_PROPOSALS.md"
     }
   ]
 }

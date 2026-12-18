@@ -1,10 +1,10 @@
 # Agentstatus
 
-Uppdaterad: 2026-12-18 20:37
+Uppdaterad: 2026-12-18 20:46
 
-Master: `4378b1d` Integrate keyboard driving research and input ergonomics
+Master: `c1d0b60` Add lightweight agent status overview and generator script
 
-12 agenter: 8 klara/integrerade, 4 aktiva, 0 ovriga
+12 agenter: 10 klara/integrerade, 2 aktiva, 0 ovriga
 
 | # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
 |---:|---|---|---|---|---|---|---|
@@ -16,9 +16,9 @@ Master: `4378b1d` Integrate keyboard driving research and input ergonomics
 | 6 | High-end graphics pass | HDR post-processing, ACES, SSAO, bloom, cascaded shadows, PBR/clearcoat polish and quality presets | Klar - integrerad | agent6/graphics | ccf2c99 Add HDR post-processing, two-cascade shadows and PBR material polish to 3D drive renderer | graphics |  |
 | 7 | Keyboard driving UX | Research keyboard driving in other games; input-only steering/pedal/shift ergonomics without new assistance | Klar - integrerad | agent7/driver-experience | 0c8d97b Add keyboard driving research and input-only ergonomics | driver-experience |  |
 | 8 | Limiter-aware upshift schedule | Cap automatic/DCT upshifts below each engine limiter; fix inline4 never upshifting | Klar - integrerad | agent8/shift-schedule | 572db8b Relax upshift limiter margin to preserve sport shift points | shift-schedule |  |
-| 9 | Sport shift calibration | Data-driven realistic automatic/DCT sport shift points and downshift behavior per engine | Aktiv - vantar pa commit | agent9/sport-shift-calibration | 371ede5 Integrate HDR post-processing, cascaded shadows and PBR material polish | sport-shift-calibration |  |
+| 9 | Sport shift calibration | Data-driven realistic automatic/DCT sport shift points and downshift behavior per engine | Aktiv - ej integrerad | agent9/sport-shift-calibration | 371ede5 Integrate HDR post-processing, cascaded shadows and PBR material polish | sport-shift-calibration | 17 andrade filer |
 | 10 | Driveline selector AWD/RWD/FWD | Selectable AWD/RWD/FWD driveline via HUD selector/F4 and CLI --driveline | Aktiv - ej integrerad | agent10/driveline-selector | 371ede5 Integrate HDR post-processing, cascaded shadows and PBR material polish | driveline-selector | 11 andrade filer |
-| 11 | Optimization audit | Read-only audit of performance, architecture, tests and documentation optimization opportunities | Aktiv - read-only | - | - | - |  |
-| 12 | Acoustic realism proposals | Read-only road map for physically grounded engine/exhaust/vehicle audio realism improvements | Aktiv - read-only | - | - | - |  |
+| 11 | Optimization audit | Read-only audit of performance, architecture, tests and documentation optimization opportunities | Klar - read-only | - | - | - | Report: OPTIMIZATION_AUDIT.md |
+| 12 | Acoustic realism proposals | Read-only road map for physically grounded engine/exhaust/vehicle audio realism improvements | Klar - read-only | - | - | - | Report: AUDIO_REALISM_PROPOSALS.md |
 
 Genereras med `./scripts/agent_status.ps1 -WriteMarkdown`; manifestet finns i `agents-status.json`.
