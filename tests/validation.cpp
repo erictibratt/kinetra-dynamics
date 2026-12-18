@@ -3,6 +3,7 @@
 #include "kinetra/audio_probe.hpp"
 #include "kinetra/driveline.hpp"
 #include "kinetra/drive_session.hpp"
+#include "kinetra/dyno_curve.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/pipe.hpp"
 #include "kinetra/replay.hpp"
@@ -15,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <iomanip>
@@ -74,6 +76,209 @@ void dynoHold() {
     metric("dyno equilibrium speed error (RPM)", state.rpm() - target);
     check(std::abs(state.rpm() - target) < 1 && std::abs(control.brake - equilibrium) < 0.2,
           "dyno hold failed the passive crank equilibrium");
+}
+
+void dynoCurve(const std::filesystem::path& file) {
+    // Metric horsepower (PS / hk) = 735.49875 W exactly; mechanical hp is not used.
+    const double hkPerKw = kilowattsToMetricHorsepower(1.0);
+    check(std::abs(wattsPerMetricHorsepower - 735.49875) < 1e-12
+          && std::abs(hkPerKw - 1000.0 / 735.49875) < 1e-12
+          && std::abs(kilowattsToMetricHorsepower(100.0) - 135.96216173039045) < 1e-9
+          && std::abs(metricHorsepowerToKilowatts(kilowattsToMetricHorsepower(73.5)) - 73.5) < 1e-12,
+          "metric horsepower conversion");
+
+    // P = T * omega in SI, converted only for presentation.
+    DynoCurvePoint synthetic;
+    synthetic.rpm = 4000.0;
+    synthetic.torqueNm = 300.0;
+    synthetic.powerW = synthetic.torqueNm * synthetic.rpm * 2.0 * pi / 60.0;
+    check(std::abs(synthetic.powerKw() - 125.66370614359172) < 1e-9
+          && std::abs(synthetic.powerHk() - kilowattsToMetricHorsepower(synthetic.powerKw())) < 1e-12
+          && std::abs(synthetic.powerW - synthetic.torqueNm * (synthetic.rpm * 2.0 * pi / 60.0)) < 1e-9,
+          "dyno point power torque RPM consistency");
+    DynoCurve markerCurve;
+    check(markerCurve.maxTorquePoint() == nullptr && markerCurve.maxPowerPoint() == nullptr,
+          "empty dyno curve has no maxima");
+    for (const auto& source : {std::pair{3000.0, 300.0}, std::pair{4000.0, 330.0}, std::pair{5200.0, 280.0}}) {
+        DynoCurvePoint point;
+        point.rpm = source.first;
+        point.torqueNm = source.second;
+        point.powerW = point.torqueNm * point.rpm * 2.0 * pi / 60.0;
+        markerCurve.points.push_back(point);
+    }
+    check(markerCurve.maxTorquePoint() && markerCurve.maxTorquePoint()->rpm == 4000.0
+          && markerCurve.maxPowerPoint() && markerCurve.maxPowerPoint()->rpm == 5200.0,
+          "dyno curve maximum markers");
+
+    // CycleAverage removes combustion pulses over a full 720-degree cycle and
+    // derives power from the same cycle-averaged torque and speed.
+    {
+        constexpr double rpm = 4000.0;
+        const double omega = rpm * 2.0 * pi / 60.0;
+        constexpr int samplesPerCycle = 720;
+        const double dt = cycle / omega / samplesPerCycle;
+        CycleAverage average;
+        CycleAverage::Result result;
+        EngineState state;
+        state.omega = omega;
+        state.angle = 0.0;
+        int completed = 0;
+        double lastTorque = 0.0, lastPower = 0.0, lastDuration = 0.0;
+        for (int i = 0; i < samplesPerCycle * 3; ++i) {
+            state.angle = wrap(state.angle + omega * dt, cycle);
+            state.time += dt;
+            state.shaftTorque = 100.0 + 200.0 * std::sin(state.angle) * std::sin(state.angle);
+            if (average.update(state, dt, result)) {
+                ++completed;
+                lastTorque = result.torqueNm;
+                lastPower = result.powerW;
+                lastDuration = result.duration;
+                check(std::abs(result.rpm - rpm) < 0.5
+                      && std::abs(result.torqueNm - 200.0) < 1.0
+                      && std::abs(result.powerW - result.torqueNm * omega) < 1e-6,
+                      "cycle average torque, speed and power consistency");
+            }
+        }
+        check(completed >= 2 && std::abs(lastPower - lastTorque * omega) < 1e-6
+              && std::abs(lastDuration - cycle / omega) < 1e-3,
+              "cycle average completed cycles");
+        // Resetting mid-cycle must not emit a partial-cycle average.
+        average.reset();
+        const int beforeReset = completed;
+        for (int i = 0; i < samplesPerCycle / 2; ++i) {
+            state.angle = wrap(state.angle + omega * dt, cycle);
+            state.shaftTorque = 300.0;
+            if (average.update(state, dt, result)) ++completed;
+        }
+        average.reset();
+        for (int i = 0; i < samplesPerCycle / 2 + 10; ++i) {
+            state.angle = wrap(state.angle + omega * dt, cycle);
+            state.shaftTorque = 300.0;
+            if (average.update(state, dt, result)) ++completed;
+        }
+        check(completed == beforeReset, "cycle average rejects partial cycles after reset");
+    }
+
+    // Cache serialization, fingerprint validation, engine-id filtering and corruption rejection.
+    {
+        const auto v8 = loadConfig(file);
+        const auto inline4 = loadConfig(file.parent_path() / "inline4.json");
+        auto makeCurve = [](std::string id, std::string label, const EngineConfig& config) {
+            DynoCurve curve;
+            curve.engineId = std::move(id);
+            curve.engineLabel = std::move(label);
+            curve.configFingerprint = dynoConfigFingerprint(config);
+            curve.idleRpm = config.idleRpm;
+            curve.limitRpm = config.limitRpm;
+            for (double rpm : {1500.0, 3000.0, 4500.0}) {
+                DynoCurvePoint point;
+                point.rpm = rpm;
+                point.torqueNm = 300.0 - rpm * 0.01;
+                point.powerW = point.torqueNm * rpm * 2.0 * pi / 60.0;
+                curve.points.push_back(point);
+            }
+            curve.progress = 1.0;
+            curve.complete = true;
+            return curve;
+        };
+        const auto v8Curve = makeCurve("v8", "V8", v8);
+        const auto fourCurve = makeCurve("inline4", "INLINE-4", inline4);
+        const std::string cache = dynoCurveCacheCsv({v8Curve, fourCurve});
+        DynoCurve parsed;
+        check(parseDynoCurveCache(cache, "v8", v8, parsed) && parsed.complete && parsed.points.size() == 3
+              && std::abs(parsed.points[1].torqueNm - 270.0) < 1e-6
+              && std::abs(parsed.points[1].powerW - parsed.points[1].torqueNm * 3000.0 * 2.0 * pi / 60.0) < 1e-5
+              && parsed.configFingerprint == dynoConfigFingerprint(v8),
+              "dyno cache round-trip and engine filtering");
+        check(parseDynoCurveCache(cache, "inline4", inline4, parsed) && parsed.points.size() == 3,
+              "dyno cache second engine lookup");
+        auto modified = v8;
+        modified.limitRpm += 100.0;
+        check(!parseDynoCurveCache(cache, "v8", modified, parsed), "dyno cache rejects changed engine config");
+        check(!parseDynoCurveCache(cache, "unknown", v8, parsed), "dyno cache rejects unknown engine id");
+        const auto rowStart = cache.find("\nv8,V8,");
+        const auto rowEnd = rowStart == std::string::npos ? std::string::npos : cache.find('\n', rowStart + 1);
+        check(rowStart != std::string::npos && rowEnd != std::string::npos, "dyno cache fixture layout");
+        std::string row = cache.substr(rowStart + 1, rowEnd - rowStart - 1);
+        const auto lastComma = row.rfind(',');
+        check(lastComma != std::string::npos, "dyno cache power field");
+        std::string tamperedRow = row.substr(0, lastComma + 1) + "999.0";
+        const std::string tamperedPower = cache.substr(0, rowStart + 1) + tamperedRow + cache.substr(rowEnd);
+        check(!parseDynoCurveCache(tamperedPower, "v8", v8, parsed), "dyno cache rejects inconsistent power");
+        const auto rpmField = row.find(",1500,");
+        check(rpmField != std::string::npos, "dyno cache RPM fixture");
+        std::string swappedRow = row;
+        swappedRow.replace(rpmField + 1, 4, "9999");
+        const std::string swappedOrder = cache.substr(0, rowStart + 1) + swappedRow + cache.substr(rowEnd);
+        check(!parseDynoCurveCache(swappedOrder, "v8", v8, parsed), "dyno cache rejects non-monotonic RPM");
+        metric("dyno cache metric PS per kW", hkPerKw);
+    }
+
+    // Options validation and a short real sweep on the inline-four preset.
+    {
+        const auto four = loadConfig(file.parent_path() / "inline4.json");
+        auto rejects = [&](DynoCurveOptions options) {
+            try { (void)computeDynoCurve(four, "inline4", "INLINE-4", options); }
+            catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        DynoCurveOptions badThreads;
+        badThreads.threads = 0;
+        DynoCurveOptions badBin;
+        badBin.rpmBinWidth = 0.0;
+        DynoCurveOptions badStop;
+        badStop.stopRpm = four.idleRpm - 10.0;
+        check(rejects(badThreads) && rejects(badBin) && rejects(badStop), "dyno curve option validation");
+
+        std::atomic<bool> cancelled{true};
+        DynoCurveOptions cancelOptions;
+        cancelOptions.threads = 1;
+        cancelOptions.stopRpm = 2400.0;
+        const auto cancelledCurve = computeDynoCurve(four, "inline4", "INLINE-4", cancelOptions, &cancelled);
+        check(!cancelledCurve.complete && cancelledCurve.cancelled && cancelledCurve.points.empty(),
+              "dyno curve cancellation");
+
+        DynoCurveOptions options;
+        options.threads = 4;
+        options.stopRpm = 2400.0;
+        int progressCalls = 0;
+        bool finalCompleteProgress = false;
+        const auto partial = computeDynoCurve(four, "inline4", "INLINE-4", options, nullptr,
+            [&](const DynoCurveProgress& progress) {
+                ++progressCalls;
+                if (progress.complete) finalCompleteProgress = true;
+                for (const auto& point : progress.points)
+                    check(std::isfinite(point.rpm) && point.rpm > 0.0 && std::isfinite(point.torqueNm)
+                          && std::abs(point.powerW - point.torqueNm * point.rpm * 2.0 * pi / 60.0)
+                                 <= 1e-9 * std::max(1.0, point.powerW),
+                          "dyno progress point consistency");
+            });
+        check(partial.complete && !partial.cancelled && !partial.points.empty()
+              && partial.configFingerprint == dynoConfigFingerprint(four)
+              && partial.idleRpm == four.idleRpm && partial.limitRpm == four.limitRpm
+              && progressCalls >= 1 && finalCompleteProgress
+              && partial.progress == 1.0,
+              "inline-four dyno sweep completion and progress");
+        double previousRpm = 0.0;
+        for (const auto& point : partial.points) {
+            check(std::isfinite(point.rpm) && point.rpm > previousRpm && point.rpm <= 2500.0
+                  && std::isfinite(point.torqueNm) && point.torqueNm > 50.0 && point.torqueNm < 350.0
+                  && std::abs(point.powerW - point.torqueNm * point.rpm * 2.0 * pi / 60.0)
+                     <= 1e-9 * std::max(1.0, point.powerW),
+                  "inline-four dyno point physical consistency");
+            previousRpm = point.rpm;
+        }
+        const auto* maxTorque = partial.maxTorquePoint();
+        const auto* maxPower = partial.maxPowerPoint();
+        check(maxTorque && maxPower && maxTorque->torqueNm > 180.0 && maxTorque->torqueNm < 260.0
+              && maxPower->powerKw() > 20.0 && maxPower->powerKw() < 70.0
+              && std::abs(maxPower->powerHk() - kilowattsToMetricHorsepower(maxPower->powerKw())) < 1e-9,
+              "inline-four dyno partial sweep magnitudes");
+        metric("inline4 partial dyno points", static_cast<double>(partial.points.size()));
+        metric("inline4 partial dyno peak torque Nm", maxTorque ? maxTorque->torqueNm : 0.0);
+        metric("inline4 partial dyno peak power kW", maxPower ? maxPower->powerKw() : 0.0);
+        metric("inline4 partial dyno progress callbacks", static_cast<double>(progressCalls));
+    }
 }
 
 void mechanics(const std::filesystem::path& file) {
@@ -2184,6 +2389,7 @@ int main(int argc, char** argv) {
         } else {
             mechanics(argv[1]);
             dynoHold();
+            dynoCurve(argv[1]);
             playbackLatencyProbe();
             sod();
             acoustics();

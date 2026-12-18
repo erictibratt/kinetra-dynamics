@@ -142,7 +142,7 @@ Gas restriction(Primitive a, Primitive b, double throat, double lineArea,
 
 class Engine::Dispatch {
 public:
-    Dispatch(std::vector<Pipe>& pipes,unsigned count) : pipes_(pipes), groups_(count) {
+    Dispatch(std::vector<Pipe>& pipes,unsigned count,std::uintptr_t requestedAffinity=0) : pipes_(pipes), groups_(count) {
         std::vector<std::size_t> order(pipes.size());
         std::iota(order.begin(),order.end(),std::size_t{});
         std::sort(order.begin(),order.end(),[&](auto a,auto b){return pipes[a].size()>pipes[b].size();});
@@ -155,13 +155,14 @@ public:
             work[group]+=pipes[pipe].size()+8;
         }
 #ifdef _WIN32
-        affinity_ = cpuTopology().performanceMask;
+        affinity_ = requestedAffinity ? requestedAffinity : cpuTopology().performanceMask;
         if (affinity_) {
             const auto previous = SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(affinity_));
             if (previous) previousAffinity_ = static_cast<std::uintptr_t>(previous);
         }
 #else
         (void)count;
+        (void)requestedAffinity;
 #endif
         try {
             for(unsigned i=1;i<count;++i) workers_.emplace_back([this,i]{
@@ -364,10 +365,10 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
 
 Engine::~Engine() = default;
 
-void Engine::setThreadCount(unsigned count) {
+void Engine::setThreadCount(unsigned count, std::uintptr_t affinityMask) {
     if(count==0||count>12) throw std::invalid_argument("CFD worker count must be between 1 and 12");
     dispatch_.reset();
-    if(count>1) dispatch_=std::make_unique<Dispatch>(pipes_,std::min(count,static_cast<unsigned>(pipes_.size())));
+    if(count>1) dispatch_=std::make_unique<Dispatch>(pipes_,std::min(count,static_cast<unsigned>(pipes_.size())),affinityMask);
 }
 
 unsigned defaultWorkerCount() {

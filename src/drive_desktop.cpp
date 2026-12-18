@@ -1,5 +1,6 @@
 #include "kinetra/config.hpp"
 #include "kinetra/drive_session.hpp"
+#include "kinetra/dyno_curve.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/replay.hpp"
 #include "win_audio.hpp"
@@ -14,6 +15,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <unordered_map>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -831,6 +834,116 @@ std::string fixed(double value, int decimals = 0) {
     return out.str();
 }
 
+void addDisc(Builder& b, float cx, float cy, float radius, Color c, int segments = 16) {
+    const V3 n{0, 0, 1};
+    for (int i = 0; i < segments; ++i) {
+        const float a0 = 6.283185307f * static_cast<float>(i) / static_cast<float>(segments);
+        const float a1 = 6.283185307f * static_cast<float>(i + 1) / static_cast<float>(segments);
+        b.vertex({cx + std::cos(a0) * radius, cy + std::sin(a0) * radius, 0}, n, c);
+        b.vertex({cx + std::cos(a1) * radius, cy + std::sin(a1) * radius, 0}, n, c);
+        b.vertex({cx, cy, 0}, n, c);
+    }
+}
+
+void addDiamond(Builder& b, float cx, float cy, float radius, Color c) {
+    const V3 n{0, 0, 1};
+    const V3 top{cx, cy - radius, 0}, right{cx + radius, cy, 0};
+    const V3 bottom{cx, cy + radius, 0}, left{cx - radius, cy, 0};
+    b.vertex(top, n, c); b.vertex(right, n, c); b.vertex(bottom, n, c);
+    b.vertex(top, n, c); b.vertex(bottom, n, c); b.vertex(left, n, c);
+}
+
+void addDashedLine(Builder& b, float x0, float y0, float x1, float y1, float thickness,
+                   float dash, float gap, Color c) {
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float length = std::sqrt(dx * dx + dy * dy);
+    if (length < 1e-4f || dash <= 0.0f) return;
+    const float ux = dx / length, uy = dy / length;
+    for (float t = 0.0f; t < length; t += dash + gap) {
+        const float end = std::min(length, t + dash);
+        addLine(b, x0 + ux * t, y0 + uy * t, x0 + ux * end, y0 + uy * end, thickness, c);
+    }
+}
+
+void addPolyline(Builder& b, const std::vector<std::pair<float, float>>& points,
+                 float thickness, Color color) {
+    if (points.empty()) return;
+    if (points.size() == 1) {
+        addDisc(b, points.front().first, points.front().second, thickness * 0.7f, color, 12);
+        return;
+    }
+    for (std::size_t i = 0; i + 1 < points.size(); ++i)
+        addLine(b, points[i].first, points[i].second, points[i + 1].first, points[i + 1].second, thickness, color);
+    if (thickness >= 1.5f) {
+        for (const auto& point : points)
+            addDisc(b, point.first, point.second, thickness * 0.5f, color, 8);
+    }
+}
+
+double niceAxisMaximum(double peak) {
+    if (!(peak > 1e-9) || !std::isfinite(peak)) return 1.0;
+    const double target = peak * 1.06;
+    const double rawStep = target / 4.0;
+    const double exponent = std::floor(std::log10(rawStep));
+    const double base = std::pow(10.0, exponent);
+    const double fraction = rawStep / base;
+    static constexpr double nice[] = {1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.5, 8.0, 10.0};
+    double chosen = 10.0;
+    for (double candidate : nice) {
+        if (fraction <= candidate + 1e-9) { chosen = candidate; break; }
+    }
+    return chosen * base * 4.0;
+}
+
+struct DynoCurveStat {
+    bool valid{};
+    double torqueNm{}, torqueRpm{}, powerW{}, powerRpm{};
+};
+
+struct EngineOperatingState {
+    bool cycleValid{};
+    double cycleRpm{}, cycleTorqueNm{}, cyclePowerW{};
+    double cycleTime{};
+    double instantaneousRpm{}, instantaneousTorqueNm{}, instantaneousPowerW{};
+};
+
+struct DynoView {
+    std::string key;
+    std::string engineId;
+    std::string engineLabel;
+    double idleRpm{850.0}, limitRpm{8250.0};
+    std::vector<DynoCurvePoint> points;
+    double progress{};
+    bool complete{};
+    bool computing{};
+    bool valid{};
+    bool error{};
+};
+
+struct DynoSharedState {
+    std::string key;
+    DynoCurve curve;
+    bool computing{};
+    bool complete{};
+    bool cached{};
+    std::string error;
+};
+
+DynoCurveStat dynoStatsFromPoints(const std::vector<DynoCurvePoint>& points) {
+    DynoCurveStat stats;
+    for (const auto& point : points) {
+        if (!stats.valid) {
+            stats.valid = true;
+            stats.torqueNm = point.torqueNm; stats.torqueRpm = point.rpm;
+            stats.powerW = point.powerW; stats.powerRpm = point.rpm;
+        } else {
+            if (point.torqueNm > stats.torqueNm) { stats.torqueNm = point.torqueNm; stats.torqueRpm = point.rpm; }
+            if (point.powerW > stats.powerW) { stats.powerW = point.powerW; stats.powerRpm = point.rpm; }
+        }
+    }
+    return stats;
+}
+
 // ---------------------------------------------------------------------------
 // Worker session, audio and snapshot publication
 // ---------------------------------------------------------------------------
@@ -865,6 +978,10 @@ constexpr float gearboxButtonX = 18.0f;
 constexpr float gearboxButtonY = 136.0f;
 constexpr float gearboxButtonWidth = 282.0f;
 constexpr float gearboxButtonHeight = 46.0f;
+constexpr float dynoButtonX = 18.0f;
+constexpr float dynoButtonY = 192.0f;
+constexpr float dynoButtonWidth = 282.0f;
+constexpr float dynoButtonHeight = 46.0f;
 
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
@@ -873,6 +990,8 @@ struct Options {
     unsigned threads{};
     bool autopilot{};
     bool cuda{};
+    bool hideDyno{};
+    unsigned dynoThreads{}; // 0 = automatic background worker count
     GearboxType gearbox{GearboxType::dct};
     bool gearboxExplicit{};
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
@@ -894,6 +1013,7 @@ struct SharedOutput {
     EngineState engine;
     WheelDrivelineOutput driveline;
     VisualEngineInfo visual;
+    EngineOperatingState operating;
     int gear{1};
     double totalRatio{};
     double throughput{};
@@ -1023,6 +1143,9 @@ private:
             const double simulatedStart = session.time();
             constexpr double lead = 0.12;
             auto lastPublish = begin;
+            CycleAverage cycleAverage;
+            EngineOperatingState operating;
+            double previousStateTime{};
             std::jthread audioThread([&](std::stop_token audioStop) {
                 try {
                     TireAudio tireAudio(deviceRate);
@@ -1077,6 +1200,24 @@ private:
                         stateRing_.push({state,
                                          tireSquealExcitation(vehicle.slipRatio, vehicle.slipAngle, vehicle.speed()),
                                          vehicle.speed()});
+                        const double stateDt = state.time - previousStateTime;
+                        previousStateTime = state.time;
+                        if (!(stateDt > 0.0) || stateDt > 0.05 || state.rpm() < 30.0) {
+                            cycleAverage.reset();
+                            operating.cycleValid = false;
+                        } else {
+                            CycleAverage::Result result;
+                            if (cycleAverage.update(state, stateDt, result)) {
+                                operating.cycleValid = true;
+                                operating.cycleRpm = result.rpm;
+                                operating.cycleTorqueNm = result.torqueNm;
+                                operating.cyclePowerW = result.powerW;
+                                operating.cycleTime = state.time;
+                            }
+                        }
+                        operating.instantaneousRpm = state.rpm();
+                        operating.instantaneousTorqueNm = state.shaftTorque;
+                        operating.instantaneousPowerW = state.shaftTorque * state.omega;
                     });
                     if (useGhost && ghostRecorder.observe(session))
                         saveLapGhost(ghostRecorder.best(), options_.ghost);
@@ -1090,6 +1231,7 @@ private:
                     output_->vehicle = session.vehicleState();
                     output_->projection = session.projection();
                     output_->engine = session.engineState();
+                    output_->operating = operating;
                     output_->driveline = session.drivelineWheels();
                     output_->gear = session.gear();
                     output_->totalRatio = session.driveline().config().totalRatio(session.gear());
@@ -1130,6 +1272,7 @@ struct FrameState {
     EngineState engine;
     WheelDrivelineOutput driveline;
     VisualEngineInfo visual;
+    EngineOperatingState operating;
     Track::Surface surface;
     int gear{1};
     double totalRatio{};
@@ -1261,6 +1404,8 @@ public:
         lastMarkCarValid_ = false;
     }
     void setEngineChoiceLabel(std::string label) { engineChoiceLabel_ = std::move(label); }
+    void setDynoView(const DynoView& view) { dynoView_ = view; }
+    void setDynoVisible(bool visible) { dynoVisible_ = visible; }
     void setGearboxChoice(GearboxType type) {
         gearboxType_ = type;
         gearboxChoiceLabel_ = std::string(gearboxLabel(type));
@@ -2648,6 +2793,286 @@ private:
         (void)carTransparent;
     }
 
+    void drawDynoChart(const FrameState& frame, Builder& b) {
+        const float width = static_cast<float>(width_);
+        const float height = static_cast<float>(height_);
+        constexpr float sidebarWidth = 342.0f;
+        const float sx = width - sidebarWidth;
+        const bool minimapDrawn = sx > 230.0f && height > 190.0f && !minimap_.empty();
+        const float panelX = minimapDrawn ? 230.0f : 18.0f;
+        const float panelRight = sx - 16.0f;
+        const float panelW = panelRight - panelX;
+        if (panelW < 320.0f || height < 480.0f) return;
+        const float panelH = std::clamp(height * 0.36f, 236.0f, 360.0f);
+        const float panelY = height - panelH - 16.0f;
+        const Color panel{0.028f, 0.040f, 0.054f, 0.90f};
+        const Color edge = rgba(0.22f, 0.31f, 0.38f, 0.9f);
+        const Color white{0.91f, 0.95f, 0.98f, 1.0f};
+        const Color muted{0.58f, 0.66f, 0.73f, 1.0f};
+        const Color accent{0.34f, 0.88f, 0.80f, 1.0f};
+        const Color amber{0.97f, 0.67f, 0.36f, 1.0f};
+        const Color torqueColor{1.0f, 0.63f, 0.22f, 1.0f};
+        const Color powerColor{0.30f, 0.82f, 1.0f, 1.0f};
+        const Color gridColor = rgba(0.34f, 0.44f, 0.52f, 0.32f);
+        const Color axisColor = rgba(0.42f, 0.53f, 0.62f, 0.68f);
+        const Color plotBack = rgba(0.012f, 0.020f, 0.028f, 0.78f);
+        addRect(b, panelX, panelY, panelW, panelH, panel);
+        addRect(b, panelX, panelY, panelW, 1.0f, edge);
+
+        const DynoView& view = dynoView_;
+        constexpr float pad = 14.0f;
+        const float headerX = panelX + pad;
+        const float headerRight = panelX + panelW - pad;
+        const float row1Y = panelY + 9.0f;
+        addText(b, fontInfo_, headerX, row1Y, 1.55f, "DYNO  FULL-LOAD", white);
+        if (!view.engineLabel.empty()) {
+            const float titleCursor = headerX + textWidth(fontInfo_, "DYNO  FULL-LOAD", 1.55f) + 10.0f;
+            addText(b, fontInfo_, titleCursor, row1Y + 1.0f, 1.45f, "/ " + view.engineLabel, accent);
+        }
+        std::string status;
+        Color statusColor = muted;
+        if (view.error) { status = "CURVE UNAVAILABLE"; statusColor = amber; }
+        else if (view.computing) { status = "COMPUTING " + fixed(view.progress * 100.0, 0) + "%"; statusColor = amber; }
+        else if (view.complete) { status = "CURVE READY"; statusColor = accent; }
+        else if (view.valid) { status = "QUEUED"; }
+        else status = "--";
+        constexpr float statusScale = 1.25f;
+        addText(b, fontInfo_, headerRight - textWidth(fontInfo_, status, statusScale), row1Y + 2.0f,
+                statusScale, status, statusColor);
+
+        const bool compact = panelW < 660.0f;
+        const float row2Y = panelY + 28.0f;
+        float lx = headerX;
+        constexpr float legendScale = 1.18f;
+        addRect(b, lx, row2Y + 5.0f, 16.0f, 2.5f, torqueColor);
+        lx += 21.0f;
+        addText(b, fontInfo_, lx, row2Y, legendScale, "TORQUE Nm", muted);
+        lx += textWidth(fontInfo_, "TORQUE Nm", legendScale) + 13.0f;
+        addRect(b, lx, row2Y + 5.0f, 16.0f, 2.5f, powerColor);
+        lx += 21.0f;
+        addText(b, fontInfo_, lx, row2Y, legendScale, "POWER kW / hk (PS)", muted);
+        lx += textWidth(fontInfo_, "POWER kW / hk (PS)", legendScale) + 13.0f;
+        addDisc(b, lx + 5.0f, row2Y + 6.0f, 4.3f, white, 12);
+        lx += 14.0f;
+        addText(b, fontInfo_, lx, row2Y, legendScale, "CURRENT", muted);
+
+        bool currentValid = false;
+        double curRpm = 0.0, curTorqueNm = 0.0, curPowerW = 0.0;
+        if (frame.ready) {
+            const auto& op = frame.operating;
+            const double cycleAge = frame.engine.time - op.cycleTime;
+            if (op.cycleValid && cycleAge >= 0.0 && cycleAge < 0.6) {
+                currentValid = true;
+                curRpm = op.cycleRpm;
+                curTorqueNm = op.cycleTorqueNm;
+                curPowerW = op.cyclePowerW;
+            } else if (op.instantaneousRpm > 1.0) {
+                currentValid = true;
+                curRpm = op.instantaneousRpm;
+                curTorqueNm = op.instantaneousTorqueNm;
+                curPowerW = op.instantaneousPowerW;
+            }
+        }
+        const double curPowerKw = curPowerW / 1000.0;
+        const std::string currentText = currentValid
+            ? "NOW  " + fixed(curRpm) + " RPM   TQ " + fixed(curTorqueNm, 0) + " Nm   PWR "
+              + fixed(curPowerKw, 0) + " kW / " + fixed(kilowattsToMetricHorsepower(curPowerKw), 0) + " hk"
+            : std::string("NOW  --");
+        constexpr float readoutScale = 1.2f;
+        if (!compact) {
+            addText(b, fontInfo_, headerRight - textWidth(fontInfo_, currentText, readoutScale),
+                    row2Y + 1.0f, readoutScale, currentText, currentValid ? white : muted);
+        } else {
+            addText(b, fontInfo_, headerX, row2Y + 16.0f, readoutScale, currentText, currentValid ? white : muted);
+        }
+
+        const float plotTop = panelY + (compact ? 62.0f : 48.0f);
+        const float plotBottom = panelY + panelH - 30.0f;
+        const float plotLeft = panelX + 54.0f;
+        const float plotRight = panelX + panelW - 86.0f;
+        const float plotW = plotRight - plotLeft;
+        const float plotH = plotBottom - plotTop;
+        if (plotW < 80.0f || plotH < 40.0f) return;
+        addRect(b, plotLeft, plotTop, plotW, plotH, plotBack);
+
+        const double limitRpm = view.limitRpm > 100.0 ? view.limitRpm : 8250.0;
+        const double axisMaxRpm = std::ceil(limitRpm / 1000.0) * 1000.0;
+        double peakTorque = 0.0, peakPower = 0.0;
+        for (const auto& point : view.points) {
+            peakTorque = std::max(peakTorque, point.torqueNm);
+            peakPower = std::max(peakPower, point.powerW);
+        }
+        if (currentValid) {
+            peakTorque = std::max(peakTorque, curTorqueNm);
+            peakPower = std::max(peakPower, curPowerW);
+        }
+        if (!(peakTorque > 1.0)) peakTorque = 100.0;
+        if (!(peakPower > 1.0)) peakPower = 10000.0;
+        const double torqueMax = niceAxisMaximum(peakTorque);
+        const double powerMax = niceAxisMaximum(peakPower / 1000.0) * 1000.0;
+        auto xForRpm = [&](double rpm) {
+            return plotLeft + static_cast<float>(std::clamp(rpm / axisMaxRpm, 0.0, 1.0)) * plotW;
+        };
+        auto yForTorque = [&](double torque) {
+            return plotBottom - static_cast<float>(std::clamp(torque / torqueMax, 0.0, 1.0)) * plotH;
+        };
+        auto yForPower = [&](double power) {
+            return plotBottom - static_cast<float>(std::clamp(power / powerMax, 0.0, 1.0)) * plotH;
+        };
+
+        constexpr int horizontalDivisions = 4;
+        for (int i = 0; i <= horizontalDivisions; ++i) {
+            const float fraction = static_cast<float>(i) / static_cast<float>(horizontalDivisions);
+            const float y = plotBottom - fraction * plotH;
+            addRect(b, plotLeft, y - 0.5f, plotW, 1.0f, i == 0 ? axisColor : gridColor);
+            const std::string torqueLabel = fixed(torqueMax * fraction, 0);
+            addText(b, fontInfo_, plotLeft - 8.0f - textWidth(fontInfo_, torqueLabel, 1.12f),
+                    y - 5.5f, 1.12f, torqueLabel, muted);
+            const double kw = powerMax * static_cast<double>(fraction) / 1000.0;
+            const std::string powerLabel = fixed(kw, 0) + " / " + fixed(kilowattsToMetricHorsepower(kw), 0);
+            addText(b, fontInfo_, plotRight + 10.0f, y - 5.5f, 1.12f, powerLabel, white);
+        }
+        const int rpmTickStep = plotW < 420.0f ? 2000 : 1000;
+        for (int rpm = 0; rpm <= static_cast<int>(axisMaxRpm + 0.5); rpm += rpmTickStep) {
+            const float x = plotLeft + static_cast<float>(static_cast<double>(rpm) / axisMaxRpm) * plotW;
+            addRect(b, x - 0.5f, plotTop, 1.0f, plotH, gridColor);
+            const std::string label = std::to_string(rpm);
+            const float labelW = textWidth(fontInfo_, label, 1.1f);
+            const bool lastTick = rpm + rpmTickStep > static_cast<int>(axisMaxRpm + 0.5);
+            const float labelX = lastTick ? x - labelW : x - labelW * 0.5f;
+            addText(b, fontInfo_, labelX, plotBottom + 6.0f, 1.1f, label, muted);
+        }
+        addText(b, fontInfo_, plotLeft - 8.0f - textWidth(fontInfo_, "Nm", 1.1f), plotBottom + 6.0f,
+                1.1f, "Nm", muted);
+        addText(b, fontInfo_, plotRight + 15.0f, plotBottom + 6.0f, 1.1f, "kW / hk", muted);
+        const std::string rpmTitle = "ENGINE RPM";
+        addText(b, fontInfo_, plotLeft + (plotW - textWidth(fontInfo_, rpmTitle, 1.05f)) * 0.5f,
+                plotBottom + 17.0f, 1.05f, rpmTitle, muted);
+
+        // Limiter line and curves.
+        if (limitRpm < axisMaxRpm - 1.0) {
+            const float limitX = plotLeft + static_cast<float>(limitRpm / axisMaxRpm) * plotW;
+            addDashedLine(b, limitX, plotTop, limitX, plotBottom, 1.1f, 4.0f, 3.0f,
+                          rgba(1.0f, 0.32f, 0.25f, 0.38f));
+        }
+        if (currentValid) {
+            const float needleX = xForRpm(curRpm);
+            addDashedLine(b, needleX, plotTop, needleX, plotBottom, 1.2f, 4.0f, 3.0f,
+                          rgba(0.92f, 0.97f, 1.0f, 0.55f));
+        }
+        std::vector<std::pair<float, float>> torqueLine, powerLine;
+        torqueLine.reserve(view.points.size());
+        powerLine.reserve(view.points.size());
+        for (const auto& point : view.points) {
+            torqueLine.emplace_back(xForRpm(point.rpm), yForTorque(point.torqueNm));
+            powerLine.emplace_back(xForRpm(point.rpm), yForPower(point.powerW));
+        }
+        addPolyline(b, torqueLine, 2.6f, torqueColor);
+        addPolyline(b, powerLine, 2.6f, powerColor);
+
+        const DynoCurvePoint* maxTorque = nullptr;
+        const DynoCurvePoint* maxPower = nullptr;
+        for (const auto& point : view.points) {
+            if (!maxTorque || point.torqueNm > maxTorque->torqueNm) maxTorque = &point;
+            if (!maxPower || point.powerW > maxPower->powerW) maxPower = &point;
+        }
+        std::vector<std::array<float, 4>> placedLabels;
+        auto drawPlotLabel = [&](float anchorX, float anchorY, Color color, const std::string& text,
+                                 bool preferBelow) {
+            constexpr float scale = 1.12f;
+            constexpr float padBox = 4.0f;
+            const float textW = textWidth(fontInfo_, text, scale);
+            const float textH = scale * 11.0f;
+            struct Candidate { float x, y; };
+            const float aboveY = anchorY - textH - 9.0f;
+            const float belowY = anchorY + 9.0f;
+            const float minX = plotLeft + padBox + 3.0f;
+            const float maxX = plotRight - textW - padBox - 3.0f;
+            const float centerX = std::clamp(anchorX - textW * 0.25f, minX, std::max(minX, maxX));
+            const Candidate candidates[] = {
+                {centerX, preferBelow ? belowY : aboveY},
+                {centerX, preferBelow ? aboveY : belowY},
+                {minX, aboveY}, {std::max(minX, maxX), aboveY},
+                {minX, belowY}, {std::max(minX, maxX), belowY},
+                {std::clamp(anchorX + 11.0f, minX, std::max(minX, maxX)), anchorY - textH * 0.5f},
+                {std::clamp(anchorX - textW - 11.0f, minX, std::max(minX, maxX)), anchorY - textH * 0.5f},
+            };
+            auto inside = [&](float x, float y) {
+                return x - padBox >= plotLeft + 2.0f && x + textW + padBox <= plotRight - 2.0f
+                    && y - padBox >= plotTop + 2.0f && y + textH + padBox <= plotBottom - 2.0f;
+            };
+            auto overlaps = [&](float x, float y) {
+                const float bx = x - padBox, by = y - padBox, bw = textW + 2.0f * padBox, bh = textH + 2.0f * padBox;
+                for (const auto& other : placedLabels)
+                    if (!(bx + bw < other[0] || other[0] + other[2] < bx
+                          || by + bh < other[1] || other[1] + other[3] < by)) return true;
+                return false;
+            };
+            float chosenX = centerX, chosenY = preferBelow ? belowY : aboveY;
+            bool found = false;
+            for (const auto& candidate : candidates) {
+                if (inside(candidate.x, candidate.y) && !overlaps(candidate.x, candidate.y)) {
+                    chosenX = candidate.x; chosenY = candidate.y; found = true; break;
+                }
+            }
+            if (!found) {
+                for (const auto& candidate : candidates) {
+                    if (inside(candidate.x, candidate.y)) {
+                        chosenX = candidate.x; chosenY = candidate.y; found = true; break;
+                    }
+                }
+            }
+            if (!found) {
+                chosenX = std::clamp(chosenX, plotLeft + padBox, std::max(plotLeft + padBox, plotRight - textW - padBox));
+                chosenY = std::clamp(chosenY, plotTop + padBox, std::max(plotTop + padBox, plotBottom - textH - padBox));
+            }
+            placedLabels.push_back({chosenX - padBox, chosenY - padBox, textW + 2.0f * padBox, textH + 2.0f * padBox});
+            addRect(b, chosenX - padBox, chosenY - padBox, textW + 2.0f * padBox, textH + 2.0f * padBox,
+                    rgba(0.016f, 0.026f, 0.036f, 0.82f));
+            addRect(b, chosenX - padBox, chosenY - padBox, 2.0f, textH + 2.0f * padBox, color);
+            addText(b, fontInfo_, chosenX, chosenY, scale, text, color);
+        };
+        if (maxTorque) {
+            const float mx = xForRpm(maxTorque->rpm), my = yForTorque(maxTorque->torqueNm);
+            addDashedLine(b, mx, my, mx, plotBottom, 1.0f, 3.0f, 3.0f, withAlpha(torqueColor, 0.38f));
+            addDiamond(b, mx, my, 6.8f, rgba(0.02f, 0.03f, 0.04f, 0.92f));
+            addDiamond(b, mx, my, 4.9f, torqueColor);
+            drawPlotLabel(mx, my, torqueColor,
+                          "MAX TQ " + fixed(maxTorque->torqueNm, 0) + " Nm @ " + fixed(maxTorque->rpm, 0) + " RPM",
+                          my < plotTop + plotH * 0.35f);
+        }
+        if (maxPower) {
+            const float px = xForRpm(maxPower->rpm), py = yForPower(maxPower->powerW);
+            addDashedLine(b, px, py, px, plotBottom, 1.0f, 3.0f, 3.0f, withAlpha(powerColor, 0.38f));
+            addDiamond(b, px, py, 6.8f, rgba(0.02f, 0.03f, 0.04f, 0.92f));
+            addDiamond(b, px, py, 4.9f, powerColor);
+            drawPlotLabel(px, py, powerColor,
+                          "MAX PWR " + fixed(maxPower->powerKw(), 0) + " kW / "
+                              + fixed(maxPower->powerHk(), 0) + " hk @ " + fixed(maxPower->rpm, 0) + " RPM",
+                          py < plotTop + plotH * 0.35f);
+        }
+        if (currentValid) {
+            const float cx = xForRpm(curRpm);
+            const float torqueY = yForTorque(curTorqueNm);
+            const float powerY = yForPower(curPowerW);
+            addDisc(b, cx, torqueY, 7.0f, rgba(0.02f, 0.03f, 0.04f, 0.92f), 18);
+            addDisc(b, cx, torqueY, 4.4f, white, 16);
+            addDisc(b, cx, powerY, 7.0f, rgba(0.02f, 0.03f, 0.04f, 0.92f), 18);
+            addDisc(b, cx, powerY, 4.4f, white, 16);
+        }
+        if (view.points.empty()) {
+            const std::string message = view.error ? "CURVE UNAVAILABLE"
+                : view.computing ? "COMPUTING FULL-LOAD CURVE..." : "NO CURVE DATA";
+            const float scale = 1.35f;
+            addText(b, fontInfo_, plotLeft + (plotW - textWidth(fontInfo_, message, scale)) * 0.5f,
+                    plotTop + plotH * 0.5f - 8.0f, scale, message, view.computing ? amber : muted);
+        }
+        if (view.computing) {
+            addRect(b, panelX, panelY + panelH - 3.0f, panelW * static_cast<float>(std::clamp(view.progress, 0.0, 1.0)),
+                    3.0f, amber);
+        }
+    }
+
     void drawHud(const FrameState& frame, const CameraSettings& camera, Builder& b) {
         const float width = static_cast<float>(width_);
         const float height = static_cast<float>(height_);
@@ -2680,6 +3105,16 @@ private:
         const std::string gearboxHint = "CLICK / F2";
         addText(b, fontInfo_, gearboxButtonX + gearboxButtonWidth - 10.0f - textWidth(fontInfo_, gearboxHint, 1.25f),
                 gearboxButtonY + 25.0f, 1.25f, gearboxHint, muted);
+        // Clickable dyno chart visibility toggle beneath the gearbox selector.
+        addRect(b, dynoButtonX, dynoButtonY, dynoButtonWidth, dynoButtonHeight, panel);
+        addRect(b, dynoButtonX, dynoButtonY, dynoButtonWidth, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+        addText(b, fontInfo_, dynoButtonX + 12.0f, dynoButtonY + 7.0f, 1.25f, "DYNO CHART", muted);
+        addText(b, fontInfo_, dynoButtonX + 12.0f, dynoButtonY + 23.0f, 1.75f,
+                dynoVisible_ ? "ON" : "OFF", dynoVisible_ ? accent : amber);
+        const std::string dynoHint = "CLICK / G";
+        addText(b, fontInfo_, dynoButtonX + dynoButtonWidth - 10.0f - textWidth(fontInfo_, dynoHint, 1.25f),
+                dynoButtonY + 25.0f, 1.25f, dynoHint, muted);
+        if (dynoVisible_) drawDynoChart(frame, b);
         // Tachometer / shift-light strip over the main viewport.
         if (sx > 560.0f) {
             const float stripW = 420.0f;
@@ -2828,8 +3263,8 @@ private:
         line("DRIVE F/R", fixed(frontDrive, 0) + " / " + fixed(rearDrive, 0) + " NM", white);
         static const char* cameras[] = {"CHASE", "FRONT", "ORBIT", "ENGINE"};
         line("CAMERA", cameras[std::clamp(camera.mode, 0, 3)], white);
-        // Controls guide.
-        y = std::max(y + 2.0f, height - 236.0f);
+        // Controls guide, anchored above the fixed bottom status block.
+        y = std::min(std::max(y + 2.0f, height - 236.0f), height - 182.0f);
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
         y += 10.0f;
         addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S GAS/BRAKE  A/D STEER  1-4 CAM", muted); y += 19.0f;
@@ -2840,7 +3275,7 @@ private:
         else if (gearboxType_ == GearboxType::automatic) shiftGuide = "AUTO SHIFT";
         addText(b, fontInfo_, sx + 18, y, hudSmall, shiftGuide, muted); y += 19.0f;
         addText(b, fontInfo_, sx + 18, y, hudSmall, "SPACE HANDBRAKE  R REV  BKSP RESET", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "F1 ENGINE  F2 GEARBOX  ESC QUIT", muted);
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "G DYNO  F1 ENGINE  F2 GEARBOX", muted);
         // Bottom status.
         const float bottom = height - 88.0f;
         addText(b, fontInfo_, sx + 18, bottom, hudSmall,
@@ -2854,7 +3289,8 @@ private:
         else
             addText(b, fontInfo_, sx + 18, bottom + 38.0f, hudSmall, "AUDIO DEVICE UNAVAILABLE", muted);
         addText(b, fontInfo_, sx + 18, bottom + 57.0f, hudSmall,
-                "OPENGL 3D  " + fixed(static_cast<double>(width_), 0) + "X" + fixed(static_cast<double>(height_), 0), muted);
+                "OPENGL 3D  " + fixed(static_cast<double>(width_), 0) + "X" + fixed(static_cast<double>(height_), 0)
+                + "  ESC QUIT", muted);
         if (!frame.error.empty())
             addText(b, fontInfo_, sx + 18, height - 110.0f, hudSmall, frame.error, amber);
     }
@@ -2892,6 +3328,8 @@ private:
     std::string engineChoiceLabel_{"V8"};
     GearboxType gearboxType_{GearboxType::dct};
     std::string gearboxChoiceLabel_{"DCT"};
+    DynoView dynoView_;
+    bool dynoVisible_{true};
     bool vsync_{};
     std::array<double, 4> visualWheelAngle_{};
     bool cameraInitialized_{};
@@ -2911,13 +3349,61 @@ private:
 // ---------------------------------------------------------------------------
 // Win32 application
 // ---------------------------------------------------------------------------
+// Background dyno-curve jobs stay off the performance cores used by the physics
+// dispatch when the host exposes a hybrid topology with efficiency cores.
+std::uintptr_t efficiencyCoreAffinityMask() {
+#ifdef _WIN32
+    DWORD length = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
+    if (length == 0) return 0;
+    std::vector<unsigned char> buffer(length);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &length)) return 0;
+    const auto entryAt = [&](DWORD offset) {
+        return reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+    };
+    unsigned highest = 0;
+    bool any = false;
+    for (DWORD offset = 0; offset < length;) {
+        const auto* entry = entryAt(offset);
+        if (entry->Relationship == RelationProcessorCore) {
+            if (!any || entry->Processor.EfficiencyClass > highest) {
+                highest = entry->Processor.EfficiencyClass;
+                any = true;
+            }
+        }
+        offset += entry->Size;
+    }
+    if (!any) return 0;
+    DWORD_PTR process = 0, system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system)) process = ~DWORD_PTR(0);
+    std::uintptr_t mask = 0;
+    for (DWORD offset = 0; offset < length;) {
+        const auto* entry = entryAt(offset);
+        if (entry->Relationship == RelationProcessorCore && entry->Processor.EfficiencyClass < highest
+            && entry->Processor.GroupCount > 0 && entry->Processor.GroupMask[0].Group == 0) {
+            mask |= static_cast<std::uintptr_t>(entry->Processor.GroupMask[0].Mask)
+                  & static_cast<std::uintptr_t>(process);
+        }
+        offset += entry->Size;
+    }
+    return mask;
+#else
+    return 0;
+#endif
+}
+
 class DriveApplication {
 public:
     explicit DriveApplication(Options options) : options_(std::move(options)) {
         camera_.mode = options_.camera;
     }
+    ~DriveApplication() {
+        stopDynoWorker();
+    }
 
     int run(HINSTANCE instance, int show) {
+        dynoVisible_ = !options_.hideDyno;
         windowClass_.cbSize = sizeof(windowClass_);
         windowClass_.hInstance = instance;
         windowClass_.lpfnWndProc = windowProc;
@@ -2994,6 +3480,7 @@ public:
         UpdateWindow(window_);
         layout();
         if (!renderer_) throw std::runtime_error(error_.empty() ? "OpenGL renderer unavailable" : error_);
+        if (dynoVisible_) beginDynoForCurrentEngine();
         timeBeginPeriod(1);
         lastTick_ = Clock::now();
         auto nextFrame = lastTick_;
@@ -3058,6 +3545,7 @@ public:
             keyboardSteer_ = 0.0;
             engineButtonPressed_ = false;
             gearboxButtonPressed_ = false;
+            dynoButtonPressed_ = false;
             syncInput();
             return 0;
         case WM_LBUTTONDOWN: {
@@ -3074,8 +3562,13 @@ public:
                     gearboxButtonPressed_ = true;
                     return 0;
                 }
+                if (mx >= static_cast<int>(dynoButtonX) && mx <= static_cast<int>(dynoButtonX + dynoButtonWidth)
+                    && my >= static_cast<int>(dynoButtonY) && my <= static_cast<int>(dynoButtonY + dynoButtonHeight)) {
+                    dynoButtonPressed_ = true;
+                    return 0;
+                }
             }
-            engineButtonPressed_ = gearboxButtonPressed_ = false;
+            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = false;
             dragging_ = true;
             lastMouseX_ = mx;
             lastMouseY_ = my;
@@ -3083,19 +3576,25 @@ public:
             return 0;
         }
         case WM_LBUTTONUP: {
-            if (engineButtonPressed_ || gearboxButtonPressed_) {
+            if (engineButtonPressed_ || gearboxButtonPressed_ || dynoButtonPressed_) {
                 const bool enginePressed = engineButtonPressed_;
-                engineButtonPressed_ = gearboxButtonPressed_ = false;
+                const bool gearboxPressed = gearboxButtonPressed_;
+                const bool dynoPressed = dynoButtonPressed_;
+                engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = false;
                 const int mx = static_cast<int>(GET_X_LPARAM(lp));
                 const int my = static_cast<int>(GET_Y_LPARAM(lp));
                 if (enginePressed
                     && mx >= static_cast<int>(engineButtonX) && mx <= static_cast<int>(engineButtonX + engineButtonWidth)
                     && my >= static_cast<int>(engineButtonY) && my <= static_cast<int>(engineButtonY + engineButtonHeight))
                     openEngineMenu(mx, my);
-                else if (!enginePressed
+                else if (gearboxPressed
                     && mx >= static_cast<int>(gearboxButtonX) && mx <= static_cast<int>(gearboxButtonX + gearboxButtonWidth)
                     && my >= static_cast<int>(gearboxButtonY) && my <= static_cast<int>(gearboxButtonY + gearboxButtonHeight))
                     openGearboxMenu(mx, my);
+                else if (dynoPressed
+                    && mx >= static_cast<int>(dynoButtonX) && mx <= static_cast<int>(dynoButtonX + dynoButtonWidth)
+                    && my >= static_cast<int>(dynoButtonY) && my <= static_cast<int>(dynoButtonY + dynoButtonHeight))
+                    toggleDyno();
                 return 0;
             }
             dragging_ = false;
@@ -3152,6 +3651,8 @@ private:
                 if (!ghost_.samples.empty()) renderer_->setGhost(ghost_);
                 renderer_->setEngineChoiceLabel(engineChoiceName_);
                 renderer_->setGearboxChoice(options_.gearbox);
+                renderer_->setDynoVisible(dynoVisible_);
+                renderer_->setDynoView(dynoView_);
                 renderer_->resize(width_, height_);
             } catch (const std::exception& cause) {
                 error_ = cause.what();
@@ -3187,6 +3688,188 @@ private:
         syncInput();
     }
 
+    void stopDynoWorker() {
+        if (dynoWorker_.joinable()) {
+            dynoCancel_.store(true, std::memory_order_relaxed);
+            dynoWorker_.request_stop();
+            dynoWorker_.join();
+        }
+    }
+
+    void pollDyno() {
+        std::lock_guard lock(dynoMutex_);
+        if (dynoShared_.key.empty() || dynoView_.key != dynoShared_.key) return;
+        auto& view = dynoView_;
+        const auto& shared = dynoShared_;
+        view.engineId = shared.curve.engineId;
+        view.engineLabel = shared.curve.engineLabel;
+        view.idleRpm = shared.curve.idleRpm;
+        view.limitRpm = shared.curve.limitRpm;
+        view.points = shared.curve.points;
+        view.progress = shared.curve.progress;
+        view.complete = shared.complete;
+        view.computing = shared.computing;
+        view.valid = true;
+        view.error = !shared.error.empty();
+        if (shared.complete && !shared.cached) {
+            dynoCache_[shared.key] = shared.curve;
+            dynoCacheFromDisk_[shared.key] = false;
+            dynoShared_.cached = true;
+        }
+    }
+
+    void beginDynoForCurrentEngine() {
+        if (options_.config.empty()) return;
+        const std::string key = options_.config.generic_string();
+        if (dynoView_.key == key && (dynoView_.complete || dynoView_.computing)) return;
+        stopDynoWorker();
+        auto applyCompleteCurve = [&](const DynoCurve& curve) {
+            dynoView_ = DynoView{};
+            dynoView_.key = key;
+            dynoView_.engineId = curve.engineId;
+            dynoView_.engineLabel = curve.engineLabel;
+            dynoView_.idleRpm = curve.idleRpm;
+            dynoView_.limitRpm = curve.limitRpm;
+            dynoView_.points = curve.points;
+            dynoView_.progress = 1.0;
+            dynoView_.complete = true;
+            dynoView_.computing = false;
+            dynoView_.valid = true;
+            if (renderer_) renderer_->setDynoView(dynoView_);
+        };
+        const auto cachedCurve = dynoCache_.find(key);
+        if (cachedCurve != dynoCache_.end()) {
+            const auto source = dynoCacheFromDisk_.find(key);
+            dynoFromCache_ = source == dynoCacheFromDisk_.end() ? true : source->second;
+            dynoThreadsUsed_ = 0;
+            dynoEfficiencyCores_ = false;
+            applyCompleteCurve(cachedCurve->second);
+            return;
+        }
+        EngineConfig cfg;
+        try {
+            cfg = loadConfig(options_.config);
+        } catch (const std::exception& cause) {
+            dynoView_ = DynoView{};
+            dynoView_.key = key;
+            dynoView_.engineId = engineChoiceId_;
+            dynoView_.engineLabel = engineChoiceName_;
+            dynoView_.error = true;
+            {
+                std::lock_guard lock(dynoMutex_);
+                dynoShared_ = DynoSharedState{};
+                dynoShared_.key = key;
+                dynoShared_.curve.engineId = engineChoiceId_;
+                dynoShared_.curve.engineLabel = engineChoiceName_;
+                dynoShared_.error = cause.what();
+            }
+            if (renderer_) renderer_->setDynoView(dynoView_);
+            return;
+        }
+        // Reuse the precomputed curve cache when the engine configuration
+        // fingerprint matches; otherwise compute in the background.
+        const std::array<std::filesystem::path, 3> cacheCandidates{{
+            options_.config.parent_path() / "dyno-curves.csv",
+            executablePath_.parent_path() / "configs" / "dyno-curves.csv",
+            std::filesystem::path("configs") / "dyno-curves.csv",
+        }};
+        for (const auto& candidate : cacheCandidates) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(candidate, ec)) continue;
+            std::ifstream input(candidate, std::ios::binary);
+            if (!input) continue;
+            std::ostringstream buffer;
+            buffer << input.rdbuf();
+            DynoCurve cacheCurve;
+            if (!parseDynoCurveCache(buffer.str(), engineChoiceId_, cfg, cacheCurve)) continue;
+            cacheCurve.engineLabel = engineChoiceName_;
+            dynoCache_[key] = cacheCurve;
+            dynoCacheFromDisk_[key] = true;
+            dynoFromCache_ = true;
+            dynoThreadsUsed_ = 0;
+            dynoEfficiencyCores_ = false;
+            applyCompleteCurve(cacheCurve);
+            return;
+        }
+        dynoFromCache_ = false;
+        const unsigned available = defaultWorkerCount();
+        const std::uintptr_t efficiencyMask = efficiencyCoreAffinityMask();
+        const unsigned efficiencyThreads = efficiencyMask
+            ? static_cast<unsigned>(std::popcount(efficiencyMask)) : 0u;
+        unsigned threads = options_.dynoThreads;
+        if (threads == 0) {
+            if (efficiencyThreads > 0) threads = std::min(4u, efficiencyThreads);
+            else threads = std::clamp(available >= 4u ? 2u : available, 1u, 2u);
+        }
+        const std::uintptr_t dynoAffinity = efficiencyThreads > 0 ? efficiencyMask : 0;
+        dynoThreadsUsed_ = threads;
+        dynoEfficiencyCores_ = dynoAffinity != 0;
+        dynoView_ = DynoView{};
+        dynoView_.key = key;
+        dynoView_.engineId = engineChoiceId_;
+        dynoView_.engineLabel = engineChoiceName_;
+        dynoView_.idleRpm = cfg.idleRpm;
+        dynoView_.limitRpm = cfg.limitRpm;
+        dynoView_.computing = true;
+        dynoView_.valid = true;
+        {
+            std::lock_guard lock(dynoMutex_);
+            dynoShared_ = DynoSharedState{};
+            dynoShared_.key = key;
+            dynoShared_.curve.engineId = engineChoiceId_;
+            dynoShared_.curve.engineLabel = engineChoiceName_;
+            dynoShared_.curve.idleRpm = cfg.idleRpm;
+            dynoShared_.curve.limitRpm = cfg.limitRpm;
+            dynoShared_.computing = true;
+        }
+        if (renderer_) renderer_->setDynoView(dynoView_);
+        dynoCancel_.store(false, std::memory_order_relaxed);
+        const std::string engineId = engineChoiceId_;
+        const std::string engineLabel = engineChoiceName_;
+        dynoWorker_ = std::jthread([this, cfg = std::move(cfg), key, engineId, engineLabel, threads,
+                                    dynoAffinity](std::stop_token) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            try {
+                DynoCurveOptions curveOptions;
+                curveOptions.threads = threads;
+                curveOptions.affinityMask = dynoAffinity;
+                auto curve = computeDynoCurve(cfg, engineId, engineLabel, curveOptions, &dynoCancel_,
+                    [this, key](const DynoCurveProgress& progress) {
+                        std::lock_guard lock(dynoMutex_);
+                        if (dynoShared_.key != key) return;
+                        dynoShared_.curve.points = progress.points;
+                        dynoShared_.curve.progress = progress.progress;
+                        dynoShared_.curve.complete = progress.complete;
+                        dynoShared_.computing = !progress.complete;
+                    });
+                std::lock_guard lock(dynoMutex_);
+                if (dynoShared_.key == key) {
+                    dynoShared_.curve = std::move(curve);
+                    dynoShared_.computing = false;
+                    dynoShared_.complete = dynoShared_.curve.complete;
+                    dynoShared_.cached = false;
+                }
+            } catch (const std::exception& cause) {
+                std::lock_guard lock(dynoMutex_);
+                if (dynoShared_.key == key) {
+                    dynoShared_.computing = false;
+                    dynoShared_.complete = false;
+                    dynoShared_.error = cause.what();
+                }
+            }
+        });
+    }
+
+    void toggleDyno() {
+        if (finished_) return;
+        dynoVisible_ = !dynoVisible_;
+        if (renderer_) renderer_->setDynoVisible(dynoVisible_);
+        if (dynoVisible_) {
+            beginDynoForCurrentEngine();
+            if (renderer_) renderer_->setDynoView(dynoView_);
+        }
+    }
+
     void chooseEngine(int index) {
         if (!options_.capture.empty() || finished_) return;
         if (index < 0 || index >= static_cast<int>(enginePresets.size())) return;
@@ -3208,6 +3891,7 @@ private:
             renderer_->resetEngineVisual();
             renderer_->setEngineChoiceLabel(engineChoiceName_);
         }
+        if (dynoVisible_) beginDynoForCurrentEngine();
     }
 
     void cycleEngine() {
@@ -3280,6 +3964,11 @@ private:
         if (first && key == VK_F2) {
             keys_[static_cast<std::size_t>(key)] = false;
             cycleGearbox();
+            return;
+        }
+        if (first && key == 'G') {
+            keys_[static_cast<std::size_t>(key)] = false;
+            toggleDyno();
             return;
         }
         if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) {
@@ -3419,6 +4108,8 @@ private:
                 error_.assign(output_->error.begin(), output_->error.end());
                 if (!finished_) {
                     finished_ = true;
+                    pollDyno();
+                    stopDynoWorker();
                     writeLog();
                     if (renderer_ && !options_.capture.empty()) {
                         renderFrame(0.016);
@@ -3432,6 +4123,7 @@ private:
                 frame_.vehicle = output_->vehicle;
                 frame_.projection = output_->projection;
                 frame_.engine = output_->engine;
+                frame_.operating = output_->operating;
                 frame_.driveline = output_->driveline;
                 frame_.visual = output_->visual;
                 frame_.gear = output_->gear;
@@ -3447,6 +4139,11 @@ private:
             frame_.audioLatencyMs = player_->latencyMs();
             frame_.audioUnderruns = player_->underruns();
             frame_.audioDrains = player_->queueDrains();
+        }
+        pollDyno();
+        if (renderer_) {
+            renderer_->setDynoVisible(dynoVisible_);
+            renderer_->setDynoView(dynoView_);
         }
         renderFrame(realDt);
         if (renderer_) renderer_->swapBuffers();
@@ -3498,6 +4195,8 @@ private:
     void finish() {
         if (finished_) return;
         finished_ = true;
+        pollDyno();
+        stopDynoWorker();
         if (renderer_ && !options_.capture.empty()) {
             renderFrame(0.016);
             renderer_->capture(options_.capture);
@@ -3515,6 +4214,7 @@ private:
         if (options_.log.empty()) return;
         std::ofstream out(options_.log);
         if (!out) return;
+        const DynoCurveStat dynoStats = dynoStatsFromPoints(dynoView_.points);
         out << std::setprecision(9)
             << "scenario=drive3d autopilot=" << (options_.autopilot ? 1 : 0)
             << "\nengine_preset=" << engineChoiceId_
@@ -3576,6 +4276,30 @@ private:
             << "\nstability_active=" << (frame_.telemetry.stabilityActive ? 1 : 0)
             << "\nbarrier_contact=" << (frame_.telemetry.barrierContact ? 1 : 0)
             << "\ncamera=" << camera_.mode
+            << "\ndyno_visible=" << (dynoVisible_ ? 1 : 0)
+            << "\ndyno_source=" << (!dynoView_.key.empty()
+                ? (dynoFromCache_ ? "cache" : (dynoView_.complete ? "computed" : "partial")) : "none")
+            << "\ndyno_curve_engine=" << dynoView_.engineId
+            << "\ndyno_complete=" << (dynoView_.complete ? 1 : 0)
+            << "\ndyno_computing=" << (dynoView_.computing ? 1 : 0)
+            << "\ndyno_progress=" << dynoView_.progress
+            << "\ndyno_points=" << dynoView_.points.size()
+            << "\ndyno_threads=" << dynoThreadsUsed_
+            << "\ndyno_efficiency_cores=" << (dynoEfficiencyCores_ ? 1 : 0)
+            << "\ndyno_peak_torque_nm=" << dynoStats.torqueNm
+            << "\ndyno_peak_torque_rpm=" << dynoStats.torqueRpm
+            << "\ndyno_peak_power_kw=" << dynoStats.powerW / 1000.0
+            << "\ndyno_peak_power_hk=" << kilowattsToMetricHorsepower(dynoStats.powerW / 1000.0)
+            << "\ndyno_peak_power_rpm=" << dynoStats.powerRpm
+            << "\noperating_cycle_valid=" << (frame_.operating.cycleValid ? 1 : 0)
+            << "\noperating_cycle_rpm=" << frame_.operating.cycleRpm
+            << "\noperating_cycle_torque_nm=" << frame_.operating.cycleTorqueNm
+            << "\noperating_cycle_power_kw=" << frame_.operating.cyclePowerW / 1000.0
+            << "\noperating_cycle_power_hk=" << kilowattsToMetricHorsepower(frame_.operating.cyclePowerW / 1000.0)
+            << "\nengine_instant_rpm=" << frame_.engine.rpm()
+            << "\nengine_instant_torque_nm=" << frame_.engine.shaftTorque
+            << "\nengine_instant_power_kw=" << frame_.engine.shaftTorque * frame_.engine.omega / 1000.0
+            << "\nengine_instant_power_hk=" << kilowattsToMetricHorsepower(frame_.engine.shaftTorque * frame_.engine.omega / 1000.0)
             << "\naudio_latency_ms=" << (player_ ? player_->latencyMs() : -1)
             << "\naudio_underrun_blocks=" << (player_ ? player_->underruns() : 0)
             << "\naudio_device_queue_drains=" << (player_ ? player_->queueDrains() : 0)
@@ -3631,6 +4355,18 @@ private:
     bool dragging_{};
     bool engineButtonPressed_{};
     bool gearboxButtonPressed_{};
+    bool dynoButtonPressed_{};
+    bool dynoVisible_{true};
+    std::mutex dynoMutex_;
+    DynoSharedState dynoShared_;
+    DynoView dynoView_;
+    std::unordered_map<std::string, DynoCurve> dynoCache_;
+    std::unordered_map<std::string, bool> dynoCacheFromDisk_;
+    std::jthread dynoWorker_;
+    std::atomic<bool> dynoCancel_{false};
+    unsigned dynoThreadsUsed_{};
+    bool dynoEfficiencyCores_{};
+    bool dynoFromCache_{};
     int lastMouseX_{}, lastMouseY_{};
     std::string error_;
     struct PadState { float throttle{}, brake{}, steer{}, handbrake{}; bool clutch{}; } gamepad_;
@@ -3655,6 +4391,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--manual") { options.gearbox = GearboxType::manual; options.gearboxExplicit = true; continue; }
             if (option == L"--sequential") { options.gearbox = GearboxType::sequential; options.gearboxExplicit = true; continue; }
             if (option == L"--automatic") { options.gearbox = GearboxType::automatic; options.gearboxExplicit = true; continue; }
+            if (option == L"--hide-dyno" || option == L"--no-dyno") { options.hideDyno = true; continue; }
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
@@ -3685,6 +4422,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             else if (option == L"--threads") {
                 options.threads = static_cast<unsigned>(std::stoi(argv[++i]));
                 if (options.threads < 1 || options.threads > 12) throw std::invalid_argument("expected 1 to 12 workers");
+            } else if (option == L"--dyno-threads") {
+                const int parsed = std::stoi(argv[++i]);
+                if (parsed < 1 || parsed > 12) throw std::invalid_argument("expected 1 to 12 dyno curve workers");
+                options.dynoThreads = static_cast<unsigned>(parsed);
             } else if (option == L"--camera") {
                 const std::wstring cam = argv[++i];
                 if (cam == L"chase") options.camera = 0;
