@@ -136,3 +136,23 @@ foreach ($point in @(@('2500','0.18','0.24','024'), @('4000','0.55','0.35','035'
     python scripts/audio_analysis.py "$ours.wav" --trace "$ours.csv" --begin 5.75 --end 7.75 --reference "$raw.wav" --reference-trace "$raw.csv" --reference-begin 0.2 --reference-end 2.2 --matched-audio "$capture/matched-$rpm" --json "$capture/comparison-$rpm.json"
 }
 ```
+
+## Intermittent V8/DCT idle exhaust tone after driving (2026-12-18)
+
+The reported extra tonal sound during stationary 1st-gear idle was reproduced deterministically in the generated PCM with a scripted drive-then-idle replay (throttle 0.7 for 4 s, brake 0.8 for 1.5 s, then zero demand while the DCT returns to idle). The intermittent energy is in the exhaust CFD runner pressure source itself and is not a convolution, leveler, notch or WASAPI-loopback artifact: with `--layer intake`, `mechanical` or `turbulence` the idle spectrum is steady, while `--layer exhaust` reproduces the full-mix tone, and a unit-sample impulse response (`--ir` delta) still shows the same source-band growth. The supplied loopback captures also contain unrelated system audio on this host, so the regression evidence below uses deterministic generated PCM.
+
+Root cause: the `resonator` and `crossover` pipes were allocated with `addPipe()` but never given exhaust geometry via `setGeometry()`. `Pipe`'s constructor defaults left every resonator/crossover cell with `drag = 0`, `heat = 0` and `wallTemperature = roomTemperature`. During driving the dead-end resonator and crossover ducts acquire hot gas; without wall heat transfer their temperature relaxes only slowly through weak exchange with the collector (a 1 s probe during the scripted idle showed the resonator falling from about 620 K over many seconds while the heat-configured runners and tailpipes had already reached their wall temperatures). The temperature-dependent speed of sound shifts their acoustic resonance through the idle firing harmonics, producing an intermittent 500-1500 Hz burst in `exhaustRunnerPressure`. The procedural IR modes at 1007 and 1400 Hz (plus the other exhaust transfer shape) color and make this source burst particularly audible as a separate tone. A diagnostic variant with heat transfer configured but friction left at zero removed the burst identically; configuring friction alone without heat transfer did not.
+
+Fix: configure resonator and crossover pipes with the exhaust wall friction, heat-transfer coefficient and wall temperature used by the other exhaust ducts (`src/engine.cpp`). This is a physical pipe-geometry correction, not an audio filter. The heat-configured resonator/crossover gas now tracks the exhaust wall temperature on the intended sub-second thermal timescale, keeping the acoustic resonance fixed and quiet at idle.
+
+Reproduce the before/after check with:
+
+```powershell
+python scripts/idle_after_drive_replay.py captures/idle-after-drive.replay --seconds 32
+./build/release/kinetra_cli.exe --config configs/v8.json --drive --gearbox dct `
+  --play-replay captures/idle-after-drive.replay --threads 10 --layer exhaust `
+  --wav captures/idle-after-drive.wav
+python scripts/idle_audio_analysis.py captures/idle-after-drive.wav --begin 22 --end 31 --step 1
+```
+
+Measured on the scripted 32 s replay (idle windows 22-31 s, band energy relative to the 40-120 Hz fundamental band): before the fix the 900-1100 Hz ratio grew from 0.049 to 0.199 (median 0.0664, max/min 4.07) and 1300-1500 Hz reached 0.0751 (median 0.0585, max/min 1.42). After the fix the 900-1100 Hz ratio stayed in 0.0331-0.0456 (median 0.0373, max/min 1.38) and 1300-1500 Hz in 0.0092-0.0120 (median 0.0105, max/min 1.30), with zero clipped frames. The generated after-fix recording is left under ignored `captures/idle/after-fix.wav`; the exact replay/analysis commands are reproducible from the committed scripts.
