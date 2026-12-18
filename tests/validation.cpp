@@ -2164,6 +2164,118 @@ void driveSession(const EngineConfig& cfg) {
           "drive session runs on elevated banked 3D surface");
 }
 
+void shiftSchedule(const std::filesystem::path& configDir) {
+    constexpr double dt = 0.005;
+    const GearboxType gearboxes[] = {GearboxType::automatic, GearboxType::dct};
+    DriveOptions sport;
+    DriveOptions comfort;
+    comfort.sportShift = false;
+    auto sportFormula = [](double throttle) {
+        return 4800.0 + 2600.0 * std::clamp((throttle - 0.15) / 0.85, 0.0, 1.0);
+    };
+    std::vector<EngineConfig> configs;
+    for (const auto& preset : enginePresets)
+        configs.push_back(loadConfig(configDir / (std::string(preset.id) + ".json")));
+
+    // Schedule shape and limiter margins for every engine preset and both
+    // automatic and DCT profiles.
+    for (std::size_t p = 0; p < enginePresets.size(); ++p) {
+        const auto& cfg = configs[p];
+        const auto& preset = enginePresets[p];
+        for (const auto gearbox : gearboxes) {
+            const std::string prefix = std::string(preset.id) + "/" + std::string(gearboxId(gearbox));
+            const double zero = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 0.0);
+            const double light = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 0.15);
+            const double low = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 0.35);
+            const double mid = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 0.50);
+            const double full = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 1.0);
+            metric((prefix + " upshift light throttle RPM").c_str(), light);
+            metric((prefix + " upshift mid throttle RPM").c_str(), mid);
+            metric((prefix + " upshift full throttle RPM").c_str(), full);
+            check(std::abs(zero - 4800.0) < 1e-9 && std::abs(light - 4800.0) < 1e-9,
+                  "light-throttle upshift threshold stays at 4800 RPM");
+            check(std::abs(low - sportFormula(0.35)) < 1e-9
+                  && std::abs(mid - sportFormula(0.50)) < 1e-9,
+                  "modulated-throttle upshift schedule keeps the linear sport curve");
+            check(full <= sport.sportUpshiftRpm + 1e-9
+                  && full <= cfg.limitRpm * 0.95 + 1e-9
+                  && full < cfg.limitRpm - 300.0,
+                  "full-throttle upshift threshold is safely below the configured limiter");
+            if (cfg.limitRpm >= 8000.0)
+                check(std::abs(full - sport.sportUpshiftRpm) < 1e-9,
+                      "full-throttle threshold keeps the configured sport cap where the limiter allows");
+            bool monotonic = true;
+            double previous = 0.0;
+            for (int i = 0; i <= 100; ++i) {
+                const double value = automaticUpshiftThresholdRpm(cfg, gearbox, sport, i / 100.0);
+                if (value + 1e-9 < previous) monotonic = false;
+                monotonic = monotonic && value < cfg.limitRpm;
+                previous = value;
+            }
+            check(monotonic, "upshift threshold is monotonic and below the limiter");
+            const double comfortRpm = automaticUpshiftThresholdRpm(cfg, gearbox, comfort, 1.0);
+            check(comfortRpm <= 6200.0 + 1e-9 && comfortRpm <= cfg.limitRpm * 0.92 + 1e-9
+                  && comfortRpm < cfg.limitRpm - 300.0,
+                  "comfort schedule shares the limiter-safe ceiling");
+        }
+        const double automaticFull = automaticUpshiftThresholdRpm(
+            cfg, GearboxType::automatic, sport, 1.0);
+        const double dctFull = automaticUpshiftThresholdRpm(cfg, GearboxType::dct, sport, 1.0);
+        check(dctFull >= automaticFull - 1e-9,
+              "shorter DCT shift allows at least the automatic upshift threshold");
+    }
+
+    // Full-throttle launch integration: every engine preset under automatic and
+    // DCT requests an upshift, engages the next gear below the limiter and does
+    // not sit on the limiter during the shift/rev-cut transient.
+    for (std::size_t p = 0; p < enginePresets.size(); ++p) {
+        const auto& cfg = configs[p];
+        const auto& preset = enginePresets[p];
+        for (const auto gearbox : gearboxes) {
+            DriveOptions options;
+            options.gearbox = gearbox;
+            options.threads = 4;
+            DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+            const double threshold = automaticUpshiftThresholdRpm(cfg, gearbox, options, 1.0);
+            DriverInput launch;
+            launch.throttle = 1.0;
+            double requestRpm = 0.0, engagedRpm = 0.0, peakRpm = 0.0, engageTime = -1.0;
+            bool requested = false, engaged = false, limiterSeen = false;
+            for (int i = 0; i < 2400; ++i) {
+                session.advance(launch, dt);
+                const auto telemetry = session.telemetry();
+                limiterSeen = limiterSeen || session.engineState().limiter;
+                if (!requested && telemetry.targetGear > 1) {
+                    requested = true;
+                    requestRpm = telemetry.rpm;
+                }
+                if (requested) {
+                    peakRpm = std::max(peakRpm, telemetry.rpm);
+                    if (!engaged && telemetry.gear > 1) {
+                        engaged = true;
+                        engagedRpm = telemetry.rpm;
+                        engageTime = telemetry.time;
+                    }
+                    if (engaged && telemetry.time >= engageTime + 0.30) break;
+                }
+            }
+            const std::string prefix = std::string(preset.id) + "/" + std::string(gearboxId(gearbox));
+            metric((prefix + " upshift request RPM").c_str(), requestRpm);
+            metric((prefix + " upshift engaged RPM").c_str(), engagedRpm);
+            metric((prefix + " upshift peak RPM").c_str(), peakRpm);
+            check(requested && engaged && session.gear() > 1,
+                  "full-throttle launch upshifts for every engine preset");
+            check(requestRpm >= threshold - 100.0 && requestRpm <= threshold + 200.0,
+                  "full-throttle upshift requests at the capped threshold");
+            check(engagedRpm < cfg.limitRpm && peakRpm < cfg.limitRpm
+                  && cfg.limitRpm - peakRpm > 0.01 * cfg.limitRpm && !limiterSeen,
+                  "full-throttle upshift stays clear of the configured limiter");
+            check(session.engine().profile().retries == 0,
+                  "full-throttle upshift launch engine stability");
+        }
+    }
+}
+
 struct IdleWindowStats {
     double peak{}, minAfter2{}, lastMean{}, smoothPeakToPeak{}, halfDrift{};
 };
@@ -2910,6 +3022,7 @@ int main(int argc, char** argv) {
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
             trackCatalogTest(loadConfig(argv[1]), std::filesystem::path(argv[1]).parent_path());
             idleGovernorPresets(std::filesystem::path(argv[1]).parent_path());
+            shiftSchedule(std::filesystem::path(argv[1]).parent_path());
             driveSession(loadConfig(argv[1]));
             geometryFlow();
             expansion();

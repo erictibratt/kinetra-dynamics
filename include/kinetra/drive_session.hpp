@@ -72,6 +72,15 @@ struct DriverInput {
     bool reverse{};      // direct reverse-gear request (only engages near standstill)
 };
 
+// Upshift threshold used by automatic and DCT gearboxes. The sport curve
+// is 4800 RPM at <=15% throttle rising linearly to full throttle, bounded by
+// the configured sport upshift RPM and by a limiter margin that includes the
+// RPM rise expected while the shift timer runs. Manual/sequential modes ignore it.
+[[nodiscard]] double automaticUpshiftThresholdRpm(const EngineConfig& engineConfig,
+                                                  GearboxType gearbox,
+                                                  const DriveOptions& options,
+                                                  double throttle);
+
 struct DriveTelemetry {
     double time{}, speed{}, rpm{}, speedKmh{};
     double throttle{}, brake{}, steer{}, clutch{};
