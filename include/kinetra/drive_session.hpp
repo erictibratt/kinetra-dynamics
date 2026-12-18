@@ -5,15 +5,34 @@
 #include "kinetra/track.hpp"
 #include "kinetra/vehicle.hpp"
 
+#include <array>
 #include <functional>
 #include <memory>
+#include <string_view>
 
 namespace kinetra {
 
+enum class GearboxType { dct = 0, manual = 1, sequential = 2, automatic = 3 };
+
+struct GearboxPresetInfo {
+    GearboxType type;
+    std::string_view id;
+    std::string_view label;
+};
+
+inline constexpr std::array<GearboxPresetInfo, 4> gearboxPresets{{
+    {GearboxType::dct, "dct", "DCT"},
+    {GearboxType::manual, "manual", "MANUAL"},
+    {GearboxType::sequential, "sequential", "SEQUENTIAL"},
+    {GearboxType::automatic, "automatic", "AUTOMATIC"},
+}};
+
+[[nodiscard]] std::string_view gearboxId(GearboxType type);
+[[nodiscard]] std::string_view gearboxLabel(GearboxType type);
+[[nodiscard]] bool parseGearbox(std::string_view id, GearboxType& result);
+
 struct DriveOptions {
-    bool automaticClutch{true};
-    bool automaticShift{true};
-    double shiftTime{0.08};         // s with clutch cut (sport-shift default)
+    GearboxType gearbox{GearboxType::automatic};
     double clutchEngageTime{0.22};  // s ramp at full demand
     double clutchReleaseTime{0.05}; // s ramp
     double steeringSmoothing{0.04}; // s time constant
@@ -45,7 +64,7 @@ struct DriverInput {
     double brake{};
     double steer{};      // -1..1, positive left
     double handbrake{};
-    double clutch{};     // 0 pressed/disengaged .. 1 released; below 0.5 disengages when automaticClutch is false
+    double clutch{};     // 0 pressed/disengaged .. 1 released; below 0.5 disengages in manual/sequential modes
     bool shiftUp{};
     bool shiftDown{};
     bool reset{};
@@ -148,6 +167,7 @@ private:
     std::array<double, 4> accumulatedReflectedInertia_{};
     double clutch_{};
     double shiftTimer_{};
+    double dctManualHold_{};
     double revCutTimer_{};
     double lastLapTime_{};
     double stallTimer_{};

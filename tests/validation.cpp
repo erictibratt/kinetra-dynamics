@@ -1638,15 +1638,18 @@ void driveSession(const EngineConfig& cfg) {
     check(std::isfinite(session.vehicleState().vx) && std::isfinite(session.vehicleState().vy),
           "drive manual steering finite");
 
-    // Sequential manual shift request passes through the shift timer.
+    // Sequential transmission: E/Q shifts without a clutch pedal, no automatic
+    // upshift, and auto-hold/launch assist remain active.
     DriveOptions manualOptions;
-    manualOptions.automaticShift = false;
+    manualOptions.gearbox = GearboxType::sequential;
     manualOptions.threads = options.threads;
     DriveSession manual(cfg, {}, {}, defaultTrackConfig(), manualOptions);
     for (int i = 0; i < 40; ++i) manual.advance(DriverInput{}, 0.02);
-    for (int i = 0; i < 200; ++i) manual.advance(launch, 0.005);
-    DriverInput request;
-    request.throttle = 0.85;
+    DriverInput sequentialLaunch;
+    sequentialLaunch.clutch = 1.0; // released: no clutch needed for sequential shifting
+    sequentialLaunch.throttle = 0.85;
+    for (int i = 0; i < 200; ++i) manual.advance(sequentialLaunch, 0.005);
+    DriverInput request = sequentialLaunch;
     request.shiftUp = true;
     manual.advance(request, 0.005);
     check(manual.targetGear() == 2 && manual.gear() == 1 && manual.shifting(),
@@ -1659,6 +1662,7 @@ void driveSession(const EngineConfig& cfg) {
     // Braking to rest declutches before the engine is dragged into the rough
     // 600-800 RPM band, then auto-hold keeps the car stationary.
     DriverInput stopping;
+    stopping.clutch = 1.0;
     stopping.brake = 1.0;
     double minimumBrakingRpm = 1e9;
     for (int i = 0; i < 600; ++i) {
@@ -1691,6 +1695,7 @@ void driveSession(const EngineConfig& cfg) {
     check(manual.gear() == -1 && manual.telemetry().gear == -1,
           "direct reverse request engages gear R near standstill");
     DriverInput backing;
+    backing.clutch = 1.0;
     backing.throttle = 0.6;
     for (int i = 0; i < 240; ++i) manual.advance(backing, 0.005);
     metric("reverse speed km/h", manual.telemetry().speedKmh);
@@ -1711,6 +1716,7 @@ void driveSession(const EngineConfig& cfg) {
     metric("gear after upshift from reverse", manual.gear());
     check(manual.gear() == 1, "upshift from R selects first gear");
     DriverInput forwardDrive;
+    forwardDrive.clutch = 1.0;
     forwardDrive.throttle = 0.5;
     const double forwardStartX = manual.vehicleState().x;
     for (int i = 0; i < 240; ++i) manual.advance(forwardDrive, 0.005);
@@ -1719,6 +1725,7 @@ void driveSession(const EngineConfig& cfg) {
           && manual.gear() == 1,
           "first gear drives forward after reverse");
     DriverInput invalidReverse;
+    invalidReverse.clutch = 1.0;
     invalidReverse.reverse = true;
     invalidReverse.throttle = 0.5;
     manual.advance(invalidReverse, 0.005);
@@ -1730,8 +1737,7 @@ void driveSession(const EngineConfig& cfg) {
     // disengages, sequential up/downshift requests require the clutch, and
     // releasing it allows an auto-assisted launch without an automatic shift.
     DriveOptions fullManual;
-    fullManual.automaticClutch = false;
-    fullManual.automaticShift = false;
+    fullManual.gearbox = GearboxType::manual;
     fullManual.threads = options.threads;
     DriveSession stick(cfg, {}, {}, defaultTrackConfig(), fullManual);
     DriverInput pedalDown; // default clutch = 0, fully pressed/disengaged
@@ -1784,6 +1790,56 @@ void driveSession(const EngineConfig& cfg) {
     for (int i = 0; i < 30; ++i) stick.advance(clutchedDown, 0.005);
     check(stick.gear() == 1 && !stick.shifting(), "manual downshift engages after shift time");
     check(stick.engine().profile().retries == 0, "manual clutch transmission stability");
+
+    // Gearbox catalog and DCT: automatic shifting plus clutch-free E/Q
+    // override, with a fast shift timer and a temporary manual hold.
+    bool gearboxCatalog = gearboxPresets.size() == 4;
+    for (const auto& preset : gearboxPresets) {
+        GearboxType parsed = GearboxType::automatic;
+        gearboxCatalog = gearboxCatalog && parseGearbox(preset.id, parsed)
+            && parsed == preset.type && !gearboxId(preset.type).empty()
+            && !gearboxLabel(preset.type).empty();
+    }
+    GearboxType invalidGearbox = GearboxType::automatic;
+    check(gearboxCatalog && !parseGearbox("unknown-gearbox", invalidGearbox),
+          "gearbox catalog parses all four types and rejects unknown ids");
+    DriveOptions dctOptions;
+    dctOptions.gearbox = GearboxType::dct;
+    dctOptions.threads = options.threads;
+    DriveSession dct(cfg, {}, {}, defaultTrackConfig(), dctOptions);
+    for (int i = 0; i < 85; ++i) dct.advance(DriverInput{}, 0.02);
+    DriverInput dctLaunch;
+    dctLaunch.throttle = 0.85;
+    double dctAutoUpshiftRpm = 0.0;
+    int previousDctTarget = dct.targetGear();
+    for (int i = 0; i < 650; ++i) {
+        dct.advance(dctLaunch, 0.005);
+        const auto telemetry = dct.telemetry();
+        if (previousDctTarget == 1 && telemetry.targetGear == 2 && dctAutoUpshiftRpm == 0.0)
+            dctAutoUpshiftRpm = telemetry.rpm;
+        previousDctTarget = telemetry.targetGear;
+    }
+    const auto dctTelemetry = dct.telemetry();
+    metric("DCT auto upshift request RPM", dctAutoUpshiftRpm);
+    metric("DCT launch speed km/h", dctTelemetry.speedKmh);
+    metric("DCT launch gear", dctTelemetry.gear);
+    check(dctTelemetry.gear >= 2 && dctAutoUpshiftRpm > 6500.0 && dctAutoUpshiftRpm < 8000.0
+          && dctTelemetry.speedKmh > 40.0,
+          "DCT shifts automatically without a clutch");
+    for (int i = 0; i < 40 && dct.shifting(); ++i) dct.advance(dctLaunch, 0.005);
+    const int dctGearBeforeOverride = dct.gear();
+    DriverInput dctOverride = dctLaunch;
+    dctOverride.clutch = 1.0; // released: DCT needs no clutch input
+    dctOverride.shiftDown = true;
+    dct.advance(dctOverride, 0.005);
+    check(dct.targetGear() == dctGearBeforeOverride - 1 && dct.shifting(),
+          "DCT accepts clutch-free E/Q override");
+    dctOverride.shiftDown = false;
+    for (int i = 0; i < 8; ++i) dct.advance(dctOverride, 0.005);
+    metric("DCT override gear after 0.04 s", dct.gear());
+    check(dct.gear() == dctGearBeforeOverride - 1 && !dct.shifting(),
+          "DCT override completes faster than the 0.08 s automatic shift");
+    check(dct.engine().profile().retries == 0, "DCT shift stability");
 
     // Elevated banked 3D oval: the session places the car on the local
     // surface plane and keeps the 14-DOF state finite while driving.

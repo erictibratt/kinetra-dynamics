@@ -131,7 +131,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
              bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
              std::filesystem::path irFile, ExhaustSource source, AudioMix mix, int rate, double listener,
              bool profileEngine, std::filesystem::path recordReplay, std::filesystem::path playReplay,
-             std::filesystem::path ghostFile) {
+             std::filesystem::path ghostFile, GearboxType gearbox) {
     Replay playback;
     const bool playing = !playReplay.empty();
     if (playing) playback = loadReplay(playReplay);
@@ -139,6 +139,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     const bool useGhost = !ghostFile.empty();
     if (useGhost && std::filesystem::exists(ghostFile)) ghost = loadLapGhost(ghostFile);
     DriveOptions options;
+    options.gearbox = gearbox;
     options.threads = threads;
     options.cuda = cuda;
     options.engineProfiling = profileEngine;
@@ -226,6 +227,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     const auto& profile = session.engine().profile();
     std::cout << std::setprecision(10)
               << "scenario=drive autopilot=" << (autopilot ? 1 : 0)
+              << " gearbox=" << gearboxId(gearbox)
               << " cells=" << session.engine().cellCount()
               << " backend=" << (cuda ? "cuda" : "cpu")
               << " threads=" << threads << " steps=" << profile.steps
@@ -269,6 +271,7 @@ int run(int argc, char** argv) {
     int rate = 48000;
     unsigned threads = 1;
     bool acoustics = false, cuda = false, drive = false, autopilot = false, profileEngine = false;
+    GearboxType gearbox = GearboxType::automatic;
     ExhaustSource source = ExhaustSource::runner;
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
@@ -279,6 +282,7 @@ int run(int argc, char** argv) {
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
+                         "            [--gearbox dct|manual|sequential|automatic] [--dct|--manual|--sequential|--automatic]\n"
                          "            [--record-replay FILE] [--play-replay FILE] [--ghost FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
                          "            [--target-rpm RPM --pedal FRACTION] (dyno-hold)\n"
@@ -291,10 +295,18 @@ int run(int argc, char** argv) {
         if (key == "--drive") { drive = true; continue; }
         if (key == "--autopilot") { drive = true; autopilot = true; continue; }
         if (key == "--profile") { profileEngine = true; continue; }
+        if (key == "--dct") { gearbox = GearboxType::dct; continue; }
+        if (key == "--manual") { gearbox = GearboxType::manual; continue; }
+        if (key == "--sequential") { gearbox = GearboxType::sequential; continue; }
+        if (key == "--automatic") { gearbox = GearboxType::automatic; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
         else if (key == "--engine") enginePreset = value;
+        else if (key == "--gearbox") {
+            if (!parseGearbox(value, gearbox))
+                throw std::invalid_argument("expected gearbox dct, manual, sequential or automatic");
+        }
         else if (key == "--preset") presetFile = value;
         else if (key == "--write-preset") writePresetFile = value;
         else if (key == "--record-replay") recordReplayFile = value;
@@ -359,7 +371,7 @@ int run(int argc, char** argv) {
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
                         wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine,
-                        recordReplayFile, playReplayFile, ghostFile);
+                        recordReplayFile, playReplayFile, ghostFile, gearbox);
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
         if (!targetRpm || !pedal || *targetRpm <= cfg.idleRpm || *targetRpm >= cfg.limitRpm - 180 ||

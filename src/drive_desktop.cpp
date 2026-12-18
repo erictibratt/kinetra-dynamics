@@ -861,6 +861,10 @@ constexpr float engineButtonX = 18.0f;
 constexpr float engineButtonY = 80.0f;
 constexpr float engineButtonWidth = 282.0f;
 constexpr float engineButtonHeight = 46.0f;
+constexpr float gearboxButtonX = 18.0f;
+constexpr float gearboxButtonY = 136.0f;
+constexpr float gearboxButtonWidth = 282.0f;
+constexpr float gearboxButtonHeight = 46.0f;
 
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
@@ -869,7 +873,8 @@ struct Options {
     unsigned threads{};
     bool autopilot{};
     bool cuda{};
-    bool manual{true}; // interactive drive uses manual sequential gearbox + Shift clutch; autopilot is automatic
+    GearboxType gearbox{GearboxType::dct};
+    bool gearboxExplicit{};
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
     ExhaustSource source{ExhaustSource::runner};
 };
@@ -965,9 +970,7 @@ private:
             const bool useGhost = !options_.ghost.empty();
             if (useGhost && std::filesystem::exists(options_.ghost)) ghost = loadLapGhost(options_.ghost);
             DriveOptions driveOptions;
-            const bool manualTransmission = options_.manual && !options_.autopilot;
-            driveOptions.automaticClutch = !manualTransmission;
-            driveOptions.automaticShift = !manualTransmission;
+            driveOptions.gearbox = options_.gearbox;
             driveOptions.threads = options_.threads;
             driveOptions.cuda = options_.cuda;
             driveOptions.seededBestLap = ghost.lapTime;
@@ -1258,6 +1261,10 @@ public:
         lastMarkCarValid_ = false;
     }
     void setEngineChoiceLabel(std::string label) { engineChoiceLabel_ = std::move(label); }
+    void setGearboxChoice(GearboxType type) {
+        gearboxType_ = type;
+        gearboxChoiceLabel_ = std::string(gearboxLabel(type));
+    }
     ~Renderer() {
         if (context_) wglMakeCurrent(dc_, context_);
         if (gl_) {
@@ -2665,6 +2672,14 @@ private:
         const std::string choiceHint = "CLICK / F1";
         addText(b, fontInfo_, engineButtonX + engineButtonWidth - 10.0f - textWidth(fontInfo_, choiceHint, 1.25f),
                 engineButtonY + 25.0f, 1.25f, choiceHint, muted);
+        // Clickable gearbox selector beneath the engine selector.
+        addRect(b, gearboxButtonX, gearboxButtonY, gearboxButtonWidth, gearboxButtonHeight, panel);
+        addRect(b, gearboxButtonX, gearboxButtonY, gearboxButtonWidth, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+        addText(b, fontInfo_, gearboxButtonX + 12.0f, gearboxButtonY + 7.0f, 1.25f, "GEARBOX", muted);
+        addText(b, fontInfo_, gearboxButtonX + 12.0f, gearboxButtonY + 23.0f, 1.75f, gearboxChoiceLabel_, accent);
+        const std::string gearboxHint = "CLICK / F2";
+        addText(b, fontInfo_, gearboxButtonX + gearboxButtonWidth - 10.0f - textWidth(fontInfo_, gearboxHint, 1.25f),
+                gearboxButtonY + 25.0f, 1.25f, gearboxHint, muted);
         // Tachometer / shift-light strip over the main viewport.
         if (sx > 560.0f) {
             const float stripW = 420.0f;
@@ -2817,10 +2832,15 @@ private:
         y = std::max(y + 2.0f, height - 236.0f);
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
         y += 10.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S THROTTLE / BRAKE  A/D STEER", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "SHIFT CLUTCH  E/Q SHIFT UP/DOWN", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S GAS/BRAKE  A/D STEER  1-4 CAM", muted); y += 19.0f;
+        const char* shiftGuide = "E/Q SHIFT UP/DOWN  AUTO SHIFT";
+        if (gearboxType_ == GearboxType::manual) shiftGuide = "E/Q SHIFT UP/DOWN  SHIFT CLUTCH";
+        else if (gearboxType_ == GearboxType::sequential) shiftGuide = "E/Q SHIFT UP/DOWN  NO CLUTCH";
+        else if (gearboxType_ == GearboxType::dct) shiftGuide = "E/Q OVERRIDE  AUTO SHIFT";
+        else if (gearboxType_ == GearboxType::automatic) shiftGuide = "AUTO SHIFT";
+        addText(b, fontInfo_, sx + 18, y, hudSmall, shiftGuide, muted); y += 19.0f;
         addText(b, fontInfo_, sx + 18, y, hudSmall, "SPACE HANDBRAKE  R REV  BKSP RESET", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "1-4 CAMERA  F1 ENGINE  ESC QUIT", muted);
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "F1 ENGINE  F2 GEARBOX  ESC QUIT", muted);
         // Bottom status.
         const float bottom = height - 88.0f;
         addText(b, fontInfo_, sx + 18, bottom, hudSmall,
@@ -2870,6 +2890,8 @@ private:
     VehicleConfig config_;
     std::string driver_;
     std::string engineChoiceLabel_{"V8"};
+    GearboxType gearboxType_{GearboxType::dct};
+    std::string gearboxChoiceLabel_{"DCT"};
     bool vsync_{};
     std::array<double, 4> visualWheelAngle_{};
     bool cameraInitialized_{};
@@ -2951,6 +2973,14 @@ public:
                 engineChoiceName_ = "CUSTOM";
             }
         }
+        if (options_.autopilot && !options_.gearboxExplicit) options_.gearbox = GearboxType::automatic;
+        gearboxChoice_ = 0;
+        for (std::size_t i = 0; i < gearboxPresets.size(); ++i) {
+            if (gearboxPresets[i].type == options_.gearbox) {
+                gearboxChoice_ = static_cast<int>(i);
+                break;
+            }
+        }
         if (options_.threads == 0) options_.threads = defaultWorkerCount();
         drivePreset_ = options_.preset.empty() ? defaultDrivePreset() : loadDrivePreset(options_.preset);
         trackConfig_ = drivePreset_.track;
@@ -3027,18 +3057,25 @@ public:
             for (auto& key : keys_) key = false;
             keyboardSteer_ = 0.0;
             engineButtonPressed_ = false;
+            gearboxButtonPressed_ = false;
             syncInput();
             return 0;
         case WM_LBUTTONDOWN: {
             const int mx = static_cast<int>(GET_X_LPARAM(lp));
             const int my = static_cast<int>(GET_Y_LPARAM(lp));
-            if (options_.capture.empty() && !finished_
-                && mx >= static_cast<int>(engineButtonX) && mx <= static_cast<int>(engineButtonX + engineButtonWidth)
-                && my >= static_cast<int>(engineButtonY) && my <= static_cast<int>(engineButtonY + engineButtonHeight)) {
-                engineButtonPressed_ = true;
-                return 0;
+            if (options_.capture.empty() && !finished_) {
+                if (mx >= static_cast<int>(engineButtonX) && mx <= static_cast<int>(engineButtonX + engineButtonWidth)
+                    && my >= static_cast<int>(engineButtonY) && my <= static_cast<int>(engineButtonY + engineButtonHeight)) {
+                    engineButtonPressed_ = true;
+                    return 0;
+                }
+                if (mx >= static_cast<int>(gearboxButtonX) && mx <= static_cast<int>(gearboxButtonX + gearboxButtonWidth)
+                    && my >= static_cast<int>(gearboxButtonY) && my <= static_cast<int>(gearboxButtonY + gearboxButtonHeight)) {
+                    gearboxButtonPressed_ = true;
+                    return 0;
+                }
             }
-            engineButtonPressed_ = false;
+            engineButtonPressed_ = gearboxButtonPressed_ = false;
             dragging_ = true;
             lastMouseX_ = mx;
             lastMouseY_ = my;
@@ -3046,13 +3083,19 @@ public:
             return 0;
         }
         case WM_LBUTTONUP: {
-            if (engineButtonPressed_) {
-                engineButtonPressed_ = false;
+            if (engineButtonPressed_ || gearboxButtonPressed_) {
+                const bool enginePressed = engineButtonPressed_;
+                engineButtonPressed_ = gearboxButtonPressed_ = false;
                 const int mx = static_cast<int>(GET_X_LPARAM(lp));
                 const int my = static_cast<int>(GET_Y_LPARAM(lp));
-                if (mx >= static_cast<int>(engineButtonX) && mx <= static_cast<int>(engineButtonX + engineButtonWidth)
+                if (enginePressed
+                    && mx >= static_cast<int>(engineButtonX) && mx <= static_cast<int>(engineButtonX + engineButtonWidth)
                     && my >= static_cast<int>(engineButtonY) && my <= static_cast<int>(engineButtonY + engineButtonHeight))
                     openEngineMenu(mx, my);
+                else if (!enginePressed
+                    && mx >= static_cast<int>(gearboxButtonX) && mx <= static_cast<int>(gearboxButtonX + gearboxButtonWidth)
+                    && my >= static_cast<int>(gearboxButtonY) && my <= static_cast<int>(gearboxButtonY + gearboxButtonHeight))
+                    openGearboxMenu(mx, my);
                 return 0;
             }
             dragging_ = false;
@@ -3108,6 +3151,7 @@ private:
                 renderer_ = std::make_unique<Renderer>(window_, trackConfig_, vehicleConfig_);
                 if (!ghost_.samples.empty()) renderer_->setGhost(ghost_);
                 renderer_->setEngineChoiceLabel(engineChoiceName_);
+                renderer_->setGearboxChoice(options_.gearbox);
                 renderer_->resize(width_, height_);
             } catch (const std::exception& cause) {
                 error_ = cause.what();
@@ -3171,6 +3215,43 @@ private:
         chooseEngine((engineChoice_ + 1) % static_cast<int>(enginePresets.size()));
     }
 
+    void chooseGearbox(int index) {
+        if (!options_.capture.empty() || finished_) return;
+        if (index < 0 || index >= static_cast<int>(gearboxPresets.size())) return;
+        const auto& preset = gearboxPresets[static_cast<std::size_t>(index)];
+        options_.gearbox = preset.type;
+        options_.gearboxExplicit = true;
+        gearboxChoice_ = index;
+        startEngineSession();
+        if (renderer_) {
+            renderer_->resetEngineVisual();
+            renderer_->setGearboxChoice(options_.gearbox);
+        }
+    }
+
+    void cycleGearbox() {
+        if (!options_.capture.empty() || finished_) return;
+        chooseGearbox((gearboxChoice_ + 1) % static_cast<int>(gearboxPresets.size()));
+    }
+
+    void openGearboxMenu(int clientX, int clientY) {
+        if (!options_.capture.empty() || finished_) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        for (std::size_t i = 0; i < gearboxPresets.size(); ++i) {
+            const auto& preset = gearboxPresets[i];
+            const std::wstring name(preset.label.begin(), preset.label.end());
+            const UINT flags = MF_STRING | (static_cast<int>(i) == gearboxChoice_ ? MF_CHECKED : 0);
+            AppendMenuW(menu, flags, static_cast<UINT>(i + 1), name.c_str());
+        }
+        POINT at{clientX, clientY};
+        ClientToScreen(window_, &at);
+        SetForegroundWindow(window_);
+        const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, window_, nullptr);
+        DestroyMenu(menu);
+        if (chosen > 0) chooseGearbox(chosen - 1);
+    }
+
     void openEngineMenu(int clientX, int clientY) {
         if (!options_.capture.empty() || finished_) return;
         HMENU menu = CreatePopupMenu();
@@ -3194,6 +3275,11 @@ private:
         if (first && key == VK_F1) {
             keys_[static_cast<std::size_t>(key)] = false;
             cycleEngine();
+            return;
+        }
+        if (first && key == VK_F2) {
+            keys_[static_cast<std::size_t>(key)] = false;
+            cycleGearbox();
             return;
         }
         if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) {
@@ -3432,7 +3518,7 @@ private:
         out << std::setprecision(9)
             << "scenario=drive3d autopilot=" << (options_.autopilot ? 1 : 0)
             << "\nengine_preset=" << engineChoiceId_
-            << "\ntransmission=" << ((options_.manual && !options_.autopilot) ? "manual" : "automatic")
+            << "\ngearbox=" << gearboxId(options_.gearbox)
             << "\nbackend=opengl\nthreads=" << options_.threads
             << "\nsimulated_s=" << frame_.telemetry.time
             << "\nspeed_kmh=" << frame_.telemetry.speedKmh
@@ -3520,6 +3606,7 @@ private:
     int engineChoice_{};
     std::string engineChoiceId_{"v8"};
     std::string engineChoiceName_{"V8"};
+    int gearboxChoice_{};
     LapGhost ghost_;
     std::unique_ptr<Track> track_;
     double trackLength_{};
@@ -3543,6 +3630,7 @@ private:
     bool finished_{};
     bool dragging_{};
     bool engineButtonPressed_{};
+    bool gearboxButtonPressed_{};
     int lastMouseX_{}, lastMouseY_{};
     std::string error_;
     struct PadState { float throttle{}, brake{}, steer{}, handbrake{}; bool clutch{}; } gamepad_;
@@ -3563,8 +3651,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             const std::wstring option = argv[i];
             if (option == L"--autopilot") { options.autopilot = true; continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
-            if (option == L"--manual") { options.manual = true; continue; }
-            if (option == L"--automatic") { options.manual = false; continue; }
+            if (option == L"--dct") { options.gearbox = GearboxType::dct; options.gearboxExplicit = true; continue; }
+            if (option == L"--manual") { options.gearbox = GearboxType::manual; options.gearboxExplicit = true; continue; }
+            if (option == L"--sequential") { options.gearbox = GearboxType::sequential; options.gearboxExplicit = true; continue; }
+            if (option == L"--automatic") { options.gearbox = GearboxType::automatic; options.gearboxExplicit = true; continue; }
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
@@ -3576,6 +3666,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else if (name == L"inline6") options.engine = "inline6";
                 else if (name == L"boxer6") options.engine = "boxer6";
                 else throw std::invalid_argument("expected engine v8, v8-single-intake, inline4, inline6 or boxer6");
+            }
+            else if (option == L"--gearbox") {
+                const std::wstring value = argv[++i];
+                if (value == L"dct") options.gearbox = GearboxType::dct;
+                else if (value == L"manual") options.gearbox = GearboxType::manual;
+                else if (value == L"sequential") options.gearbox = GearboxType::sequential;
+                else if (value == L"automatic") options.gearbox = GearboxType::automatic;
+                else throw std::invalid_argument("expected gearbox dct, manual, sequential or automatic");
+                options.gearboxExplicit = true;
             }
             else if (option == L"--preset") options.preset = argv[++i];
             else if (option == L"--ghost") options.ghost = argv[++i];
