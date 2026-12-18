@@ -38,6 +38,13 @@ Toolchain used: `../Fluid Sim 3D/.tools` via `-ToolchainRoot`. No compiler is on
 - Latest 3D desktop verification: installed `out/kinetra_drive.exe` 45 s autopilot with preset/ghost completed lap 26.0273 s, 1.000000× physics, 60.00 FPS average, render CPU 2.26 ms, 0 starved audio blocks; 120 s long run completed 4 laps with flying best 23.9066 s, 0.999999× physics, 59.99 FPS, 0 starved/drains, stable ~111–115 MiB working set; `scripts/drive3d_smoke.ps1` chase/front/orbit/engine all pass at ~60 FPS with 0 starved blocks.
 - Warnings: only the pre-existing C4324 padding warning in `src/engine.cpp` (`Engine::Dispatch::Group`).
 
+## Startup exhaust gate: fix noisy start in all recordings (2026-12-18)
+
+- Root cause of the "diarrhea" at the start of every recording (V8 and inline6): the exhaust auto-leveler amplified low-RPM starter cranking/pumping chatter to the same peak target as a running engine; raw exhaust frames were audible at full level from t=0 before the engine caught.
+- Fix: `Acoustics` now keeps a startup gate closed below ~550 RPM, latches once the engine catches and fades the exhaust in over 0.28 s (`runGate_` in `audio.hpp`/`audio.cpp`). Warm/steady-state first states above 550 RPM open immediately so existing steady-state tests are unaffected. V8 and inline6 zero-load physics traces remain byte-identical; V8 audio intentionally changes to remove the same startup chatter.
+- Regression test: `startupAudioGateTest()` in `validation.cpp` verifies initial 300 RPM cranking peak `< 1e-6` and nonzero running output after catch; startup start WAVs now begin near silence and fade in smoothly instead of starting at -17 dBFS chatter.
+- All uploaded FileBrowser audio files (01–07, 10) and both V8/inline6 0–200 videos were regenerated/remuxed with the gated audio; `Kinetra-ljudprov.zip` updated. All regenerated WAVs report 0 clipped frames. Verification: CPU 2/2 (`validation` 20.92 s, `engine_operations` 7.13 s); CUDA 4/4 (`validation` 20.94 s, `engine_operations` 7.39 s, `cuda_parity` 0.19 s, `cuda_engine_conservation` 8.88 s); V8 zero-load trace unchanged (`29BC1ACB...9940F2`).
+
 ## Inline-six acoustic half-order fix (2026-12-18)
 
 - Root cause of the "cow" warble: the V8-tuned `Acoustics` bank profile applied a 0.45 ms delay and 0.86 gain asymmetry (plus ±0.42 m spatial separation) to the two logical 3-cylinder inline-six exhaust groups. That prevented cancellation of the 1.5/4.5/7.5 crank-order half-orders: old inline6 full-load orders 3.0 -16.5, 6.0 -21.6, 4.5 -21.7, 7.5 -21.8 dB; half-order family -17.8 dB vs firing family -14.9 dB.

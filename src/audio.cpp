@@ -533,6 +533,21 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
     previousForce_ = state.mechanicalForce;
     if (state.valveSeatVelocity > 0) seatImpulse_ += 8 * state.valveSeatVelocity;
 
+    // Do not let the exhaust leveler broadcast starter cranking / low-RPM
+    // pumping chatter. Wait until the engine has caught, then fade the
+    // running exhaust in smoothly. If the first state is already running
+    // (steady-state tests or warm sessions), open immediately.
+    const double rpmNow = std::abs(state.rpm());
+    if (firstUpdate_) {
+        firstUpdate_ = false;
+        if (rpmNow > 550.0) {
+            runLatched_ = true;
+            runGate_ = 1.0;
+        }
+    }
+    if (!runLatched_ && rpmNow > 550.0) runLatched_ = true;
+    if (runLatched_) runGate_ = std::min(1.0, runGate_ + dt / 0.28);
+
     const int cylinderCount = std::clamp(state.cylinderCount, 1, EngineState::maxAcousticCylinders);
     const double runnerLength = state.exhaustRunnerLength > 0 ? state.exhaustRunnerLength : runnerReference;
     const double tailLength = state.exhaustTailLength > 0 ? state.exhaustTailLength : tailReference;
@@ -670,6 +685,7 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
             for (int ear = 0; ear < 2; ++ear) {
                 level[ear] = exhaustNotch_[ear][0].process(level[ear], carrierHalf, carrierHalfSin);
                 level[ear] = exhaustNotch_[ear][1].process(level[ear], carrier1, carrier1Sin);
+                level[ear] *= runGate_;
             }
             result.values[result.count++] = {
                 static_cast<float>(softLimit(base.left + level[0])),

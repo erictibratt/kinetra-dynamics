@@ -1768,6 +1768,49 @@ void tireAudioTest() {
           "tire audio decays after slip ends");
 }
 
+void startupAudioGateTest() {
+    constexpr double dt = 1.0 / 48000.0;
+    auto makeState = [](double rpm) {
+        EngineState state;
+        state.cylinderCount = 4;
+        state.cylinderBank.fill(0);
+        state.exhaustRunnerLength = 0.48;
+        state.exhaustTailLength = 1.24;
+        state.omega = rpm * 2.0 * pi / 60.0;
+        state.time = dt;
+        return state;
+    };
+    Acoustics cranking(48000, 1.65, 0, false, false);
+    auto state = makeState(300.0);
+    double earlyPeak = 0.0;
+    for (int i = 0; i < 4800; ++i) {
+        state.exhaustRunnerPressure[0] = 1.0e5 * std::sin(20.0 * state.angle);
+        const auto frames = cranking.update(state);
+        for (int f = 0; f < frames.count; ++f)
+            earlyPeak = std::max({earlyPeak, std::abs(double(frames.values[f].left)),
+                                  std::abs(double(frames.values[f].right))});
+        state.time += dt;
+        state.angle = wrap(state.angle + state.omega * dt, cycle);
+    }
+    metric("startup exhaust gate cranking peak", earlyPeak);
+    check(earlyPeak < 1e-6, "startup audio gate suppresses low-RPM cranking chatter");
+    state.omega = 900.0 * 2.0 * pi / 60.0;
+    double runningPeak = 0.0;
+    for (int i = 0; i < 14400; ++i) {
+        state.exhaustRunnerPressure[0] = 1.0e5 * std::sin(20.0 * state.angle);
+        const auto frames = cranking.update(state);
+        if (i > 7200) {
+            for (int f = 0; f < frames.count; ++f)
+                runningPeak = std::max({runningPeak, std::abs(double(frames.values[f].left)),
+                                        std::abs(double(frames.values[f].right))});
+        }
+        state.time += dt;
+        state.angle = wrap(state.angle + state.omega * dt, cycle);
+    }
+    metric("startup exhaust gate running peak", runningPeak);
+    check(runningPeak > 0.01, "startup audio gate opens after the engine catches");
+}
+
 void replayAndGhost() {
     const auto path = std::filesystem::temp_directory_path() / "kinetra-replay-validation.tmp";
     const auto ghostPath = std::filesystem::temp_directory_path() / "kinetra-ghost-validation.tmp";
@@ -1955,6 +1998,7 @@ int main(int argc, char** argv) {
             vehicle();
             trackTest();
             tireAudioTest();
+            startupAudioGateTest();
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
             driveSession(loadConfig(argv[1]));

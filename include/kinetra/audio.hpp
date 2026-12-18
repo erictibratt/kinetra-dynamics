@@ -160,6 +160,8 @@ private:
     std::array<double, 2> exhaustDelaySamples_{};
     std::array<std::array<OrderNotch, 2>, 2> exhaustNotch_{};
     double exhaustLevelPeak_{}, exhaustLevelGain_{};
+    double runGate_{};
+    bool runLatched_{}, firstUpdate_{true};
     std::array<Butterworth4, 2> outputLowpass_{};
 };
 
