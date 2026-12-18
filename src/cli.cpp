@@ -261,6 +261,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
 int run(int argc, char** argv) {
     std::filesystem::path configFile, wavFile, traceFile, irFile, presetFile, writePresetFile;
     std::filesystem::path recordReplayFile, playReplayFile, ghostFile;
+    std::string enginePreset;
     std::string_view name = "start";
     double seconds = 2.4, fixed = 0, listener = 1.65;
     int rate = 48000;
@@ -272,7 +273,7 @@ int run(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
         if (key == "--help") {
-            std::cout << "kinetra_cli [--config FILE] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
+            std::cout << "kinetra_cli [--config FILE | --engine v8|inline6|inline4] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
@@ -291,6 +292,7 @@ int run(int argc, char** argv) {
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
+        else if (key == "--engine") enginePreset = value;
         else if (key == "--preset") presetFile = value;
         else if (key == "--write-preset") writePresetFile = value;
         else if (key == "--record-replay") recordReplayFile = value;
@@ -334,6 +336,8 @@ int run(int argc, char** argv) {
     }
     if (!validScenario(name) || !(seconds > 0 && seconds < 600) || fixed < 0)
         throw std::invalid_argument("invalid scenario, duration or fixed timestep");
+    if (!configFile.empty() && !enginePreset.empty())
+        throw std::invalid_argument("cannot combine --config and --engine");
     if (!presetFile.empty() && !drive && writePresetFile.empty())
         throw std::invalid_argument("--preset requires --drive, --autopilot or --write-preset");
     if ((!recordReplayFile.empty() || !playReplayFile.empty() || !ghostFile.empty()) && !drive)
@@ -347,7 +351,9 @@ int run(int argc, char** argv) {
         saveDrivePreset(preset, writePresetFile);
         return 0;
     }
-    auto cfg = loadConfig(configFile.empty() ? defaultConfigPath(argv[0]) : configFile);
+    const auto selectedConfig = !enginePreset.empty() ? engineConfigPath(argv[0], enginePreset)
+                                : configFile.empty() ? defaultConfigPath(argv[0]) : configFile;
+    auto cfg = loadConfig(selectedConfig);
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
                         wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine,

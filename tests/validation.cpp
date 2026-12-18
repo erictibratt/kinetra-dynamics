@@ -117,7 +117,26 @@ void mechanics(const std::filesystem::path& file) {
     check(invalidLayout && parseConfig("{}").intakeBranches()==1,"legacy and invalid intake layouts");
     const auto four = loadConfig(file.parent_path() / "inline4.json");
     check(four.banks.size() == 4 && geometry(four)[2].firingAngle == pi, "inline-four configuration");
+    const auto six = loadConfig(file.parent_path() / "inline6.json");
+    const auto sixGeometry = geometry(six);
+    bool inlineStations = sixGeometry.size() == 6;
+    bool inlinePhases = sixGeometry.size() == 6;
+    for (std::size_t i = 0; i < sixGeometry.size(); ++i) {
+        const double expectedStation = six.cylinderSpacing * (static_cast<double>(i) - 2.5);
+        inlineStations = inlineStations && std::abs(sixGeometry[i].station - expectedStation) < 1e-12
+                         && sixGeometry[i].bankAngle == 0.0;
+        if (i < six.firingOrder.size()) {
+            const auto& firing = sixGeometry[static_cast<std::size_t>(six.firingOrder[i] - 1)];
+            inlinePhases = inlinePhases && std::abs(firing.firingAngle - cycle * static_cast<double>(i) / 6.0) < 1e-12;
+        }
+    }
+    check(six.firingOrder.size() == 6 && six.banks.size() == 6 && six.bankAngle == 0
+          && std::abs(six.displacement() - 0.003246) < 2e-5
+          && six.banks[0] == 0 && six.banks[5] == 1 && six.intakeBranches() == 2,
+          "inline-six configuration dimensions and twin exhaust groups");
+    check(inlineStations && inlinePhases, "inline-six uniform cylinder row and even firing phases");
     metric("V8 displacement m3", cfg.displacement());
+    metric("inline-six displacement m3", six.displacement());
 }
 
 Primitive exactSod(double x) {
@@ -523,6 +542,47 @@ void balance(const Engine& engine,Gas initial) {
     metric("coupled gas mass residual kg",std::abs(mass));
     metric("coupled gas energy residual J",std::abs(energy));
     check(std::abs(mass)<2e-10&&std::abs(energy)<5e-5,"pipe/valve/junction mass or energy balance");
+}
+
+void inline6Engine(const std::filesystem::path& file) {
+    const auto cfg = loadConfig(file);
+    Engine engine(cfg);
+    engine.setThreadCount(2);
+    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2);
+    const auto initial = engine.inventory();
+    double peakAudio = 0.0, peakLeft = 0.0, peakRight = 0.0;
+    double peakFlow0 = 0.0, peakFlow1 = 0.0;
+    auto run = [&](double duration, Control input) {
+        const double stop = engine.state().time + duration;
+        while (engine.state().time < stop - 1e-12) {
+            engine.step(input, std::min(stop - engine.state().time, 1.0 / 30000.0));
+            const auto& state = engine.state();
+            peakFlow0 = std::max(peakFlow0, std::abs(state.exhaustFlow[0]));
+            peakFlow1 = std::max(peakFlow1, std::abs(state.exhaustFlow[1]));
+            const auto audio = mixer.update(state);
+            for (int i = 0; i < audio.count; ++i) {
+                const auto frame = audio.values[i];
+                check(std::isfinite(frame.left) && std::isfinite(frame.right), "inline-six audio remains finite");
+                peakLeft = std::max(peakLeft, std::abs(double(frame.left)));
+                peakRight = std::max(peakRight, std::abs(double(frame.right)));
+                peakAudio = std::max({peakAudio, std::abs(double(frame.left)), std::abs(double(frame.right))});
+            }
+        }
+    };
+    run(0.35, {0.35, 0, true, true, {}});
+    run(0.35, {0.55, 0, true, false, {}});
+    engine.refreshFields();
+    balance(engine, initial);
+    metric("inline-six short-run RPM", engine.state().rpm());
+    metric("inline-six twin exhaust peak flow m3/s", std::min(peakFlow0, peakFlow1));
+    metric("inline-six offline audio peak", peakAudio);
+    check(engine.state().rpm() > cfg.starterRpm && engine.balance().combustion > 0.0,
+          "inline-six fires and runs on both exhaust groups");
+    check(peakFlow0 > 1e-5 && peakFlow1 > 1e-5, "inline-six uses both logical exhaust collectors");
+    check(peakAudio > 0.005 && peakAudio < 0.98 && peakLeft > 0.0 && peakRight > 0.0,
+          "inline-six stereo audio is present and bounded");
+    check(engine.profile().firstOrder * 200 < engine.profile().steps && engine.profile().retries == 0,
+          "inline-six short run has no numerical fallback");
 }
 
 void thermalEngine(EngineConfig cfg,bool cuda) {
@@ -1852,6 +1912,7 @@ int main(int argc, char** argv) {
             expansion();
             preparedStepLimit();
             preparedStepLimit(true);
+            inline6Engine(std::filesystem::path(argv[1]).parent_path() / "inline6.json");
             auto cfg=loadConfig(argv[1]);
             workerParity(cfg);
             camPhasing(cfg);

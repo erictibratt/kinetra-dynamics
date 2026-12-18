@@ -65,8 +65,14 @@ std::vector<CylinderGeometry> geometry(const EngineConfig& cfg) {
             part.phase = wrap(part.phase + turn * 2 * pi, cycle);
             part.firingAngle = part.phase;
         }
-        part.station = cfg.cylinderSpacing * (next[part.bank]++ - (sizes[part.bank] - 1) / 2.0);
-        if (sizes[0] && sizes[1]) part.station += part.bank == 0 ? -0.009 : 0.009;
+        if (cfg.bankAngle == 0) {
+            // Inline engines use one continuous cylinder row even when cylinders
+            // are split across two logical exhaust groups.
+            part.station = cfg.cylinderSpacing * (static_cast<double>(i) - (count - 1) / 2.0);
+        } else {
+            part.station = cfg.cylinderSpacing * (next[part.bank]++ - (sizes[part.bank] - 1) / 2.0);
+            if (sizes[0] && sizes[1]) part.station += part.bank == 0 ? -0.009 : 0.009;
+        }
     }
     return result;
 }

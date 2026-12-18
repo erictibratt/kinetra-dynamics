@@ -349,4 +349,15 @@ std::filesystem::path defaultConfigPath(const std::filesystem::path& executable)
     throw std::runtime_error("reference V8 configuration is missing; pass --config or restore configs/v8.json");
 }
 
+std::filesystem::path engineConfigPath(const std::filesystem::path& executable, std::string_view engine) {
+    if (engine != "v8" && engine != "v8-single-intake" && engine != "inline4" && engine != "inline6")
+        throw std::invalid_argument("unknown engine preset; expected v8, v8-single-intake, inline4 or inline6");
+    const auto name = std::string(engine) + ".json";
+    const auto adjacent = executable.parent_path() / "configs" / name;
+    if (std::filesystem::is_regular_file(adjacent)) return adjacent;
+    const auto working = std::filesystem::path("configs") / name;
+    if (std::filesystem::is_regular_file(working)) return working;
+    throw std::runtime_error("engine preset " + std::string(engine) + " is missing; pass --config or restore configs/" + name);
+}
+
 } // namespace kinetra

@@ -197,6 +197,7 @@ struct Hit { RECT where; Action action; };
 
 struct Options {
     std::filesystem::path config, capture, log, ir;
+    std::string engine;
     double seconds{5};
     bool cuda{};
     unsigned threads{0}; // 0 selects defaultWorkerCount() during init.
@@ -306,10 +307,12 @@ int Application::run(HINSTANCE instance,int show) {
 }
 
 void Application::init() {
-    if(options_.config.empty()) {
+    if(!options_.engine.empty()||options_.config.empty()) {
         std::array<wchar_t,32768> executable{};
         const auto count=GetModuleFileNameW(nullptr,executable.data(),static_cast<DWORD>(executable.size()));
-        options_.config=defaultConfigPath(std::wstring_view(executable.data(),count));
+        options_.config=!options_.engine.empty()
+            ? engineConfigPath(std::wstring_view(executable.data(),count),options_.engine)
+            : defaultConfigPath(std::wstring_view(executable.data(),count));
     }
     config_=loadConfig(options_.config);
     if(options_.threads==0) options_.threads=defaultWorkerCount();
@@ -438,7 +441,10 @@ void Application::paint() {
         p.fill(rectangle(20,18,4,30),accent);
         p.str(rectangle(35,12,230,30),L"Kinetra Dynamics",white,p.head);
         p.str(rectangle(35,40,230,16),L"ENGINE TEST BENCH",muted,p.small);
-        const std::wstring label=config_.banks.size()==8?L"4.2 CROSSPLANE V8":std::to_wstring(config_.banks.size())+L"-CYLINDER ENGINE";
+        const std::wstring label=config_.banks.size()==8?L"4.2 CROSSPLANE V8":
+            config_.banks.size()==6&&config_.bankAngle==0?L"3.2 INLINE-6":
+            config_.banks.size()==4&&config_.bankAngle==0?L"INLINE-4":
+            std::to_wstring(config_.banks.size())+L"-CYLINDER ENGINE";
         p.str(rectangle(264,16,260,32),label,accent,p.label);
         p.str(rectangle(524,16,190,32),controls_.paused?L"PAUSED":output_.frame.state.rpm()>100?L"RUNNING":L"READY",
               controls_.paused?amber:accent,p.label);
@@ -974,6 +980,14 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
             const std::wstring option=argv[i];
             if(i+1>=argc) throw std::invalid_argument("missing command-line option value");
             if(option==L"--config") options.config=argv[++i];
+            else if(option==L"--engine") {
+                const std::wstring name=argv[++i];
+                if(name==L"v8") options.engine="v8";
+                else if(name==L"v8-single-intake") options.engine="v8-single-intake";
+                else if(name==L"inline4") options.engine="inline4";
+                else if(name==L"inline6") options.engine="inline6";
+                else throw std::invalid_argument("expected engine v8, v8-single-intake, inline4 or inline6");
+            }
             else if(option==L"--capture") options.capture=argv[++i];
             else if(option==L"--log") options.log=argv[++i];
             else if(option==L"--ir") options.ir=argv[++i];
@@ -999,6 +1013,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
             }
             else throw std::invalid_argument("unknown command-line option");
         }
+        if(!options.config.empty()&&!options.engine.empty())
+            throw std::invalid_argument("cannot combine --config and --engine");
         LocalFree(argv);
         argv=nullptr;
         SetProcessDPIAware();

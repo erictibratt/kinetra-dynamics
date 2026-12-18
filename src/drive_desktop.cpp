@@ -770,13 +770,15 @@ std::string fixed(double value, int decimals = 0) {
 struct VisualEngineInfo {
     bool valid{};
     int count{};
-    double stroke{}, rod{}, bankAngle{};
+    double stroke{}, rod{}, bankAngle{}, bore{0.0845};
     ValveTiming intake{}, exhaust{};
     std::array<double, 16> station{}, bankAngleCyl{}, phase{};
+    std::array<int, 16> cylinderBank{};
 };
 
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
+    std::string engine;
     double seconds{};
     unsigned threads{};
     bool autopilot{};
@@ -887,6 +889,7 @@ private:
             visual.stroke = session.engine().config().stroke;
             visual.rod = session.engine().config().rod;
             visual.bankAngle = session.engine().config().bankAngle;
+            visual.bore = session.engine().config().bore;
             visual.intake = session.engine().config().intake;
             visual.exhaust = session.engine().config().exhaust;
             const auto layout = geometry(session.engine().config());
@@ -894,6 +897,7 @@ private:
                 visual.station[i] = layout[i].station;
                 visual.bankAngleCyl[i] = layout[i].bankAngle;
                 visual.phase[i] = layout[i].phase;
+                visual.cylinderBank[i] = layout[i].bank;
             }
             {
                 std::lock_guard lock(output_->mutex);
@@ -1967,14 +1971,30 @@ private:
             }
         }
         if (info.count > 0) {
-            const float bore = 0.0845f;
+            const float bore = static_cast<float>(info.bore > 0.0 ? info.bore : 0.0845);
+            const bool inlineLayout = std::abs(info.bankAngle) < 1e-6;
+            float minStation = 0.0f, maxStation = 0.0f;
+            for (int i = 0; i < info.count && i < 16; ++i) {
+                if (i == 0) minStation = maxStation = static_cast<float>(info.station[i]);
+                else {
+                    minStation = std::min(minStation, static_cast<float>(info.station[i]));
+                    maxStation = std::max(maxStation, static_cast<float>(info.station[i]));
+                }
+            }
+            const float inlineLength = maxStation - minStation + 0.16f;
             const Color sleeveColor = material(0.48f, 0.54f, 0.60f, 0.22f, 0.88f, 0.24f);
-            for (float sideSign : {-1.0f, 1.0f}) {
-                const float rot = sideSign * 0.5f * static_cast<float>(info.bankAngle * degrees);
-                const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
-                const V3 bankCenter = engineOrigin + axis * 0.15f;
-                carTransparent.box({bankCenter.x, bankCenter.y, bankCenter.z}, {0.19f, 0.075f, 0.12f},
-                    material(0.34f, 0.38f, 0.43f, 0.30f, 0.85f, 0.10f), M4::rotX(rot));
+            if (inlineLayout) {
+                carTransparent.box({engineOrigin.x, engineOrigin.y, engineOrigin.z + 0.15f},
+                    {std::max(0.19f, inlineLength), 0.15f, 0.12f},
+                    material(0.34f, 0.38f, 0.43f, 0.30f, 0.85f, 0.10f));
+            } else {
+                for (float sideSign : {-1.0f, 1.0f}) {
+                    const float rot = sideSign * 0.5f * static_cast<float>(info.bankAngle * degrees);
+                    const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
+                    const V3 bankCenter = engineOrigin + axis * 0.15f;
+                    carTransparent.box({bankCenter.x, bankCenter.y, bankCenter.z}, {0.19f, 0.075f, 0.12f},
+                        material(0.34f, 0.38f, 0.43f, 0.30f, 0.85f, 0.10f), M4::rotX(rot));
+                }
             }
             for (int i = 0; i < info.count && i < 16; ++i) {
                 const float rot = static_cast<float>(info.bankAngleCyl[i]);
@@ -1988,16 +2008,28 @@ private:
             const Color exhaustHeat = material(0.26f, 0.14f, 0.08f, 0.42f, 0.80f);
             const Color chrome = material(0.72f, 0.75f, 0.79f, 0.16f, 0.98f);
             const Color dark = material(0.055f, 0.065f, 0.080f, 0.46f, 0.58f);
-            carOpaque.box({engineOrigin.x, 0.0f, 0.125f}, {0.16f, 0.115f, 0.035f}, intakeMetal);
+            carOpaque.box({engineOrigin.x, 0.0f, 0.125f},
+                          {inlineLayout ? std::max(0.16f, inlineLength * 0.88f) : 0.16f, 0.115f, 0.035f}, intakeMetal);
             for (int i = 0; i < info.count; ++i) {
                 const float x = engineOrigin.x + static_cast<float>(info.station[i]);
-                const float sideSign = info.bankAngleCyl[i] >= 0 ? 1.0f : -1.0f;
-                carOpaque.cylinder({x, sideSign * 0.04f, 0.15f}, {x, sideSign * 0.075f, 0.205f},
-                                   0.020f, 0.016f, 12, intakeMetal);
-                const V3 start{x, sideSign * 0.16f, 0.02f};
-                const V3 middle{x - 0.04f, sideSign * 0.29f, -0.055f};
-                const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
-                carOpaque.tube({start, middle, collector}, 0.016f, exhaustMetal, 10);
+                const float sideSign = inlineLayout
+                    ? (info.cylinderBank[i] == 0 ? -1.0f : 1.0f)
+                    : (info.bankAngleCyl[i] >= 0 ? 1.0f : -1.0f);
+                if (inlineLayout) {
+                    carOpaque.cylinder({x, 0.0f, 0.15f}, {x, 0.0f, 0.205f},
+                                       0.020f, 0.016f, 12, intakeMetal);
+                    const V3 start{x, sideSign * 0.11f, 0.02f};
+                    const V3 middle{x - 0.04f, sideSign * 0.27f, -0.055f};
+                    const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
+                    carOpaque.tube({start, middle, collector}, 0.016f, exhaustMetal, 10);
+                } else {
+                    carOpaque.cylinder({x, sideSign * 0.04f, 0.15f}, {x, sideSign * 0.075f, 0.205f},
+                                       0.020f, 0.016f, 12, intakeMetal);
+                    const V3 start{x, sideSign * 0.16f, 0.02f};
+                    const V3 middle{x - 0.04f, sideSign * 0.29f, -0.055f};
+                    const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
+                    carOpaque.tube({start, middle, collector}, 0.016f, exhaustMetal, 10);
+                }
             }
             for (float sideSign : {-1.0f, 1.0f}) {
                 const V3 collector{engineOrigin.x - 0.08f, sideSign * 0.36f, -0.14f};
@@ -2130,7 +2162,16 @@ private:
         const auto& info = frame.visual;
         const float crankRadius = static_cast<float>(info.stroke * 0.5);
         if (info.valid && info.count > 0) {
-            const float bore = 0.0845f;
+            const float bore = static_cast<float>(info.bore > 0.0 ? info.bore : 0.0845);
+            const bool inlineLayout = std::abs(info.bankAngle) < 1e-6;
+            float minStation = 0.0f, maxStation = 0.0f;
+            for (int i = 0; i < info.count && i < 16; ++i) {
+                if (i == 0) minStation = maxStation = static_cast<float>(info.station[i]);
+                else {
+                    minStation = std::min(minStation, static_cast<float>(info.station[i]));
+                    maxStation = std::max(maxStation, static_cast<float>(info.station[i]));
+                }
+            }
             const float rodF = static_cast<float>(info.rod);
             const Color alloy = material(0.55f, 0.60f, 0.66f, 0.26f, 0.92f);
             const Color steel = material(0.34f, 0.38f, 0.43f, 0.34f, 0.88f);
@@ -2140,13 +2181,21 @@ private:
             const Color red = material(0.65f, 0.045f, 0.035f, 0.35f, 0.30f);
             const Color shaftMetal = material(0.36f, 0.40f, 0.45f, 0.30f, 0.90f);
             const Color cvBoot = material(0.045f, 0.050f, 0.058f, 0.75f, 0.0f);
-            const float crankX0 = engineOrigin.x - 0.21f, crankX1 = engineOrigin.x + 0.21f;
+            const float crankX0 = engineOrigin.x + minStation - 0.063f;
+            const float crankX1 = engineOrigin.x + maxStation + 0.063f;
             carOpaque.cylinder({crankX0, engineOrigin.y, engineOrigin.z}, {crankX1, engineOrigin.y, engineOrigin.z},
                                0.028f, 0.028f, 14, steel);
             const M4 crankRot = M4::rotX(static_cast<float>(engineAngle));
-            for (int i = 0; i < 4; ++i) {
-                const float x = engineOrigin.x - 0.145f + 0.095f * i;
-                carOpaque.box({x, engineOrigin.y, engineOrigin.z}, {0.022f, 0.052f, 0.020f}, steel, crankRot);
+            if (inlineLayout) {
+                for (int i = 0; i < info.count && i < 16; ++i) {
+                    const float x = engineOrigin.x + static_cast<float>(info.station[i]);
+                    carOpaque.box({x, engineOrigin.y, engineOrigin.z}, {0.022f, 0.052f, 0.020f}, steel, crankRot);
+                }
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    const float x = engineOrigin.x - 0.145f + 0.095f * i;
+                    carOpaque.box({x, engineOrigin.y, engineOrigin.z}, {0.022f, 0.052f, 0.020f}, steel, crankRot);
+                }
             }
             for (int i = 0; i < info.count && i < 16; ++i) {
                 const float rot = static_cast<float>(info.bankAngleCyl[i]);
@@ -2373,7 +2422,13 @@ private:
         };
         addText(b, fontInfo_, sx + 18, y, 2.8f, "KINETRA DRIVE", white);
         y += 34.0f;
-        addText(b, fontInfo_, sx + 18, y, 1.75f, "DRIVELINE VIEW  /  14-DOF AWD V8", accent);
+        const bool inlineLabel = frame.visual.valid && std::abs(frame.visual.bankAngle) < 1e-6
+            && (frame.visual.count == 6 || frame.visual.count == 4);
+        const std::string engineLabel = inlineLabel
+            ? (frame.visual.count == 6 ? "INLINE-6" : "INLINE-4")
+            : "V8";
+        addText(b, fontInfo_, sx + 18, y, inlineLabel ? 1.52f : 1.75f,
+                "DRIVELINE VIEW  /  14-DOF AWD " + engineLabel, accent);
         y += 34.0f;
         // Speed and gear.
         addText(b, fontInfo_, sx + 18, y - 4, 4.8f, fixed(frame.telemetry.speedKmh, 1), white);
@@ -2530,10 +2585,12 @@ public:
                                   WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                                   1460, 940, nullptr, nullptr, instance, this);
         if (!window_) throw std::runtime_error("could not create drive window");
-        if (options_.config.empty()) {
+        if (!options_.engine.empty() || options_.config.empty()) {
             std::array<wchar_t, 32768> executable{};
             const auto count = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-            options_.config = defaultConfigPath(std::wstring_view(executable.data(), count));
+            options_.config = !options_.engine.empty()
+                ? engineConfigPath(std::wstring_view(executable.data(), count), options_.engine)
+                : defaultConfigPath(std::wstring_view(executable.data(), count));
         }
         if (options_.threads == 0) options_.threads = defaultWorkerCount();
         DrivePreset preset = options_.preset.empty() ? defaultDrivePreset() : loadDrivePreset(options_.preset);
@@ -3038,6 +3095,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
+            else if (option == L"--engine") {
+                const std::wstring name = argv[++i];
+                if (name == L"v8") options.engine = "v8";
+                else if (name == L"v8-single-intake") options.engine = "v8-single-intake";
+                else if (name == L"inline4") options.engine = "inline4";
+                else if (name == L"inline6") options.engine = "inline6";
+                else throw std::invalid_argument("expected engine v8, v8-single-intake, inline4 or inline6");
+            }
             else if (option == L"--preset") options.preset = argv[++i];
             else if (option == L"--ghost") options.ghost = argv[++i];
             else if (option == L"--log") options.log = argv[++i];
@@ -3061,6 +3126,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else throw std::invalid_argument("expected runner or tailpipe exhaust source");
             } else throw std::invalid_argument("unknown command-line option");
         }
+        if (!options.config.empty() && !options.engine.empty())
+            throw std::invalid_argument("cannot combine --config and --engine");
         LocalFree(argv);
         argv = nullptr;
         SetProcessDPIAware();
