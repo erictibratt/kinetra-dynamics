@@ -23,5 +23,7 @@
   "tail_diameter_m": 0.071,
   "idle_rpm": 850,
   "limit_rpm": 8250,
-  "cell_size_m": 0.020
+  "cell_size_m": 0.020,
+  "sport_wot_upshift_rpm": 8250,
+  "sport_shift_rise_rpm_per_s": 4600
 }

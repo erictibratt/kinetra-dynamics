@@ -21,10 +21,12 @@
 #include <atomic>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -2170,12 +2172,54 @@ void shiftSchedule(const std::filesystem::path& configDir) {
     DriveOptions sport;
     DriveOptions comfort;
     comfort.sportShift = false;
-    auto sportFormula = [](double throttle) {
-        return 4800.0 + 2600.0 * std::clamp((throttle - 0.15) / 0.85, 0.0, 1.0);
-    };
     std::vector<EngineConfig> configs;
     for (const auto& preset : enginePresets)
         configs.push_back(loadConfig(configDir / (std::string(preset.id) + ".json")));
+
+    // Dyno-cache-backed calibration: each preset's optional sport WOT upshift
+    // metadata must match the tractive-force equality point derived from its
+    // cached full-load curve and the shared driveline ratios.
+    std::ifstream cacheInput(configDir / "dyno-curves.csv", std::ios::binary);
+    check(static_cast<bool>(cacheInput), "dyno curve cache exists for shift calibration");
+    std::ostringstream cacheStream;
+    cacheStream << cacheInput.rdbuf();
+    const std::string cacheText = cacheStream.str();
+    const DrivelineConfig defaultDriveline;
+    for (std::size_t p = 0; p < enginePresets.size(); ++p) {
+        const auto& cfg = configs[p];
+        const auto& preset = enginePresets[p];
+        DynoCurve cachedCurve;
+        check(parseDynoCurveCache(cacheText, preset.id, cfg, cachedCurve),
+              "shift calibration dyno cache fingerprint matches preset");
+        const double derivedOptimum = optimalWotUpshiftRpm(cachedCurve, defaultDriveline);
+        metric((std::string(preset.id) + " derived WOT upshift RPM").c_str(), derivedOptimum);
+        metric((std::string(preset.id) + " calibrated WOT upshift RPM").c_str(), cfg.sportWotUpshiftRpm);
+        check(cfg.sportWotUpshiftRpm > 0.0 && cfg.sportShiftRiseRpmPerSecond > 0.0,
+              "preset provides complete sport shift calibration metadata");
+        check(std::abs(derivedOptimum - cfg.sportWotUpshiftRpm) < 1.5,
+              "preset WOT upshift calibration matches dyno curve force equality");
+        auto stripped = cfg;
+        stripped.sportWotUpshiftRpm = 0.0;
+        stripped.sportShiftRiseRpmPerSecond = 0.0;
+        check(dynoConfigFingerprint(stripped) == dynoConfigFingerprint(cfg)
+              && configJson(cfg).find("sport_wot_upshift_rpm") != std::string::npos
+              && configJson(stripped).find("sport_wot_upshift_rpm") == std::string::npos,
+              "shift calibration metadata round-trips without changing dyno cache fingerprint");
+        const auto roundTrip = parseConfig(configJson(cfg));
+        check(roundTrip.sportWotUpshiftRpm == cfg.sportWotUpshiftRpm
+              && roundTrip.sportShiftRiseRpmPerSecond == cfg.sportShiftRiseRpmPerSecond,
+              "engine configuration round-trips shift calibration metadata");
+    }
+    bool partialMetadataRejected = false;
+    try { (void)parseConfig("{\"sport_wot_upshift_rpm\": 7000}"); }
+    catch (const std::invalid_argument&) { partialMetadataRejected = true; }
+    bool outOfRangeMetadataRejected = false;
+    try {
+        (void)parseConfig("{\"idle_rpm\": 850, \"limit_rpm\": 7000, \"sport_wot_upshift_rpm\": 7500, "
+                          "\"sport_shift_rise_rpm_per_s\": 4000}");
+    } catch (const std::invalid_argument&) { outOfRangeMetadataRejected = true; }
+    check(partialMetadataRejected && outOfRangeMetadataRejected,
+          "invalid sport shift calibration metadata is rejected");
 
     // Schedule shape and limiter margins for every engine preset and both
     // automatic and DCT profiles.
@@ -2184,26 +2228,31 @@ void shiftSchedule(const std::filesystem::path& configDir) {
         const auto& preset = enginePresets[p];
         for (const auto gearbox : gearboxes) {
             const std::string prefix = std::string(preset.id) + "/" + std::string(gearboxId(gearbox));
+            const double shiftTime = gearbox == GearboxType::dct ? 0.035 : 0.08;
             const double zero = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 0.0);
             const double light = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 0.15);
             const double low = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 0.35);
             const double mid = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 0.50);
             const double full = automaticUpshiftThresholdRpm(cfg, gearbox, sport, 1.0);
+            const double ceiling = sportLimiterCeilingRpm(cfg, gearbox, sport);
+            const double expectedCeiling = cfg.limitRpm
+                - (0.0125 * cfg.limitRpm + cfg.sportShiftRiseRpmPerSecond * shiftTime);
+            const double expectedLight = std::max(cfg.idleRpm * 2.0, 0.30 * cfg.sportWotUpshiftRpm);
             metric((prefix + " upshift light throttle RPM").c_str(), light);
             metric((prefix + " upshift mid throttle RPM").c_str(), mid);
             metric((prefix + " upshift full throttle RPM").c_str(), full);
-            check(std::abs(zero - 4800.0) < 1e-9 && std::abs(light - 4800.0) < 1e-9,
-                  "light-throttle upshift threshold stays at 4800 RPM");
-            check(std::abs(low - sportFormula(0.35)) < 1e-9
-                  && std::abs(mid - sportFormula(0.50)) < 1e-9,
-                  "modulated-throttle upshift schedule keeps the linear sport curve");
-            check(full <= sport.sportUpshiftRpm + 1e-9
-                  && full <= cfg.limitRpm * 0.95 + 1e-9
-                  && full < cfg.limitRpm - 300.0,
+            check(std::abs(zero - light) < 1e-9 && std::abs(light - expectedLight) < 1e-9
+                  && light > 1800.0 && light < 3000.0,
+                  "light-throttle sport upshift threshold uses the per-engine light anchor");
+            check(std::abs(ceiling - expectedCeiling) < 1e-6
+                  && std::abs(full - std::min(cfg.sportWotUpshiftRpm, ceiling)) < 1e-9
+                  && std::abs(sportWotUpshiftRequestRpm(cfg, gearbox, sport) - full) < 1e-9,
+                  "full-throttle request derives from calibration, override and shift-time limiter margin");
+            check(full <= cfg.limitRpm * 0.975 + 1e-9,
                   "full-throttle upshift threshold is safely below the configured limiter");
-            if (cfg.limitRpm >= 8000.0)
-                check(std::abs(full - sport.sportUpshiftRpm) < 1e-9,
-                      "full-throttle threshold keeps the configured sport cap where the limiter allows");
+            const double expectedMid = light + (full - light) * ((0.50 - 0.15) / 0.85);
+            check(std::abs(mid - expectedMid) < 1e-9 && low > light && low < mid && mid < full,
+                  "partial-throttle sport schedule is a smooth monotonic ramp");
             bool monotonic = true;
             double previous = 0.0;
             for (int i = 0; i <= 100; ++i) {
@@ -2213,16 +2262,79 @@ void shiftSchedule(const std::filesystem::path& configDir) {
                 previous = value;
             }
             check(monotonic, "upshift threshold is monotonic and below the limiter");
+            const double downshift = sportDownshiftThresholdRpm(cfg, sport);
+            const double kickdown = sportKickdownThresholdRpm(cfg, sport);
+            const double targetUpper = sportDownshiftTargetUpperRpm(cfg, gearbox, sport, 0.0);
+            const double kickdownUpper = sportDownshiftTargetUpperRpm(cfg, gearbox, sport, 1.0);
+            check(std::abs(downshift - std::max(cfg.idleRpm * 1.5, 0.50 * cfg.sportWotUpshiftRpm)) < 1e-6
+                  && downshift > 3200.0 && downshift < full
+                  && kickdown > downshift && kickdown < full,
+                  "sport downshift and kickdown thresholds scale with the engine optimum");
+            check(targetUpper <= std::min(0.88 * cfg.sportWotUpshiftRpm, ceiling) + 1e-6
+                  && targetUpper < cfg.limitRpm * 0.985,
+                  "downshift target ceiling stays in the sporty band and clear of the limiter");
+            check(kickdownUpper <= 0.90 * full + 1e-6 && kickdownUpper <= targetUpper + 1e-6,
+                  "kickdown target bound preserves hysteresis below the upshift threshold");
             const double comfortRpm = automaticUpshiftThresholdRpm(cfg, gearbox, comfort, 1.0);
-            check(comfortRpm <= 6200.0 + 1e-9 && comfortRpm <= cfg.limitRpm * 0.92 + 1e-9
-                  && comfortRpm < cfg.limitRpm - 300.0,
-                  "comfort schedule shares the limiter-safe ceiling");
+            const double comfortLight = automaticUpshiftThresholdRpm(cfg, gearbox, comfort, 0.15);
+            check(std::abs(comfortRpm - 6200.0) < 1e-9 && std::abs(comfortLight - 6200.0) < 1e-9
+                  && comfortRpm <= cfg.limitRpm * 0.92 + 1e-9 && comfortRpm < cfg.limitRpm - 300.0,
+                  "comfort schedule keeps the previous 6200 RPM target and limiter-safe ceiling");
         }
         const double automaticFull = automaticUpshiftThresholdRpm(
             cfg, GearboxType::automatic, sport, 1.0);
         const double dctFull = automaticUpshiftThresholdRpm(cfg, GearboxType::dct, sport, 1.0);
         check(dctFull >= automaticFull - 1e-9,
               "shorter DCT shift allows at least the automatic upshift threshold");
+        if (cfg.sportWotUpshiftRpm >= cfg.limitRpm - 1e-9) {
+            check(automaticFull > 7400.0 && dctFull > 7400.0,
+                  "limiter-peak engines raise full-throttle upshift above the former flat 7400 RPM cap");
+        } else {
+            check(std::abs(automaticFull - cfg.sportWotUpshiftRpm) < 1e-9
+                  && std::abs(dctFull - cfg.sportWotUpshiftRpm) < 1e-9
+                  && automaticFull < cfg.limitRpm - 300.0,
+                  "lower-revving engine shifts at its derived tractive-force optimum below the limiter");
+        }
+    }
+
+    // Custom engine configurations without calibration metadata fall back to a
+    // conservative limiter-capped schedule derived from configured idle/limiter.
+    {
+        auto custom = configs[0];
+        custom.sportWotUpshiftRpm = 0.0;
+        custom.sportShiftRiseRpmPerSecond = 0.0;
+        for (const auto gearbox : gearboxes) {
+            const double shiftTime = gearbox == GearboxType::dct ? 0.035 : 0.08;
+            const double full = automaticUpshiftThresholdRpm(custom, gearbox, sport, 1.0);
+            const double light = automaticUpshiftThresholdRpm(custom, gearbox, sport, 0.0);
+            const double expectedCeiling = custom.limitRpm
+                - (0.05 * custom.limitRpm + 2500.0 * shiftTime);
+            check(std::abs(full - expectedCeiling) < 1e-6 && light < full
+                  && full < custom.limitRpm - 300.0,
+                  "uncalibrated custom engine uses limiter-capped fallback schedule");
+            bool monotonic = true;
+            double previous = 0.0;
+            for (int i = 0; i <= 100; ++i) {
+                const double value = automaticUpshiftThresholdRpm(custom, gearbox, sport, i / 100.0);
+                if (value + 1e-9 < previous) monotonic = false;
+                previous = value;
+            }
+            check(monotonic, "fallback sport schedule is monotonic");
+        }
+        DriveOptions overrideOptions;
+        overrideOptions.sportUpshiftRpm = 6000.0;
+        overrideOptions.sportDownshiftRpm = 2800.0;
+        check(std::abs(sportDownshiftThresholdRpm(custom, overrideOptions) - 2800.0) < 1e-9
+              && std::abs(sportWotUpshiftRequestRpm(custom, GearboxType::dct, overrideOptions) - 6000.0) < 1e-9,
+              "explicit sport shift overrides remain supported");
+        bool badOptionsRejected = false;
+        try {
+            DriveOptions bad;
+            bad.sportUpshiftRpm = 5000.0;
+            bad.sportDownshiftRpm = 6000.0;
+            DriveSession rejected(custom, {}, {}, defaultTrackConfig(), bad);
+        } catch (const std::invalid_argument&) { badOptionsRejected = true; }
+        check(badOptionsRejected, "invalid sport shift override pair is rejected");
     }
 
     // Full-throttle launch integration: every engine preset under automatic and
@@ -2237,6 +2349,7 @@ void shiftSchedule(const std::filesystem::path& configDir) {
             options.threads = 4;
             DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
             const double threshold = automaticUpshiftThresholdRpm(cfg, gearbox, options, 1.0);
+            const double shiftTime = gearbox == GearboxType::dct ? 0.035 : 0.08;
             DriverInput launch;
             launch.throttle = 1.0;
             double requestRpm = 0.0, engagedRpm = 0.0, peakRpm = 0.0, engageTime = -1.0;
@@ -2266,13 +2379,91 @@ void shiftSchedule(const std::filesystem::path& configDir) {
             check(requested && engaged && session.gear() > 1,
                   "full-throttle launch upshifts for every engine preset");
             check(requestRpm >= threshold - 100.0 && requestRpm <= threshold + 200.0,
-                  "full-throttle upshift requests at the capped threshold");
+                  "full-throttle upshift requests at the calibrated threshold");
             check(engagedRpm < cfg.limitRpm && peakRpm < cfg.limitRpm
                   && cfg.limitRpm - peakRpm > 0.01 * cfg.limitRpm && !limiterSeen,
                   "full-throttle upshift stays clear of the configured limiter");
+            check(peakRpm <= threshold + cfg.sportShiftRiseRpmPerSecond * shiftTime + 40.0,
+                  "full-throttle shift transient stays within the calibrated rise allowance");
             check(session.engine().profile().retries == 0,
                   "full-throttle upshift launch engine stability");
         }
+    }
+
+    // Comfort schedule launch integration: the legacy 6200 RPM full-throttle
+    // target still shifts safely under automatic control.
+    {
+        const auto& cfg = configs[0];
+        DriveOptions comfortLaunch;
+        comfortLaunch.gearbox = GearboxType::automatic;
+        comfortLaunch.sportShift = false;
+        comfortLaunch.threads = 4;
+        DriveSession session(cfg, {}, {}, defaultTrackConfig(), comfortLaunch);
+        DriverInput launch;
+        launch.throttle = 1.0;
+        bool requested = false, limiterSeen = false;
+        double requestRpm = 0.0;
+        for (int i = 0; i < 2400; ++i) {
+            session.advance(launch, dt);
+            limiterSeen = limiterSeen || session.engineState().limiter;
+            const auto telemetry = session.telemetry();
+            if (!requested && telemetry.targetGear > 1) {
+                requested = true;
+                requestRpm = telemetry.rpm;
+                break;
+            }
+        }
+        metric("comfort V8 upshift request RPM", requestRpm);
+        check(requested && std::abs(requestRpm - 6200.0) < 150.0 && !limiterSeen
+              && session.engine().profile().retries == 0,
+              "comfort schedule upshifts near 6200 RPM without limiter activity");
+    }
+
+    // Sport braking downshift integration: accelerate a V8 automatic on the
+    // drag strip, brake, and verify a multi-gear downshift keeps predicted
+    // engine speed in the sport band below the limiter without upshift hunting.
+    {
+        const auto& cfg = configs[0];
+        const auto drag = loadDrivePreset(configDir / "r8-drag.json");
+        DriveOptions options;
+        options.gearbox = GearboxType::automatic;
+        options.threads = 4;
+        DriveSession session(cfg, drag.driveline, drag.vehicle, drag.track, options);
+        DriverInput launch;
+        launch.throttle = 1.0;
+        int preBrakeGear = 1;
+        for (int i = 0; i < 1400; ++i) {
+            session.advance(launch, dt);
+            preBrakeGear = session.gear();
+        }
+        const double speedAtBrake = session.telemetry().speedKmh;
+        DriverInput braking;
+        braking.brake = 1.0;
+        bool downshifted = false, overRev = false, limiterSeen = false, upshiftDuringBrake = false;
+        int lastGear = session.gear();
+        for (int i = 0; i < 500; ++i) {
+            session.advance(braking, dt);
+            const auto telemetry = session.telemetry();
+            limiterSeen = limiterSeen || session.engineState().limiter;
+            if (telemetry.gear < lastGear) {
+                downshifted = true;
+                const int target = telemetry.targetGear > 0 ? telemetry.targetGear : telemetry.gear;
+                const double ratio = std::abs(session.driveline().config().totalRatio(target));
+                const double predictedRpm = telemetry.speed / session.vehicle().config().tire.radius
+                                          * ratio * 60.0 / (2.0 * pi);
+                if (predictedRpm > cfg.limitRpm - 0.10 * cfg.limitRpm) overRev = true;
+            }
+            if (telemetry.gear > lastGear) upshiftDuringBrake = true;
+            lastGear = telemetry.gear;
+            if (telemetry.rpm > cfg.limitRpm - 0.01 * cfg.limitRpm) overRev = true;
+        }
+        metric("sport braking downshift start speed km/h", speedAtBrake);
+        metric("sport braking downshift final gear", static_cast<double>(session.gear()));
+        check(preBrakeGear >= 3 && downshifted && session.gear() < preBrakeGear,
+              "sport braking downshifts from high gear without over-revving");
+        check(!overRev && !limiterSeen && !upshiftDuringBrake
+              && session.engine().profile().retries == 0,
+              "sport braking downshift stays below the limiter without hunting");
     }
 }
 

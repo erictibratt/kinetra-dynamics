@@ -13,5 +13,7 @@
   "limit_rpm": 7300,
   "crank_inertia_kg_m2": 0.16,
   "flywheel_inertia_kg_m2": 0.10,
-  "plenum_m3": 0.0025
+  "plenum_m3": 0.0025,
+  "sport_wot_upshift_rpm": 6637.19,
+  "sport_shift_rise_rpm_per_s": 2500
 }

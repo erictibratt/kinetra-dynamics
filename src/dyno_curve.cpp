@@ -38,7 +38,7 @@ const DynoCurvePoint* DynoCurve::maxPowerPoint() const noexcept {
 }
 
 std::uint64_t dynoConfigFingerprint(const EngineConfig& config) {
-    const std::string canonical = configJson(config);
+    const std::string canonical = configPhysicsJson(config);
     std::uint64_t hash = 14695981039346656037ull;
     for (const unsigned char byte : canonical) {
         hash ^= static_cast<std::uint64_t>(byte);
@@ -52,6 +52,79 @@ std::string dynoConfigFingerprintHex(std::uint64_t fingerprint) {
     out.imbue(std::locale::classic());
     out << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << fingerprint;
     return out.str();
+}
+
+namespace {
+bool sampleDynoPower(const std::vector<DynoCurvePoint>& points, double rpm, double& powerW) {
+    if (points.empty() || !std::isfinite(rpm) || rpm < points.front().rpm - 1e-9
+        || rpm > points.back().rpm + 1e-9)
+        return false;
+    if (rpm <= points.front().rpm) { powerW = points.front().powerW; return true; }
+    if (rpm >= points.back().rpm) { powerW = points.back().powerW; return true; }
+    const auto upper = std::lower_bound(points.begin(), points.end(), rpm,
+        [](const DynoCurvePoint& point, double value) { return point.rpm < value; });
+    if (upper == points.begin()) { powerW = upper->powerW; return true; }
+    const auto& hi = *upper;
+    const auto& lo = *(upper - 1);
+    const double span = hi.rpm - lo.rpm;
+    if (!(span > 0.0)) { powerW = hi.powerW; return true; }
+    const double fraction = std::clamp((rpm - lo.rpm) / span, 0.0, 1.0);
+    powerW = lo.powerW + fraction * (hi.powerW - lo.powerW);
+    return true;
+}
+} // namespace
+
+double optimalWotUpshiftRpm(const DynoCurve& curve, const DrivelineConfig& driveline) {
+    const auto& points = curve.points;
+    if (points.size() < 2) return 0.0;
+    const int gears = driveline.gearCount();
+    if (gears < 2) return 0.0;
+    for (std::size_t i = 1; i < points.size(); ++i)
+        if (!(points[i].rpm > points[i - 1].rpm) || !std::isfinite(points[i].powerW)) return 0.0;
+    const double scanStart = points.front().rpm;
+    const double scanEnd = points.back().rpm;
+    constexpr double stepRpm = 0.5;
+    double bestCrossing = 0.0;
+    for (int gear = 1; gear < gears; ++gear) {
+        const double currentRatio = std::abs(driveline.totalRatio(gear));
+        const double nextRatio = std::abs(driveline.totalRatio(gear + 1));
+        if (!(currentRatio > 0.0) || !(nextRatio > 0.0)) continue;
+        const double postRatio = nextRatio / currentRatio;
+        if (!(postRatio > 0.0 && postRatio < 1.0)) continue;
+        const double start = std::max(scanStart, scanStart / postRatio);
+        if (!(scanEnd > start)) continue;
+        bool havePrevious = false;
+        double previousRpm = 0.0;
+        double previousDifference = 0.0;
+        for (double rpm = start; ; rpm += stepRpm) {
+            const double r = std::min(rpm, scanEnd);
+            double currentPower = 0.0, nextPower = 0.0;
+            if (sampleDynoPower(points, r, currentPower)
+                && sampleDynoPower(points, r * postRatio, nextPower)) {
+                const double difference = currentPower - nextPower;
+                if (havePrevious && previousDifference >= 0.0 && difference < 0.0) {
+                    const double denominator = previousDifference - difference;
+                    const double root = denominator > 0.0
+                        ? previousRpm + (r - previousRpm) * (previousDifference / denominator) : r;
+                    bestCrossing = std::max(bestCrossing, root);
+                    break;
+                }
+                if (havePrevious && previousDifference > 0.0 && difference == 0.0) {
+                    bestCrossing = std::max(bestCrossing, r);
+                    break;
+                }
+                havePrevious = true;
+                previousRpm = r;
+                previousDifference = difference;
+            }
+            if (r >= scanEnd - 1e-12) break;
+        }
+    }
+    if (bestCrossing > 0.0) {
+        if (curve.limitRpm > 0.0) bestCrossing = std::min(bestCrossing, curve.limitRpm);
+        return bestCrossing;
+    }
+    return curve.limitRpm > 0.0 ? curve.limitRpm : scanEnd;
 }
 
 namespace {

@@ -43,9 +43,9 @@ struct DriveOptions {
     double steeringYawRateGain{0.12}; // rad of front steer per rad/s yaw-rate error
     double steeringYawIntegralGain{0.25}; // rad of front steer per integrated rad/s error
     double steeringYawTrimLimit{0.14}; // rad, maximum yaw-rate steering correction
-    bool sportShift{true};          // sporty shift schedule; false keeps the older comfort schedule
-    double sportUpshiftRpm{7400.0}; // full-throttle upshift speed
-    double sportDownshiftRpm{3200.0}; // braking downshift speed in current gear
+    bool sportShift{true};          // sporty shift schedule; false keeps the comfort schedule
+    double sportUpshiftRpm{0.0};    // explicit full-throttle override; 0 = engine shift calibration
+    double sportDownshiftRpm{0.0};  // explicit braking-downshift override; 0 = engine shift calibration
     double revMatchBlipGain{0.0015}; // throttle fraction per rpm of downshift matching error
     unsigned threads{};             // 0 keeps engine defaults
     bool cuda{};
@@ -72,11 +72,36 @@ struct DriverInput {
     bool reverse{};      // direct reverse-gear request (only engages near standstill)
 };
 
-// Upshift threshold used by automatic and DCT gearboxes. The sport curve
-// is 4800 RPM at <=15% throttle rising linearly to full throttle, bounded by
-// the configured sport upshift RPM and by a limiter margin that includes the
-// RPM rise expected while the shift timer runs. Manual/sequential modes ignore it.
+// Sport/automatic/DCT shift calibration helpers (pure functions; manual and
+// sequential modes do not use the automatic schedule):
+// - EngineConfig optional fields sportWotUpshiftRpm and
+//   sportShiftRiseRpmPerSecond provide model-derived per-engine calibration.
+//   Missing calibration falls back to a conservative limiter-capped schedule.
+// - Sport upshift schedule: light-throttle anchor = max(2*idle, 0.30*optimum),
+//   linearly rising to the full-throttle request between 15% and 100% throttle.
+// - Full-throttle request = min(optimum/override, limiter ceiling), where the
+//   ceiling reserves 1.25% of the limiter plus the calibrated per-engine shift
+//   rise rate times the active gearbox shift time (0.08 s automatic, 0.035 s DCT).
+// - Comfort schedule (sportShift=false) keeps the previous 6200 RPM target and
+//   its conservative limiter cap.
+// - Sport downshift/kickdown thresholds and target ceilings derive from the
+//   same engine optimum; kickdown candidates are also bounded below 90% of the
+//   current throttle upshift threshold to avoid hunting.
+[[nodiscard]] double sportLimiterCeilingRpm(const EngineConfig& engineConfig,
+                                            GearboxType gearbox,
+                                            const DriveOptions& options);
+[[nodiscard]] double sportWotUpshiftRequestRpm(const EngineConfig& engineConfig,
+                                               GearboxType gearbox,
+                                               const DriveOptions& options);
 [[nodiscard]] double automaticUpshiftThresholdRpm(const EngineConfig& engineConfig,
+                                                  GearboxType gearbox,
+                                                  const DriveOptions& options,
+                                                  double throttle);
+[[nodiscard]] double sportDownshiftThresholdRpm(const EngineConfig& engineConfig,
+                                                const DriveOptions& options);
+[[nodiscard]] double sportKickdownThresholdRpm(const EngineConfig& engineConfig,
+                                               const DriveOptions& options);
+[[nodiscard]] double sportDownshiftTargetUpperRpm(const EngineConfig& engineConfig,
                                                   GearboxType gearbox,
                                                   const DriveOptions& options,
                                                   double throttle);

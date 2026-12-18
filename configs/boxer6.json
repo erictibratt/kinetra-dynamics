@@ -66,5 +66,7 @@
   "cell_size_m": 0.02,
   "intake_flap_open_rpm": 3600,
   "intake_flap_open_pedal": 0.42,
-  "intake_flap_response_s": 0.09
+  "intake_flap_response_s": 0.09,
+  "sport_wot_upshift_rpm": 9000,
+  "sport_shift_rise_rpm_per_s": 17000
 }

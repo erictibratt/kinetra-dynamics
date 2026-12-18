@@ -28,19 +28,29 @@ struct GearboxProfile {
     double overrideHoldSeconds{0.0};
 };
 
-constexpr double lightThrottleUpshiftRpm = 4800.0;
-constexpr double fullThrottleUpshiftSpanRpm = 2600.0;
 constexpr double sportThrottleStart = 0.15;
+constexpr double sportLightThrottleOptimumFraction = 0.30;
+constexpr double sportLimiterSafetyFraction = 0.0125;
+constexpr double sportDownshiftOptimumFraction = 0.50;
+constexpr double sportKickdownOptimumFraction = 0.58;
+constexpr double sportDownshiftBandTopFraction = 0.88;
+constexpr double sportKickdownHysteresisFraction = 0.90;
 constexpr double comfortUpshiftRpm = 6200.0;
-// Full-throttle upshift ceiling below the configured limiter. The engine is
-// unloaded while the shift timer runs and revs continue to rise from trapped
-// charge/combustion before the rev cut and clutch re-engagement. Reserve a 5%
-// limiter margin plus 2500 RPM/s of shift-time rise allowance (measured
-// inline-four shift-timer rise is ~2500 RPM/s) so the request and engaged gear
-// stay clear of the limiter without pulling healthy engines far below the
-// configured sport cap.
-constexpr double limiterUpshiftMarginFraction = 0.05;
-constexpr double shiftRpmRiseAllowance = 2500.0; // RPM per second of shift time
+// Comfort (sportShift=false) keeps the previous fixed 6200 RPM target and the
+// original conservative limiter ceiling (5% limiter + 2500 RPM/s of shift time).
+// The same ceiling is used as the fallback for custom engine configurations
+// without sport-shift calibration metadata.
+constexpr double comfortLimiterMarginFraction = 0.05;
+constexpr double comfortShiftRiseAllowance = 2500.0; // RPM per second of shift time
+
+bool hasSportShiftCalibration(const EngineConfig& engineConfig) {
+    return engineConfig.sportWotUpshiftRpm > 0.0 && engineConfig.sportShiftRiseRpmPerSecond > 0.0;
+}
+
+double sportOptimumRpm(const EngineConfig& engineConfig) {
+    return hasSportShiftCalibration(engineConfig) ? engineConfig.sportWotUpshiftRpm
+                                                  : engineConfig.limitRpm;
+}
 
 constexpr GearboxProfile gearboxProfile(GearboxType type) {
     switch (type) {
@@ -93,19 +103,81 @@ bool parseGearbox(std::string_view id, GearboxType& result) {
     return false;
 }
 
+double sportLimiterCeilingRpm(const EngineConfig& engineConfig, GearboxType gearbox,
+                              const DriveOptions&) {
+    const auto profile = gearboxProfile(gearbox);
+    double limiterMarginRpm{};
+    if (hasSportShiftCalibration(engineConfig)) {
+        // Engine-specific worst-case shift-transient rise per second of shift
+        // time plus a 1.25% configured-limiter safety margin.
+        limiterMarginRpm = engineConfig.limitRpm * sportLimiterSafetyFraction
+                         + engineConfig.sportShiftRiseRpmPerSecond * profile.shiftTime;
+    } else {
+        limiterMarginRpm = engineConfig.limitRpm * comfortLimiterMarginFraction
+                         + comfortShiftRiseAllowance * profile.shiftTime;
+    }
+    return std::max(engineConfig.idleRpm, engineConfig.limitRpm - limiterMarginRpm);
+}
+
+double sportWotUpshiftRequestRpm(const EngineConfig& engineConfig, GearboxType gearbox,
+                                 const DriveOptions& options) {
+    const double ceilingRpm = sportLimiterCeilingRpm(engineConfig, gearbox, options);
+    const double optimumRpm = sportOptimumRpm(engineConfig);
+    const double desiredRpm = options.sportUpshiftRpm > 0.0 ? options.sportUpshiftRpm : optimumRpm;
+    return std::min(desiredRpm, ceilingRpm);
+}
+
 double automaticUpshiftThresholdRpm(const EngineConfig& engineConfig, GearboxType gearbox,
                                      const DriveOptions& options, double throttle) {
     const auto profile = gearboxProfile(gearbox);
-    const double limiterMarginRpm = engineConfig.limitRpm * limiterUpshiftMarginFraction
-                                  + shiftRpmRiseAllowance * profile.shiftTime;
-    const double limiterCeilingRpm = engineConfig.limitRpm - limiterMarginRpm;
+    if (!options.sportShift) {
+        const double limiterMarginRpm = engineConfig.limitRpm * comfortLimiterMarginFraction
+                                      + comfortShiftRiseAllowance * profile.shiftTime;
+        const double limiterCeilingRpm = std::max(engineConfig.idleRpm,
+                                                  engineConfig.limitRpm - limiterMarginRpm);
+        return std::min(comfortUpshiftRpm, limiterCeilingRpm);
+    }
+    const double wotRpm = sportWotUpshiftRequestRpm(engineConfig, gearbox, options);
+    const double optimumRpm = sportOptimumRpm(engineConfig);
+    const double minimumLightRpm = engineConfig.idleRpm * 2.0;
+    const double lightRpm = std::min(wotRpm, std::clamp(
+        sportLightThrottleOptimumFraction * optimumRpm, minimumLightRpm, std::max(minimumLightRpm, wotRpm)));
+    const double throttleValue = std::isfinite(throttle) ? throttle : 0.0;
     const double throttleFraction = std::clamp(
-        (throttle - sportThrottleStart) / (1.0 - sportThrottleStart), 0.0, 1.0);
-    const double requestedRpm = options.sportShift
-        ? std::min(options.sportUpshiftRpm,
-                   lightThrottleUpshiftRpm + fullThrottleUpshiftSpanRpm * throttleFraction)
-        : comfortUpshiftRpm;
-    return std::min(requestedRpm, limiterCeilingRpm);
+        (throttleValue - sportThrottleStart) / (1.0 - sportThrottleStart), 0.0, 1.0);
+    return lightRpm + (wotRpm - lightRpm) * throttleFraction;
+}
+
+double sportDownshiftThresholdRpm(const EngineConfig& engineConfig, const DriveOptions& options) {
+    if (options.sportDownshiftRpm > 0.0) return options.sportDownshiftRpm;
+    const double optimumRpm = sportOptimumRpm(engineConfig);
+    const double lowerRpm = engineConfig.idleRpm * 1.5;
+    const double upperRpm = std::max(lowerRpm, 0.85 * optimumRpm);
+    return std::clamp(sportDownshiftOptimumFraction * optimumRpm, lowerRpm, upperRpm);
+}
+
+double sportKickdownThresholdRpm(const EngineConfig& engineConfig, const DriveOptions& options) {
+    const double optimumRpm = sportOptimumRpm(engineConfig);
+    const double lowerRpm = std::max(sportDownshiftThresholdRpm(engineConfig, options),
+                                     engineConfig.idleRpm * 1.6);
+    const double upperRpm = std::max(lowerRpm, 0.85 * optimumRpm);
+    return std::clamp(sportKickdownOptimumFraction * optimumRpm, lowerRpm, upperRpm);
+}
+
+double sportDownshiftTargetUpperRpm(const EngineConfig& engineConfig, GearboxType gearbox,
+                                    const DriveOptions& options, double throttle) {
+    const double optimumRpm = sportOptimumRpm(engineConfig);
+    const double ceilingRpm = sportLimiterCeilingRpm(engineConfig, gearbox, options);
+    const double bandTopRpm = std::max(engineConfig.idleRpm * 1.2,
+        std::min(sportDownshiftBandTopFraction * optimumRpm, ceilingRpm));
+    const double throttleValue = std::isfinite(throttle) ? throttle : 0.0;
+    if (throttleValue > 0.65) {
+        const double hysteresisRpm = std::max(engineConfig.idleRpm * 1.2,
+            sportKickdownHysteresisFraction
+                * automaticUpshiftThresholdRpm(engineConfig, gearbox, options, throttleValue));
+        return std::min(bandTopRpm, hysteresisRpm);
+    }
+    return bandTopRpm;
 }
 
 TrackConfig defaultTrackConfig() {
@@ -152,8 +224,10 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
           && options_.steeringUndersteerGradient >= 0 && options_.steeringUndersteerGradient < 0.02
           && options_.steeringYawRateGain >= 0 && options_.steeringYawIntegralGain >= 0
           && options_.steeringYawTrimLimit >= 0 && options_.steeringYawTrimLimit <= 0.5
-          && options_.sportUpshiftRpm > 1000 && options_.sportUpshiftRpm < 9000
-          && options_.sportDownshiftRpm > 500 && options_.sportDownshiftRpm < options_.sportUpshiftRpm
+          && options_.sportUpshiftRpm >= 0 && options_.sportUpshiftRpm <= 20000
+          && options_.sportDownshiftRpm >= 0 && options_.sportDownshiftRpm <= 20000
+          && (options_.sportUpshiftRpm == 0 || options_.sportDownshiftRpm == 0
+              || options_.sportDownshiftRpm < options_.sportUpshiftRpm)
           && options_.revMatchBlipGain >= 0 && options_.revMatchBlipGain <= 0.05
           && options_.vehicleStep >= 1.0 / 30000.0 && options_.vehicleStep <= 0.005
           && std::isfinite(options_.seededBestLap) && options_.seededBestLap >= 0.0))
@@ -321,16 +395,24 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
                 && std::abs(drivelineOutput_.slip) < 2.0;
             const double upshiftRpm = automaticUpshiftThresholdRpm(
                 engine_->config(), options_.gearbox, options_, input.throttle);
-            const double brakeDownshiftRpm = options_.sportShift ? options_.sportDownshiftRpm : 1850.0;
+            const double brakeDownshiftRpm = options_.sportShift
+                ? sportDownshiftThresholdRpm(engine_->config(), options_) : 1850.0;
+            const double kickdownRpm = options_.sportShift
+                ? sportKickdownThresholdRpm(engine_->config(), options_) : 3500.0;
+            const double downshiftTargetUpper = options_.sportShift
+                ? sportDownshiftTargetUpperRpm(engine_->config(), options_.gearbox, options_, input.throttle)
+                : 6200.0;
+            const double upshiftActiveThrottle = options_.sportShift ? 0.05 : 0.15;
             if (locked) {
-                if (input.throttle > 0.15 && rpm > upshiftRpm
+                if (input.throttle > upshiftActiveThrottle && rpm > upshiftRpm
                     && gear_ < driveline_.config().gearCount())
                     request(gear_ + 1);
                 else if (gear_ > 1 && input.brake > 0.05 && rpm < brakeDownshiftRpm) {
-                    const int target = options_.sportShift ? downshiftCandidate(6200.0) : gear_ - 1;
+                    const int target = options_.sportShift
+                        ? downshiftCandidate(downshiftTargetUpper) : gear_ - 1;
                     if (target > 0) request(target);
-                } else if (options_.sportShift && gear_ > 1 && input.throttle > 0.65 && rpm < 3500.0) {
-                    const int target = downshiftCandidate(6200.0);
+                } else if (options_.sportShift && gear_ > 1 && input.throttle > 0.65 && rpm < kickdownRpm) {
+                    const int target = downshiftCandidate(downshiftTargetUpper);
                     if (target > 0) request(target);
                 } else if (rpm < 1100 && gear_ > 1) {
                     request(gear_ - 1);
@@ -340,9 +422,10 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
                     if (speed < minimumSpeed * 0.95) request(gear_ - 1);
                 }
             } else if (gear_ > 1 && input.brake > 0.05) {
-                const double trigger = options_.sportShift ? options_.sportDownshiftRpm : idle * 1.7;
+                const double trigger = options_.sportShift ? brakeDownshiftRpm : idle * 1.7;
                 if (predicted < trigger) {
-                    const int target = options_.sportShift ? downshiftCandidate(6200.0) : gear_ - 1;
+                    const int target = options_.sportShift
+                        ? downshiftCandidate(downshiftTargetUpper) : gear_ - 1;
                     if (target > 0) request(target);
                 }
             } else if (gear_ > 1 && predicted < idle * 1.05) {
