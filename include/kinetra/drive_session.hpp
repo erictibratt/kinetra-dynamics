@@ -16,14 +16,14 @@ struct DriveOptions {
     double shiftTime{0.08};         // s with clutch cut (sport-shift default)
     double clutchEngageTime{0.22};  // s ramp at full demand
     double clutchReleaseTime{0.05}; // s ramp
-    double steeringSmoothing{0.06}; // s time constant
+    double steeringSmoothing{0.04}; // s time constant
     double steeringAssistLimit{12.0}; // m/s^2 upper lateral acceleration target at speed
     double steeringGripMargin{0.92}; // fraction of current tire grip usable by steering assist
     double steeringUndersteerGradient{0.0020}; // rad/(m/s^2) steering compensation for tire slip
     bool steeringYawRateAssist{true}; // yaw-rate target PI steering trim with automatic countersteer
     double steeringYawRateGain{0.12}; // rad of front steer per rad/s yaw-rate error
     double steeringYawIntegralGain{0.25}; // rad of front steer per integrated rad/s error
-    double steeringYawTrimLimit{0.10}; // rad, maximum yaw-rate steering correction
+    double steeringYawTrimLimit{0.14}; // rad, maximum yaw-rate steering correction
     bool sportShift{true};          // sporty shift schedule; false keeps the older comfort schedule
     double sportUpshiftRpm{7400.0}; // full-throttle upshift speed
     double sportDownshiftRpm{3200.0}; // braking downshift speed in current gear

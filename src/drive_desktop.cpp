@@ -807,27 +807,33 @@ struct SharedOutput {
     Clock::time_point publishTime{};
 };
 
-// Lock-free single-producer/single-consumer queue carrying engine states
-// from the physics thread to the audio thread. Decoupling audio synthesis
-// keeps the acoustics chain off the physics critical path while preserving
-// the exact monotonic state sequence consumed by Acoustics::update.
-class EngineStateRing {
+// Lock-free single-producer/single-consumer queue carrying engine states and
+// tire-slip excitation from the physics thread to the audio thread. Decoupling
+// audio synthesis keeps the acoustics chain off the physics critical path
+// while preserving the exact monotonic state sequence consumed by Acoustics.
+struct AudioPacket {
+    EngineState engine;
+    double tireExcitation{};
+    double speed{};
+};
+
+class AudioPacketRing {
 public:
-    EngineStateRing() : buffer_(capacity) {}
-    bool push(const EngineState& state) {
+    AudioPacketRing() : buffer_(capacity) {}
+    bool push(const AudioPacket& packet) {
         const auto tail = tail_.load(std::memory_order_relaxed);
         while (tail - head_.load(std::memory_order_acquire) >= capacity) {
             if (closed_.load(std::memory_order_acquire)) return false;
             std::this_thread::yield();
         }
-        buffer_[tail & mask] = state;
+        buffer_[tail & mask] = packet;
         tail_.store(tail + 1, std::memory_order_release);
         return true;
     }
-    bool pop(EngineState& state) {
+    bool pop(AudioPacket& packet) {
         const auto head = head_.load(std::memory_order_relaxed);
         if (head == tail_.load(std::memory_order_acquire)) return false;
-        state = buffer_[head & mask];
+        packet = buffer_[head & mask];
         head_.store(head + 1, std::memory_order_release);
         return true;
     }
@@ -842,11 +848,11 @@ public:
 private:
     static constexpr std::uint64_t capacity = 8192;
     static constexpr std::uint64_t mask = capacity - 1;
-    std::vector<EngineState> buffer_;
+    std::vector<AudioPacket> buffer_;
     std::atomic<std::uint64_t> head_{};
     std::atomic<std::uint64_t> tail_{};
     std::atomic<bool> closed_{};
-    EngineState scratch_{};
+    AudioPacket scratch_{};
 };
 
 struct Worker {
@@ -902,16 +908,22 @@ private:
             auto lastPublish = begin;
             std::jthread audioThread([&](std::stop_token audioStop) {
                 try {
-                    EngineState state;
+                    TireAudio tireAudio(deviceRate);
+                    AudioPacket packet;
                     for (;;) {
-                        if (!stateRing_.pop(state)) {
+                        if (!stateRing_.pop(packet)) {
                             if (audioStop.stop_requested()) break;
                             std::this_thread::yield();
                             continue;
                         }
-                        const auto frames = mixer.update(state);
+                        tireAudio.excite(packet.tireExcitation, packet.speed);
+                        const auto frames = mixer.update(packet.engine);
                         for (int i = 0; i < frames.count; ++i) {
-                            if (audio_.size() < 16384) audio_.push(frames.values[i]);
+                            auto frame = frames.values[i];
+                            const auto squeal = tireAudio.sample();
+                            frame.left += squeal.left;
+                            frame.right += squeal.right;
+                            if (audio_.size() < 16384) audio_.push(frame);
                         }
                     }
                 } catch (const std::exception& cause) {
@@ -941,7 +953,10 @@ private:
                 if (session.time() < targetTime - 1e-9) {
                     const double chunk = std::min(targetTime - session.time(), 0.006);
                     session.advance(input, chunk, [&](const EngineState& state) {
-                        stateRing_.push(state);
+                        const auto& vehicle = session.vehicleState();
+                        stateRing_.push({state,
+                                         tireSquealExcitation(vehicle.slipRatio, vehicle.slipAngle, vehicle.speed()),
+                                         vehicle.speed()});
                     });
                     if (useGhost && ghostRecorder.observe(session))
                         saveLapGhost(ghostRecorder.best(), options_.ghost);
@@ -979,7 +994,7 @@ private:
     Options options_;
     DrivePreset preset_;
     AudioQueue& audio_;
-    EngineStateRing stateRing_;
+    AudioPacketRing stateRing_;
     std::shared_ptr<SharedInput> input_;
     std::shared_ptr<SharedOutput> output_;
     std::jthread thread_;
@@ -1147,8 +1162,72 @@ public:
         height_ = std::max(1, height);
     }
 
+    void updateSkidMarks(const FrameState& frame) {
+        const auto& v = frame.vehicle;
+        const auto& surf = frame.surface;
+        const float cx = static_cast<float>(v.x), cy = static_cast<float>(v.y);
+        if (lastMarkCarValid_ && std::hypot(cx - lastMarkCarX_, cy - lastMarkCarY_) > 6.0f) {
+            skidMarks_.vertices.clear();
+            skidActive_.fill(false);
+        }
+        lastMarkCarX_ = cx;
+        lastMarkCarY_ = cy;
+        lastMarkCarValid_ = true;
+        const bool onTrack = track_ && track_->onTrack(frame.projection.lateral);
+        const double speed = frame.telemetry.speed;
+        const float groundZ = static_cast<float>(surf.height);
+        const double invNormalZ = 1.0 / std::max(0.25, surf.normalZ);
+        auto groundAt = [&](float x, float y) {
+            return groundZ + static_cast<float>(-surf.normalX * (x - cx) - surf.normalY * (y - cy)) * static_cast<float>(invNormalZ)
+                 + 0.026f;
+        };
+        for (int i = 0; i < 4; ++i) {
+            const auto index = static_cast<std::size_t>(i);
+            const double lx = i < 2 ? config_.cgToFront : -config_.cgToRear;
+            const double ly = (i == frontLeft || i == rearLeft) ? 0.5 * config_.trackWidth : -0.5 * config_.trackWidth;
+            const Vec3 local = v.orientation.rotate({lx, ly, 0.0});
+            const float wx = cx + static_cast<float>(local.x);
+            const float wy = cy + static_cast<float>(local.y);
+            const V3 current{wx, wy, groundAt(wx, wy)};
+            const double slipRatio = std::abs(v.slipRatio[index]);
+            const double slipAngle = std::abs(v.slipAngle[index]);
+            const bool skidding = onTrack && speed > 3.0
+                && (slipRatio > 0.22 || slipAngle > 0.17 || (slipRatio > 0.12 && slipAngle > 0.12));
+            if (!skidding) {
+                skidActive_[index] = false;
+                continue;
+            }
+            if (skidActive_[index]) {
+                const V3 previous = skidPrevious_[index];
+                const float dx = current.x - previous.x, dy = current.y - previous.y;
+                const float length = std::hypot(dx, dy);
+                if (length > 0.015f && length < 4.0f) {
+                    const float nx = -dy / length * 0.105f;
+                    const float ny = dx / length * 0.105f;
+                    const Color rubber{0.022f, 0.022f, 0.027f, 0.68f};
+                    const V3 n{0, 0, 1};
+                    const V3 p0{previous.x + nx, previous.y + ny, previous.z};
+                    const V3 p1{previous.x - nx, previous.y - ny, previous.z};
+                    const V3 p2{current.x - nx, current.y - ny, current.z};
+                    const V3 p3{current.x + nx, current.y + ny, current.z};
+                    auto quadVertex = [&](const V3& p) { skidMarks_.vertex(p, n, rubber); };
+                    quadVertex(p0); quadVertex(p1); quadVertex(p2);
+                    quadVertex(p0); quadVertex(p2); quadVertex(p3);
+                }
+            }
+            skidPrevious_[index] = current;
+            skidActive_[index] = true;
+        }
+        if (skidMarks_.vertices.size() > 18000) {
+            const std::size_t excess = (skidMarks_.vertices.size() - 15000 + 5) / 6 * 6;
+            skidMarks_.vertices.erase(skidMarks_.vertices.begin(), skidMarks_.vertices.begin()
+                                      + std::min(excess, skidMarks_.vertices.size()));
+        }
+    }
+
     void draw(const FrameState& frame, const CameraSettings& camera, double frameDt) {
         animate(frame, frameDt);
+        updateSkidMarks(frame);
         ensureSceneTarget();
         Camera c = makeCamera(frame, camera);
         const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
@@ -1231,6 +1310,7 @@ public:
         drawMesh(carStaticTransVao_, carStaticTransMesh_, carPose, viewProjection, 1.0f, false);
         drawBatch(carTransparent, carPose, viewProjection, 1.0f, false);
         drawBatch(worldTransparent, M4::identity(), viewProjection, 1.0f, false);
+        drawBatch(skidMarks_, M4::identity(), viewProjection, 1.0f, true);
         drawBatch(ghostBuilder, M4::identity(), viewProjection, 1.0f, false);
         glDepthMask(GL_TRUE);
         glDisable(GL_DEPTH_TEST);
@@ -1299,6 +1379,7 @@ public:
     void swapBuffers() { SwapBuffers(dc_); }
     const std::string& driver() const { return driver_; }
     bool vsyncEnabled() const { return vsync_; }
+    std::size_t skidVertexCount() const { return skidMarks_.vertices.size(); }
     double profileBuildMs{}, profileShadowMs{}, profileSceneMs{}, profileHudMs{};
 
 private:
@@ -2417,6 +2498,11 @@ private:
     FrameState visualFrame_;
     LapGhost ghost_;
     bool ghostAvailable_{};
+    Builder skidMarks_;
+    std::array<V3, 4> skidPrevious_{};
+    std::array<bool, 4> skidActive_{};
+    float lastMarkCarX_{}, lastMarkCarY_{};
+    bool lastMarkCarValid_{};
     std::vector<std::pair<float, float>> minimap_;
     float minimapMinX_{}, minimapMinY_{}, minimapMaxX_{}, minimapMaxY_{}, minimapSpan_{1.0f};
 };
@@ -2698,7 +2784,7 @@ private:
                                - (keyPressed({'D', VK_RIGHT}) ? 1.0 : 0.0);
         {
             const double dt = std::clamp(realDt, 0.0, 0.05);
-            const double rate = keyTarget != 0.0 ? (1.0 / 0.30) : (1.0 / 0.18);
+            const double rate = keyTarget != 0.0 ? (1.0 / 0.14) : (1.0 / 0.09);
             keyboardSteer_ += std::clamp(keyTarget - keyboardSteer_, -rate * dt, rate * dt);
         }
         frameTimes_[frameTimeIndex_] = realDt;
@@ -2874,6 +2960,7 @@ private:
             << "\nprofile_shadow_ms=" << (renderer_ ? renderer_->profileShadowMs : 0.0)
             << "\nprofile_scene_ms=" << (renderer_ ? renderer_->profileSceneMs : 0.0)
             << "\nprofile_hud_ms=" << (renderer_ ? renderer_->profileHudMs : 0.0)
+            << "\nskid_vertices=" << (renderer_ ? renderer_->skidVertexCount() : 0)
             << "\nvsync=" << (renderer_ ? (renderer_->vsyncEnabled() ? 1 : 0) : 0)
             << "\nauto_hold=" << (frame_.telemetry.autoHolding ? 1 : 0)
             << "\nstability_active=" << (frame_.telemetry.stabilityActive ? 1 : 0)

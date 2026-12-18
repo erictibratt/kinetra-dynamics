@@ -148,6 +148,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     std::unique_ptr<LapGhostRecorder> ghostRecorder;
     if (useGhost) ghostRecorder = std::make_unique<LapGhostRecorder>(ghost);
     std::unique_ptr<Acoustics> mixer;
+    TireAudio tireAudio(rate);
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
     if (acoustics) {
@@ -172,10 +173,16 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
         session.advance(input, dt, [&](const EngineState& state) {
             if (!mixer) return;
             const auto begin = Clock::now();
+            const auto& vehicle = session.vehicleState();
+            tireAudio.excite(tireSquealExcitation(vehicle.slipRatio, vehicle.slipAngle, vehicle.speed()),
+                             vehicle.speed());
             const auto frames = mixer->update(state, mix);
             audioSeconds += std::chrono::duration<double>(Clock::now() - begin).count();
             for (int i = 0; i < frames.count; ++i) {
-                const auto frame = frames.values[i];
+                auto frame = frames.values[i];
+                const auto squeal = tireAudio.sample();
+                frame.left += squeal.left;
+                frame.right += squeal.right;
                 const double peak = std::max(std::abs(frame.left), std::abs(frame.right));
                 audioPeak = std::max(audioPeak, peak);
                 if (peak >= 1) ++clips;

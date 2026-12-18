@@ -395,27 +395,33 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
 
         const double updatedSpeed = vehicle_.state().speed();
         const double steerInput = steerDemand_;
-        const double gripCapacity = lateralGripCapacity(vehicle_.config(), vehicle_.state(), surfaceGrip_);
-        const double longitudinalUse = gripCapacity > 1e-6
-            ? std::clamp(std::abs(vehicle_.state().ax) / gripCapacity, 0.0, 0.92)
+        // Steering availability is speed-sensitive and uses the nominal tire
+        // capability so low-grip surfaces (grass/run-off) do not collapse the
+        // front wheel lock. The surface grip still limits actual tire force
+        // and the yaw target below.
+        const double nominalGripCapacity = lateralGripCapacity(vehicle_.config(), vehicle_.state(), 1.0);
+        const double longitudinalUse = nominalGripCapacity > 1e-6
+            ? std::clamp(std::abs(vehicle_.state().ax) / nominalGripCapacity, 0.0, 0.92)
             : 0.0;
         const double gripReserve = std::sqrt(std::max(0.15, 1.0 - longitudinalUse * longitudinalUse));
         const double lateralLimit = std::min(options_.steeringAssistLimit,
-                                              gripCapacity * options_.steeringGripMargin * gripReserve);
+                                              nominalGripCapacity * options_.steeringGripMargin * gripReserve);
         lateralLimit_ = lateralLimit;
         // Speed-sensitive feedforward steering: at low speed full lock is
-        // available; with speed the wheel angle shrinks toward the grip-limited
-        // bicycle angle (plus an understeer-gradient slip-angle term).
+        // available; with speed the wheel angle shrinks toward the
+        // grip-limited bicycle angle (plus an understeer-gradient term).
         const double understeerFactor = 1.0 + options_.steeringUndersteerGradient
             * updatedSpeed * updatedSpeed / vehicle_.config().wheelbase();
         double assist = std::min(1.0,
             lateralLimit * understeerFactor * vehicle_.config().wheelbase()
             / std::max(25.0, updatedSpeed * updatedSpeed) / vehicle_.config().maxSteerAngle);
-        const double frontSlip = std::max(std::abs(vehicle_.state().slipAngle[frontLeft]),
-                                          std::abs(vehicle_.state().slipAngle[frontRight]));
-        const double peakFrontSlip = vehicle_.config().tire.peakSlipAngle;
-        if (frontSlip > 0.95 * peakFrontSlip) {
-            assist *= std::clamp(1.0 - (frontSlip - 0.95 * peakFrontSlip) / (0.8 * peakFrontSlip), 0.75, 1.0);
+        if (!options_.steeringYawRateAssist) {
+            const double frontSlip = std::max(std::abs(vehicle_.state().slipAngle[frontLeft]),
+                                              std::abs(vehicle_.state().slipAngle[frontRight]));
+            const double peakFrontSlip = vehicle_.config().tire.peakSlipAngle;
+            if (frontSlip > 0.95 * peakFrontSlip) {
+                assist *= std::clamp(1.0 - (frontSlip - 0.95 * peakFrontSlip) / (0.8 * peakFrontSlip), 0.75, 1.0);
+            }
         }
         assist = std::clamp(assist, 0.0, 1.0);
         const double feedforward = steerInput * assist;
@@ -482,7 +488,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
                 const double effectiveWheelbase = vehicle_.config().wheelbase()
                     + options_.steeringUndersteerGradient * escVx * escVx;
                 desiredYawRate = escVx * std::tan(steeringState_) / std::max(effectiveWheelbase, 0.5);
-                const double maxYawRate = gripCapacity * options_.steeringGripMargin / std::max(escVx, 2.0);
+                const double maxYawRate = nominalGripCapacity * options_.steeringGripMargin / std::max(escVx, 2.0);
                 desiredYawRate = std::clamp(desiredYawRate, -maxYawRate, maxYawRate);
             }
             const double yawError = desiredYawRate - vehicle_.state().yawRate;

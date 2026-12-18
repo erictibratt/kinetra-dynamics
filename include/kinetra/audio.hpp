@@ -2,6 +2,7 @@
 
 #include "kinetra/engine.hpp"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <complex>
@@ -155,6 +156,32 @@ private:
     double exhaustLevelPeak_{}, exhaustLevelGain_{};
     std::array<Butterworth4, 2> outputLowpass_{};
 };
+
+// Procedural tire-squeal layer driven by wheel slip and road speed. It is
+// renderer-independent and can be mixed with Acoustics::update output.
+class TireAudio {
+public:
+    explicit TireAudio(int sampleRate = 48000);
+    void excite(double intensity, double speedMps);
+    [[nodiscard]] AudioFrame sample();
+    void reset();
+    [[nodiscard]] int rate() const { return sampleRate_; }
+
+private:
+    int sampleRate_;
+    double targetIntensity_{};
+    double intensity_{};
+    double speed_{};
+    double phaseA_{}, phaseB_{}, phaseC_{}, wobblePhase_{};
+    std::uint32_t noiseLeft_{0x9e3779b9u};
+    std::uint32_t noiseRight_{0x85ebca6bu};
+};
+
+// Maps per-wheel relaxed slip ratio/angle and road speed to a 0..1 squeal
+// excitation level.
+[[nodiscard]] double tireSquealExcitation(const std::array<double, 4>& slipRatio,
+                                          const std::array<double, 4>& slipAngle,
+                                          double speedMps);
 
 [[nodiscard]] std::int16_t pcm16(float sample);
 

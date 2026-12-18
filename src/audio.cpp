@@ -678,6 +678,65 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
     return result;
 }
 
+double tireSquealExcitation(const std::array<double, 4>& slipRatio,
+                            const std::array<double, 4>& slipAngle,
+                            double speedMps) {
+    if (!(speedMps > 1.5) || !std::isfinite(speedMps)) return 0.0;
+    double maximum = 0.0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const double ratio = std::isfinite(slipRatio[i]) ? std::abs(slipRatio[i]) : 0.0;
+        const double angle = std::isfinite(slipAngle[i]) ? std::abs(slipAngle[i]) : 0.0;
+        const double longitudinal = std::max(0.0, ratio - 0.16) / 0.28;
+        const double lateral = std::max(0.0, angle - 0.105) / 0.24;
+        maximum = std::max(maximum, std::hypot(longitudinal, lateral));
+    }
+    const double speedFade = std::clamp((speedMps - 1.5) / 8.0, 0.0, 1.0);
+    return std::clamp(maximum, 0.0, 1.0) * speedFade;
+}
+
+TireAudio::TireAudio(int sampleRate) : sampleRate_(sampleRate) {
+    if (sampleRate < 8000 || sampleRate > 192000)
+        throw std::invalid_argument("tire audio sample rate out of range");
+}
+
+void TireAudio::reset() {
+    targetIntensity_ = intensity_ = speed_ = 0.0;
+    phaseA_ = phaseB_ = phaseC_ = wobblePhase_ = 0.0;
+    noiseLeft_ = 0x9e3779b9u;
+    noiseRight_ = 0x85ebca6bu;
+}
+
+void TireAudio::excite(double intensity, double speedMps) {
+    targetIntensity_ = std::clamp(std::isfinite(intensity) ? intensity : 0.0, 0.0, 1.0);
+    speed_ = std::clamp(std::isfinite(speedMps) ? speedMps : 0.0, 0.0, 120.0);
+}
+
+AudioFrame TireAudio::sample() {
+    const double dt = 1.0 / static_cast<double>(sampleRate_);
+    const double smoothing = 1.0 - std::exp(-dt / (targetIntensity_ > intensity_ ? 0.035 : 0.085));
+    intensity_ += (targetIntensity_ - intensity_) * smoothing;
+    if (intensity_ < 1e-4) return {};
+    const double wobble = 0.55 * std::sin(wobblePhase_) + 0.28 * std::sin(wobblePhase_ * 1.73 + 0.7);
+    const double base = 760.0 + 520.0 * intensity_ + 55.0 * wobble + 0.35 * speed_;
+    wobblePhase_ += 2.0 * pi2 * (21.0 + 17.0 * intensity_) * dt;
+    if (wobblePhase_ > pi2) wobblePhase_ -= pi2;
+    phaseA_ += pi2 * (base + 42.0 * std::sin(wobblePhase_ * 2.1)) * dt;
+    phaseB_ += pi2 * (base * 1.47 + 28.0 * std::sin(wobblePhase_ * 1.31 + 1.2)) * dt;
+    phaseC_ += pi2 * (base * 2.03) * dt;
+    auto wrapPhase = [](double& p) { if (p > pi2) p -= pi2 * std::floor(p / pi2); };
+    wrapPhase(phaseA_); wrapPhase(phaseB_); wrapPhase(phaseC_);
+    auto nextNoise = [](std::uint32_t& s) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        return static_cast<double>(s) / 2147483647.5 - 1.0;
+    };
+    const double tone = 0.50 * std::sin(phaseA_) + 0.27 * std::sin(phaseB_) + 0.13 * std::sin(phaseC_);
+    const double am = 0.78 + 0.22 * std::sin(wobblePhase_ * 0.85 + 0.4);
+    const double gain = 0.18 * intensity_ * am;
+    const double left = std::tanh(gain * (tone + 0.38 * nextNoise(noiseLeft_)));
+    const double right = std::tanh(gain * (tone + 0.38 * nextNoise(noiseRight_)));
+    return {static_cast<float>(left), static_cast<float>(right)};
+}
+
 std::int16_t pcm16(float sample) {
     return static_cast<std::int16_t>(std::lround(32767 * std::clamp(sample, -1.0f, 1.0f)));
 }

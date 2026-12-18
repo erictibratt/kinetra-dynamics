@@ -1622,6 +1622,42 @@ void drivePresets(const std::filesystem::path& presetFile) {
     }
 }
 
+void tireAudioTest() {
+    TireAudio audio(48000);
+    AudioFrame silence{};
+    for (int i = 0; i < 128; ++i) silence = audio.sample();
+    check(silence.left == 0.0f && silence.right == 0.0f, "tire audio is silent without slip");
+    const std::array<double, 4> gripRatio{0.02, -0.01, 0.03, 0.0};
+    const std::array<double, 4> gripAngle{0.04, -0.03, 0.05, 0.0};
+    check(tireSquealExcitation(gripRatio, gripAngle, 25.0) == 0.0,
+          "tire squeal excitation stays silent at normal grip slip");
+    const std::array<double, 4> slideRatio{0.0, 0.0, -0.55, -0.5};
+    const std::array<double, 4> slideAngle{0.05, 0.05, 0.22, 0.25};
+    const double sliding = tireSquealExcitation(slideRatio, slideAngle, 25.0);
+    metric("tire squeal excitation sliding", sliding);
+    metric("tire squeal excitation low speed", tireSquealExcitation(slideRatio, slideAngle, 2.0));
+    check(sliding > 0.7 && tireSquealExcitation(slideRatio, slideAngle, 2.0) < 0.1,
+          "tire squeal excitation responds to sliding but not at rest");
+    audio.excite(sliding, 25.0);
+    double squares = 0.0, peak = 0.0;
+    constexpr int frames = 4800;
+    for (int i = 0; i < frames; ++i) {
+        const auto frame = audio.sample();
+        check(std::isfinite(frame.left) && std::isfinite(frame.right), "tire audio remains finite");
+        squares += 0.5 * (frame.left * frame.left + frame.right * frame.right);
+        peak = std::max({peak, std::abs(double(frame.left)), std::abs(double(frame.right))});
+    }
+    const double rms = std::sqrt(squares / frames);
+    metric("tire audio rms full slip", rms);
+    metric("tire audio peak full slip", peak);
+    check(rms > 0.02 && peak < 0.35, "tire audio produces bounded squeal level");
+    audio.excite(0.0, 0.0);
+    for (int i = 0; i < 48000; ++i) (void)audio.sample();
+    const auto faded = audio.sample();
+    check(std::abs(faded.left) < 1e-4f && std::abs(faded.right) < 1e-4f,
+          "tire audio decays after slip ends");
+}
+
 void replayAndGhost() {
     const auto path = std::filesystem::temp_directory_path() / "kinetra-replay-validation.tmp";
     const auto ghostPath = std::filesystem::temp_directory_path() / "kinetra-ghost-validation.tmp";
@@ -1808,6 +1844,7 @@ int main(int argc, char** argv) {
             driveline(loadConfig(argv[1]));
             vehicle();
             trackTest();
+            tireAudioTest();
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
             driveSession(loadConfig(argv[1]));
