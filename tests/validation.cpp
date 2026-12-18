@@ -5,6 +5,7 @@
 #include "kinetra/drive_session.hpp"
 #include "kinetra/dyno_curve.hpp"
 #include "kinetra/gauge.hpp"
+#include "kinetra/keyboard_input.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/pipe.hpp"
 #include "kinetra/replay.hpp"
@@ -2164,6 +2165,402 @@ void driveSession(const EngineConfig& cfg) {
           "drive session runs on elevated banked 3D surface");
 }
 
+void keyboardInputErgonomics() {
+    constexpr double twoPi = 6.283185307179586476925286766559;
+    bool invalidConfig = false;
+    try {
+        KeyboardInputConfig bad;
+        bad.steeringBuildTime = 0.0;
+        KeyboardInputFilter rejected(bad);
+    } catch (const std::invalid_argument&) { invalidConfig = true; }
+    check(invalidConfig, "invalid keyboard input timing configuration rejected");
+
+    const KeyboardInputConfig defaults;
+    check(defaults.steeringBuildTime > 0.0 && defaults.steeringReturnTime > 0.0
+          && defaults.steeringOppositeLockTime > 0.0
+          && defaults.steeringOppositeLockTime < defaults.steeringBuildTime
+          && defaults.steeringBuildTime < 0.25 && defaults.steeringReturnTime < 0.2
+          && defaults.throttleRiseTime > defaults.brakeRiseTime
+          && defaults.throttleFallTime > 0.0 && defaults.brakeFallTime > 0.0,
+          "keyboard input defaults are finite and shape digital keys progressively");
+    metric("keyboard steering build time s", defaults.steeringBuildTime);
+    metric("keyboard steering return time s", defaults.steeringReturnTime);
+    metric("keyboard steering opposite-lock time s", defaults.steeringOppositeLockTime);
+    metric("keyboard throttle rise/fall time s", defaults.throttleRiseTime);
+    metric("keyboard brake rise time s", defaults.brakeRiseTime);
+
+    const double fineDt = 1.0 / 600.0;
+    const KeyboardInputRaw neutral{};
+    const KeyboardInputRaw left{true, false, false, false};
+    const KeyboardInputRaw right{false, true, false, false};
+    const KeyboardInputRaw both{true, true, false, false};
+    const KeyboardInputRaw gas{false, false, true, false};
+    const KeyboardInputRaw stop{false, false, false, true};
+
+    // Steering build: holding a key reaches exactly full request and stays there.
+    KeyboardInputFilter filter;
+    int buildSteps = 0;
+    while (filter.state().steer < 1.0 - 1e-9 && buildSteps < 5000) {
+        filter.update(left, fineDt);
+        ++buildSteps;
+    }
+    const double measuredBuild = buildSteps * fineDt;
+    metric("keyboard steering measured build time s", measuredBuild);
+    check(std::abs(measuredBuild - defaults.steeringBuildTime) <= fineDt + 1e-12,
+          "keyboard steering reaches full lock at the configured build time");
+    for (int i = 0; i < 20; ++i) filter.update(left, fineDt);
+    check(filter.state().steer == 1.0, "keyboard steering holds full lock without overshoot");
+
+    // Steering return: release returns to centre at the return rate.
+    int returnSteps = 0;
+    while (filter.state().steer > 0.0 && returnSteps < 5000) {
+        filter.update(neutral, fineDt);
+        ++returnSteps;
+    }
+    const double measuredReturn = returnSteps * fineDt;
+    metric("keyboard steering measured return time s", measuredReturn);
+    check(std::abs(measuredReturn - defaults.steeringReturnTime) <= fineDt + 1e-12,
+          "keyboard steering returns to centre at the configured time");
+
+    // Zero/invalid dt does not advance state.
+    filter.update(left, 0.0);
+    filter.update(left, -1.0);
+    filter.update(left, std::numeric_limits<double>::quiet_NaN());
+    check(filter.state().steer == 0.0 && filter.state().throttle == 0.0
+          && filter.state().brake == 0.0,
+          "keyboard filter ignores non-positive or non-finite time steps");
+
+    // Both steer keys held cancels input and returns to centre.
+    filter.reset();
+    for (int i = 0; i < 200; ++i) filter.update(left, fineDt);
+    check(filter.state().steer > 0.999, "keyboard steering builds before cancellation");
+    int cancelSteps = 0;
+    while (filter.state().steer > 0.0 && cancelSteps < 5000) {
+        filter.update(both, fineDt);
+        ++cancelSteps;
+    }
+    metric("keyboard steering cancel time s", cancelSteps * fineDt);
+    check(std::abs(cancelSteps * fineDt - defaults.steeringReturnTime) <= 2.0 * fineDt + 1e-12,
+          "holding both steer keys returns to centre at the return rate");
+
+    // Reversal: opposite key unwinds at the faster opposite-lock rate and then
+    // builds toward the new direction at the normal build rate.
+    filter.reset();
+    for (int i = 0; i < 5000 && filter.state().steer < 1.0 - 1e-9; ++i)
+        filter.update(left, fineDt);
+    int unwindSteps = 0;
+    while (filter.state().steer > 0.0 && unwindSteps < 5000) {
+        filter.update(right, fineDt);
+        ++unwindSteps;
+    }
+    const double measuredUnwind = unwindSteps * fineDt;
+    metric("keyboard steering opposite-lock unwind s", measuredUnwind);
+    check(std::abs(measuredUnwind - defaults.steeringOppositeLockTime) <= fineDt + 1e-12,
+          "keyboard reversal unwinds at the opposite-lock rate");
+    int reversalSteps = unwindSteps;
+    while (filter.state().steer > -1.0 + 1e-9 && reversalSteps < 5000) {
+        filter.update(right, fineDt);
+        ++reversalSteps;
+    }
+    const double measuredReversal = reversalSteps * fineDt;
+    metric("keyboard steering full left-to-right reversal s", measuredReversal);
+    check(std::abs(measuredReversal - (defaults.steeringOppositeLockTime
+                                       + defaults.steeringBuildTime)) <= 2.0 * fineDt + 1e-12,
+          "keyboard direction reversal uses opposite-lock plus build time");
+    check(measuredReversal < 2.0 * 0.14,
+          "keyboard direction reversal is faster than the legacy full-scale reversal");
+
+    // Fixed 60 Hz frame sequence: tap, hold, return, reversal and slalom/lane
+    // change-like inputs stay bounded, deterministic and smooth.
+    const double dt60 = 1.0 / 60.0;
+    KeyboardInputFilter tapFilter;
+    double tapPeak = 0.0;
+    for (int i = 0; i < 3; ++i) tapPeak = tapFilter.update(left, dt60).steer;
+    metric("keyboard 50 ms steering tap peak", tapPeak);
+    check(std::abs(tapPeak - 0.3125) < 1e-12
+          && tapPeak < 3.0 * dt60 / 0.14,
+          "keyboard short tap produces a proportional reduced correction");
+    int tapReturnFrames = 0;
+    while (tapFilter.state().steer > 0.0 && tapReturnFrames < 100) {
+        tapFilter.update(neutral, dt60);
+        ++tapReturnFrames;
+    }
+    check(tapReturnFrames == 3, "keyboard tap returns cleanly to zero");
+
+    struct Segment { double duration; KeyboardInputRaw raw; };
+    const Segment slalom[] = {
+        {0.20, left},
+        {0.12, neutral},
+        {0.20, right},
+        {0.10, left},
+        {0.20, neutral},
+        {0.25, right},
+        {0.30, neutral},
+    };
+    KeyboardInputFilter slalomA, slalomB;
+    double slalomMaxDelta = 0.0, slalomMin = 0.0, slalomMax = 0.0;
+    bool slalomFinite = true, slalomDeterministic = true;
+    for (const auto& segment : slalom) {
+        const int frames = static_cast<int>(std::llround(segment.duration / dt60));
+        for (int frame = 0; frame < frames; ++frame) {
+            const double previous = slalomA.state().steer;
+            const auto a = slalomA.update(segment.raw, dt60);
+            const auto b = slalomB.update(segment.raw, dt60);
+            if (a.steer != b.steer) slalomDeterministic = false;
+            if (!std::isfinite(a.steer)) slalomFinite = false;
+            slalomMin = std::min(slalomMin, a.steer);
+            slalomMax = std::max(slalomMax, a.steer);
+            slalomMaxDelta = std::max(slalomMaxDelta, std::abs(a.steer - previous));
+        }
+    }
+    metric("keyboard slalom max steering delta per 60 Hz frame", slalomMaxDelta);
+    check(slalomFinite && slalomDeterministic && slalomMin >= -1.0 && slalomMax <= 1.0
+          && slalomMax > 0.99 && slalomMin < -0.99
+          && slalomMaxDelta <= dt60 / defaults.steeringOppositeLockTime + 1e-9
+          && std::abs(slalomA.state().steer) < 1e-12,
+          "keyboard slalom/lane-change sequence is bounded, smooth, deterministic and settles");
+
+    // Progressive throttle/brake ramps with reliable full-scale holds.
+    KeyboardInputFilter pedals;
+    int throttleSteps = 0;
+    while (pedals.state().throttle < 1.0 - 1e-9 && throttleSteps < 5000) {
+        pedals.update(gas, fineDt);
+        ++throttleSteps;
+    }
+    metric("keyboard throttle rise time s", throttleSteps * fineDt);
+    check(std::abs(throttleSteps * fineDt - defaults.throttleRiseTime) <= fineDt + 1e-12,
+          "keyboard throttle ramps to full scale at the configured rise time");
+    for (int i = 0; i < 20; ++i) pedals.update(gas, fineDt);
+    check(pedals.state().throttle == 1.0, "keyboard full throttle holds at one");
+    int throttleFallSteps = 0;
+    while (pedals.state().throttle > 0.0 && throttleFallSteps < 5000) {
+        pedals.update(neutral, fineDt);
+        ++throttleFallSteps;
+    }
+    metric("keyboard throttle fall time s", throttleFallSteps * fineDt);
+    check(std::abs(throttleFallSteps * fineDt - defaults.throttleFallTime) <= fineDt + 1e-12,
+          "keyboard throttle releases at the configured fall time");
+
+    KeyboardInputFilter brake; // no pedal pressed
+    int brakeSteps = 0;
+    while (brake.state().brake < 1.0 - 1e-9 && brakeSteps < 5000) {
+        brake.update(stop, fineDt);
+        ++brakeSteps;
+    }
+    metric("keyboard brake rise time s", brakeSteps * fineDt);
+    check(std::abs(brakeSteps * fineDt - defaults.brakeRiseTime) <= fineDt + 1e-12,
+          "keyboard brake ramps to full scale at the configured rise time");
+    for (int i = 0; i < 20; ++i) brake.update(stop, fineDt);
+    check(brake.state().brake == 1.0, "keyboard full braking holds at one");
+    int brakeFallSteps = 0;
+    while (brake.state().brake > 0.0 && brakeFallSteps < 5000) {
+        brake.update(neutral, fineDt);
+        ++brakeFallSteps;
+    }
+    metric("keyboard brake fall time s", brakeFallSteps * fineDt);
+    check(std::abs(brakeFallSteps * fineDt - defaults.brakeFallTime) <= fineDt + 1e-12,
+          "keyboard brake releases at the configured fall time");
+
+    KeyboardInputFilter tapGas;
+    double gasTapPeak = 0.0;
+    for (int i = 0; i < 3; ++i) gasTapPeak = tapGas.update(gas, dt60).throttle;
+    check(std::abs(gasTapPeak - 3.0 * dt60 / defaults.throttleRiseTime) < 1e-12
+          && gasTapPeak < 0.25,
+          "keyboard throttle tap produces a small proportional input");
+    for (int i = 0; i < 3; ++i) tapGas.update(neutral, dt60);
+    check(tapGas.state().throttle == 0.0, "keyboard throttle tap decays cleanly");
+
+    KeyboardInputFilter independent;
+    for (int i = 0; i < 180; ++i) independent.update({false, false, true, true}, fineDt);
+    check(independent.state().throttle == 1.0 && independent.state().brake == 1.0,
+          "keyboard throttle and brake build independently");
+    for (int i = 0; i < 110; ++i) independent.update(gas, fineDt);
+    check(independent.state().brake == 0.0 && independent.state().throttle == 1.0,
+          "releasing brake leaves keyboard throttle unchanged");
+}
+
+void keyboardShiftGateTest() {
+    constexpr double twoPi = 6.283185307179586476925286766559;
+    const DrivelineConfig driveline;
+    const double radius = TireConfig{}.radius;
+    const double limitRpm = 8250.0;
+    auto speedForRpm = [&](int gear, double rpm) {
+        return rpm * twoPi / 60.0 * radius / std::abs(driveline.totalRatio(gear));
+    };
+    const double safeSpeed = speedForRpm(2, limitRpm * 0.95);
+    const double overRevSpeed = speedForRpm(2, limitRpm * 1.05);
+    metric("keyboard gate gear-2 safe speed m/s", safeSpeed);
+    metric("keyboard gate gear-2 over-rev speed m/s", overRevSpeed);
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, 3, false, overRevSpeed)
+              == ShiftGateResult::overRev,
+          "keyboard shift gate rejects an obvious over-rev downshift");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, 3, false, safeSpeed)
+              == ShiftGateResult::allowed,
+          "keyboard shift gate allows a safe downshift");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, 3, true, overRevSpeed)
+              == ShiftGateResult::allowed,
+          "keyboard shift gate allows upshifts at high speed");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, 6, true, 10.0)
+              == ShiftGateResult::invalidGear,
+          "keyboard shift gate rejects upshift beyond top gear");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, -1, false, 0.0)
+              == ShiftGateResult::invalidGear,
+          "keyboard shift gate rejects downshift below reverse");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, -1, true, 0.0)
+              == ShiftGateResult::allowed,
+          "keyboard shift gate allows upshift out of reverse");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, 0, false, 5.0)
+              == ShiftGateResult::reverseTooFast,
+          "keyboard shift gate rejects reverse engagement while moving forward");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, 0, false, 1.0)
+              == ShiftGateResult::allowed,
+          "keyboard shift gate allows reverse near standstill");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, 1, false, 5.0)
+              == ShiftGateResult::allowed,
+          "keyboard shift gate allows 1st-to-neutral at speed");
+    check(evaluateKeyboardShiftGate(driveline, radius, limitRpm, 1, false, 1.0)
+              == ShiftGateResult::allowed,
+          "keyboard shift gate allows 1st-to-reverse near standstill");
+    check(evaluateKeyboardShiftGate(driveline, 0.0, limitRpm, 3, false, 100.0)
+              == ShiftGateResult::allowed,
+          "keyboard shift gate degrades safely with missing geometry");
+    check(shiftGateResultId(ShiftGateResult::overRev) == "over_rev"
+          && shiftGateResultId(ShiftGateResult::allowed) == "allowed",
+          "keyboard shift gate exposes stable reason ids");
+}
+
+void keyboardDriveIntegration(const EngineConfig& cfg) {
+    constexpr double dt = 1.0 / 60.0;
+    DriveOptions options;
+    options.gearbox = GearboxType::dct;
+    options.threads = defaultWorkerCount();
+    DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+    KeyboardInputFilter filter;
+    auto drive = [&](const KeyboardInputRaw& raw) {
+        const auto keys = filter.update(raw, dt);
+        DriverInput input;
+        input.throttle = keys.throttle;
+        input.brake = keys.brake;
+        input.steer = keys.steer;
+        session.advance(input, dt);
+    };
+
+    const KeyboardInputRaw gas{false, false, true, false};
+    const KeyboardInputRaw brake{false, false, false, true};
+    const KeyboardInputRaw gasLeft{true, false, true, false};
+    const KeyboardInputRaw gasRight{false, true, true, false};
+
+    for (int i = 0; i < 36; ++i) session.advance(DriverInput{}, dt);
+    check(session.telemetry().engineRunning, "keyboard DCT session starts and idles");
+
+    double earlyThrottle = 0.0;
+    for (int i = 0; i < 60; ++i) {
+        const auto keys = filter.update(gas, dt);
+        if (i == 2) earlyThrottle = keys.throttle;
+        DriverInput input;
+        input.throttle = keys.throttle;
+        session.advance(input, dt);
+    }
+    const auto launched = session.telemetry();
+    metric("keyboard DCT launch 1 s speed km/h", launched.speedKmh);
+    metric("keyboard throttle after 50 ms", earlyThrottle);
+    check(earlyThrottle > 0.1 && earlyThrottle < 0.4,
+          "keyboard throttle ramps progressively from zero");
+    check(filter.state().throttle == 1.0 && launched.throttle > 0.99,
+          "keyboard full throttle reaches and holds full demand");
+    check(launched.speedKmh > 12.0 && !launched.offTrack,
+          "progressive keyboard throttle launches the DCT car cleanly");
+
+    const double yawBeforeLeft = session.vehicleState().yaw;
+    for (int i = 0; i < 30; ++i) drive(gasLeft);
+    const auto leftTelemetry = session.telemetry();
+    metric("keyboard steady left steer yaw change rad",
+           session.vehicleState().yaw - yawBeforeLeft);
+    metric("keyboard steady left steer wheel angle deg", leftTelemetry.steeringAngle / degrees);
+    check(std::abs(filter.state().steer - 1.0) < 1e-12
+          && leftTelemetry.steeringAngle > 0.0
+          && session.vehicleState().yaw > yawBeforeLeft + 0.02,
+          "keyboard steady left steer turns the car smoothly");
+
+    for (int i = 0; i < 30; ++i) drive(gasRight);
+    const auto rightTelemetry = session.telemetry();
+    metric("keyboard reversal right wheel angle deg", rightTelemetry.steeringAngle / degrees);
+    check(filter.state().steer == -1.0 && rightTelemetry.steeringAngle < 0.0
+          && std::isfinite(rightTelemetry.lateralAcceleration),
+          "keyboard direction reversal produces the opposite steering request");
+
+    double partialBrake = 0.0;
+    int fullBrakeFrame = -1;
+    for (int i = 0; i < 90; ++i) {
+        const auto keys = filter.update(brake, dt);
+        if (i == 2) partialBrake = keys.brake;
+        if (fullBrakeFrame < 0 && keys.brake == 1.0) fullBrakeFrame = i;
+        DriverInput input;
+        input.brake = keys.brake;
+        session.advance(input, dt);
+    }
+    const auto braked = session.telemetry();
+    metric("keyboard brake after 50 ms", partialBrake);
+    metric("keyboard full brake frame", fullBrakeFrame);
+    metric("keyboard braked speed km/h", braked.speedKmh);
+    check(partialBrake > 0.1 && partialBrake < 0.7,
+          "keyboard brake ramps progressively from zero");
+    check(fullBrakeFrame >= 0 && fullBrakeFrame <= 8 && filter.state().brake == 1.0,
+          "keyboard brake reaches full demand within 0.12 s and holds it");
+    check(braked.speedKmh < 1.0 && braked.autoHolding,
+          "keyboard full braking stops the car and engages auto-hold");
+    check(session.engine().profile().retries == 0,
+          "keyboard DCT integration remains numerically stable");
+}
+
+void keyboardManualLaunchTest(const EngineConfig& cfg) {
+    constexpr double dt = 1.0 / 60.0;
+    DriveOptions options;
+    options.gearbox = GearboxType::manual;
+    options.threads = defaultWorkerCount();
+    DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+    KeyboardInputFilter filter;
+
+    DriverInput pedalDown;
+    pedalDown.clutch = 0.0;
+    for (int i = 0; i < 36; ++i) session.advance(pedalDown, dt);
+    check(session.telemetry().engineRunning && session.telemetry().clutch < 0.05,
+          "keyboard manual clutch-held start idles disengaged");
+
+    const KeyboardInputRaw gas{false, false, true, false};
+    for (int i = 0; i < 72; ++i) {
+        const auto keys = filter.update(gas, dt);
+        DriverInput input;
+        input.throttle = keys.throttle;
+        input.clutch = 1.0;
+        session.advance(input, dt);
+    }
+    const auto launched = session.telemetry();
+    metric("keyboard manual launch speed km/h", launched.speedKmh);
+    metric("keyboard manual launch RPM", launched.rpm);
+    check(launched.gear == 1 && launched.speedKmh > 12.0 && launched.clutch > 0.85
+          && !launched.stalled && launched.rpm > 600.0,
+          "progressive keyboard throttle and clutch release launch the manual car");
+
+    const auto gate = evaluateKeyboardShiftGate(
+        DrivelineConfig{}, TireConfig{}.radius, cfg.limitRpm, session.gear(), true,
+        session.telemetry().speed);
+    check(gate == ShiftGateResult::allowed, "manual upshift request passes the keyboard gate");
+
+    DriverInput clutchedShift;
+    clutchedShift.clutch = 0.0;
+    clutchedShift.shiftUp = true;
+    session.advance(clutchedShift, dt);
+    check(session.targetGear() == 2 && session.shifting(),
+          "Shift+E requests a manual upshift with keyboard clutch held");
+    clutchedShift.shiftUp = false;
+    for (int i = 0; i < 12; ++i) session.advance(clutchedShift, dt);
+    check(session.gear() == 2 && !session.shifting(),
+          "manual keyboard upshift engages after the shift timer");
+    check(session.engine().profile().retries == 0,
+          "keyboard manual launch/shift integration is numerically stable");
+}
+
 void shiftSchedule(const std::filesystem::path& configDir) {
     constexpr double dt = 0.005;
     const GearboxType gearboxes[] = {GearboxType::automatic, GearboxType::dct};
@@ -3007,6 +3404,8 @@ int main(int argc, char** argv) {
             dynoHold();
             dynoCurve(argv[1]);
             gaugeHelpers(argv[1]);
+            keyboardInputErgonomics();
+            keyboardShiftGateTest();
             playbackLatencyProbe();
             sod();
             acoustics();
@@ -3024,6 +3423,8 @@ int main(int argc, char** argv) {
             idleGovernorPresets(std::filesystem::path(argv[1]).parent_path());
             shiftSchedule(std::filesystem::path(argv[1]).parent_path());
             driveSession(loadConfig(argv[1]));
+            keyboardDriveIntegration(loadConfig(argv[1]));
+            keyboardManualLaunchTest(loadConfig(argv[1]));
             geometryFlow();
             expansion();
             preparedStepLimit();
