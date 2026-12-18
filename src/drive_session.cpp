@@ -16,6 +16,32 @@ double clampInput(double value) {
     return std::clamp(std::isfinite(value) ? value : 0.0, -1.0, 1.0);
 }
 
+struct GearboxProfile {
+    bool automaticShift{true};
+    bool manualOverride{false};
+    bool manualClutchPedal{false};
+    bool requireClutchForShift{false};
+    bool smoothShift{false};
+    double shiftTime{0.08};
+    double revCutTime{0.12};
+    double revMatchBlipTime{0.14};
+    double overrideHoldSeconds{0.0};
+};
+
+constexpr GearboxProfile gearboxProfile(GearboxType type) {
+    switch (type) {
+    case GearboxType::dct:
+        return {true, true, false, false, true, 0.035, 0.04, 0.08, 3.0};
+    case GearboxType::manual:
+        return {false, false, true, true, false, 0.08, 0.12, 0.14, 0.0};
+    case GearboxType::sequential:
+        return {false, false, true, false, false, 0.05, 0.12, 0.14, 0.0};
+    case GearboxType::automatic:
+    default:
+        return {true, false, false, false, false, 0.08, 0.12, 0.14, 0.0};
+    }
+}
+
 double lateralGripCapacity(const VehicleConfig& config, const VehicleState& state, double surfaceGrip) {
     double totalForce = 0.0;
     for (int i = 0; i < 4; ++i) {
@@ -30,6 +56,28 @@ double lateralGripCapacity(const VehicleConfig& config, const VehicleState& stat
 }
 
 } // namespace
+
+std::string_view gearboxId(GearboxType type) {
+    for (const auto& preset : gearboxPresets)
+        if (preset.type == type) return preset.id;
+    return "automatic";
+}
+
+std::string_view gearboxLabel(GearboxType type) {
+    for (const auto& preset : gearboxPresets)
+        if (preset.type == type) return preset.label;
+    return "AUTOMATIC";
+}
+
+bool parseGearbox(std::string_view id, GearboxType& result) {
+    for (const auto& preset : gearboxPresets) {
+        if (preset.id == id) {
+            result = preset.type;
+            return true;
+        }
+    }
+    return false;
+}
 
 TrackConfig defaultTrackConfig() {
     TrackConfig track;
@@ -69,7 +117,7 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
     drivelineConfig.validate();
     vehicleConfig.validate();
     track_.config().validate();
-    if (!(options_.shiftTime > 0 && options_.clutchEngageTime > 0 && options_.clutchReleaseTime > 0
+    if (!(options_.clutchEngageTime > 0 && options_.clutchReleaseTime > 0
           && options_.steeringSmoothing > 0 && options_.steeringAssistLimit > 0
           && options_.steeringGripMargin > 0 && options_.steeringGripMargin <= 1.0
           && options_.steeringUndersteerGradient >= 0 && options_.steeringUndersteerGradient < 0.02
@@ -112,6 +160,7 @@ void DriveSession::reset() {
     shiftTimer_ = 0;
     revCutTimer_ = 0;
     clutch_ = 0;
+    dctManualHold_ = 0;
     steeringState_ = 0;
     steeringTrim_ = 0;
     yawIntegral_ = 0;
@@ -175,6 +224,8 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
         const double ratio = std::abs(driveline_.config().totalRatio(gear));
         return ratio > 0 ? vehicleSpeed / radius * ratio * 60.0 / (2.0 * pi) : 0.0;
     };
+    const auto gearbox = gearboxProfile(options_.gearbox);
+    if (dctManualHold_ > 0) dctManualHold_ = std::max(0.0, dctManualHold_ - dt);
     if (revMatchBlipTimer_ > 0) revMatchBlipTimer_ = std::max(0.0, revMatchBlipTimer_ - dt);
     if (shiftTimer_ > 0) {
         shiftTimer_ -= dt;
@@ -184,7 +235,7 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
             shiftTimer_ = 0;
             if (downshift && gear_ >= 1) {
                 revMatchCut_ = false;
-                revMatchBlipTimer_ = 0.14;
+                revMatchBlipTimer_ = gearbox.revMatchBlipTime;
                 revCutTimer_ = 0;
                 revMatchTargetRpm_ = predictedEngineRpm(speed, gear_);
             } else if (downshift && gear_ <= 0) {
@@ -193,25 +244,26 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
                 revCutTimer_ = 0;
             } else {
                 revMatchCut_ = true;
-                revCutTimer_ = 0.12;
+                revCutTimer_ = gearbox.revCutTime;
                 revMatchBlipTimer_ = 0;
             }
         }
     } else {
         const double clutchPedal = std::clamp(std::isfinite(input.clutch) ? input.clutch : 0.0, 0.0, 1.0);
-        const bool clutchPedalPressed = !options_.automaticClutch && clutchPedal < 0.5;
-        auto request = [&](int candidate, bool requireClutch = false) {
-            if (requireClutch && !options_.automaticClutch && !clutchPedalPressed) return;
-            if (candidate < -1 || candidate > driveline_.config().gearCount()) return;
-            if (candidate == -1 && speed > 1.5) return;
-            if (candidate == gear_) return;
+        const bool clutchPedalPressed = gearbox.manualClutchPedal && clutchPedal < 0.5;
+        auto request = [&](int candidate, bool requireClutch = false) -> bool {
+            if (requireClutch && gearbox.requireClutchForShift && !clutchPedalPressed) return false;
+            if (candidate < -1 || candidate > driveline_.config().gearCount()) return false;
+            if (candidate == -1 && speed > 1.5) return false;
+            if (candidate == gear_) return false;
             targetGear_ = candidate;
-            shiftTimer_ = options_.shiftTime;
+            shiftTimer_ = gearbox.shiftTime;
             revMatchCut_ = false;
             revCutTimer_ = 0;
             revMatchBlipTimer_ = 0;
             revMatchBlipping_ = candidate >= 1 && candidate < gear_;
             revMatchTargetRpm_ = revMatchBlipping_ ? predictedEngineRpm(speed, candidate) : 0.0;
+            return true;
         };
         auto downshiftCandidate = [&](double upperRpm) {
             int best = 0;
@@ -222,15 +274,19 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
             }
             return best;
         };
+        const bool manualRequestAllowed = !gearbox.automaticShift || gearbox.manualOverride;
         if (reverseRequested_) {
             if (speed <= 1.5) request(-1);
             reverseRequested_ = false;
-        } else if (shiftUp) {
-            request(gear_ == -1 ? 1 : gear_ + 1, true);
-        } else if (shiftDown) {
-            if (gear_ == 1 && speed <= 1.5 && throttleDemand_ < 0.05) request(-1, true);
-            else request(gear_ - 1, true);
-        } else if (options_.automaticShift && gear_ >= 1 && !revMatchCut_ && revMatchBlipTimer_ <= 0.0) {
+        } else if (shiftUp && manualRequestAllowed) {
+            if (request(gear_ == -1 ? 1 : gear_ + 1, true) && gearbox.manualOverride)
+                dctManualHold_ = gearbox.overrideHoldSeconds;
+        } else if (shiftDown && manualRequestAllowed) {
+            const bool shifted = gear_ == 1 && speed <= 1.5 && throttleDemand_ < 0.05
+                ? request(-1, true) : request(gear_ - 1, true);
+            if (shifted && gearbox.manualOverride) dctManualHold_ = gearbox.overrideHoldSeconds;
+        } else if (gearbox.automaticShift && dctManualHold_ <= 0.0 && gear_ >= 1
+                   && !revMatchCut_ && revMatchBlipTimer_ <= 0.0) {
             const double predicted = predictedEngineRpm(speed, gear_);
             const bool locked = speed > 2.0 && clutch_ > 0.99 && drivelineOutput_.locked
                 && std::abs(drivelineOutput_.slip) < 2.0;
@@ -302,7 +358,7 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
     };
     if (shiftTimer_ > 0 || gear_ == 0) {
         desired = 0;
-    } else if (!options_.automaticClutch && clutchPedal < 0.5) {
+    } else if (gearbox.manualClutchPedal && clutchPedal < 0.5) {
         desired = 0;
     } else if (starting_ || rpm < 250) {
         desired = 0;
@@ -335,6 +391,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
     bool shiftDown = input.shiftDown;
     double advanced = 0;
     const double engineInertia = engine_->config().inertia + engine_->config().flywheel;
+    const auto gearbox = gearboxProfile(options_.gearbox);
 
     while (advanced < maxSimulationTime - 1e-12) {
         const auto& state = engine_->state();
@@ -367,7 +424,8 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
 
         Control control;
         control.throttle = throttleDemand_;
-        if (shiftTimer_ > 0 || revMatchCut_) control.throttle = 0.0;
+        if (shiftTimer_ > 0 || revMatchCut_)
+            control.throttle = gearbox.smoothShift ? throttleDemand_ * 0.55 : 0.0;
         if (revMatchBlipping_ && input.ignition) {
             const double blip = std::clamp((revMatchTargetRpm_ - rpm) * options_.revMatchBlipGain, 0.0, 0.85);
             control.throttle = std::max(control.throttle, blip);
