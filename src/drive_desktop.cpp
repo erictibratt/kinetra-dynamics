@@ -4,6 +4,7 @@
 #include "kinetra/gauge.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/replay.hpp"
+#include "kinetra/track_presets.hpp"
 #include "win_audio.hpp"
 
 #ifndef NOMINMAX
@@ -949,6 +950,11 @@ struct DynoCurveStat {
     double torqueNm{}, torqueRpm{}, powerW{}, powerRpm{};
 };
 
+// Modular track-world and minimap helpers live in included implementation
+// headers so the drive loop/HUD changes stay small and merge-friendly.
+#include "drive_track_visuals.hpp"
+#include "drive_minimap.hpp"
+
 struct EngineOperatingState {
     bool cycleValid{};
     double cycleRpm{}, cycleTorqueNm{}, cyclePowerW{};
@@ -1036,6 +1042,10 @@ constexpr float gaugeButtonX = 18.0f;
 constexpr float gaugeButtonY = 248.0f;
 constexpr float gaugeButtonWidth = 282.0f;
 constexpr float gaugeButtonHeight = 46.0f;
+constexpr float trackButtonX = 18.0f;
+constexpr float trackButtonY = 304.0f;
+constexpr float trackButtonWidth = 282.0f;
+constexpr float trackButtonHeight = 46.0f;
 
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
@@ -1049,6 +1059,8 @@ struct Options {
     unsigned dynoThreads{}; // 0 = automatic background worker count
     GearboxType gearbox{GearboxType::dct};
     bool gearboxExplicit{};
+    TrackId track{TrackId::oval};
+    bool trackExplicit{};
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
     ExhaustSource source{ExhaustSource::runner};
 };
@@ -1355,7 +1367,8 @@ struct CameraSettings {
 
 class Renderer {
 public:
-    Renderer(HWND window, const TrackConfig& trackConfig, const VehicleConfig& vehicleConfig) : window_(window) {
+    Renderer(HWND window, const TrackConfig& trackConfig, const VehicleConfig& vehicleConfig,
+             TrackId trackId = TrackId::oval) : window_(window) {
         dc_ = GetDC(window_);
         PIXELFORMATDESCRIPTOR descriptor{};
         descriptor.nSize = sizeof(descriptor);
@@ -1425,31 +1438,28 @@ public:
         configureVao(dynamicVao_, dynamicVbo_);
         createFontAtlas();
         createShadowTarget();
-        buildStatic(trackConfig);
-        track_ = std::make_unique<Track>(trackConfig);
         config_ = vehicleConfig;
-        // Precompute an aspect-preserving normalized minimap from the track centerline.
-        const auto& line = track_->config().centerline;
-        if (!line.empty()) {
-            float minX = static_cast<float>(line.front().x), maxX = minX;
-            float minY = static_cast<float>(line.front().y), maxY = minY;
-            for (const auto& p : line) {
-                minX = std::min(minX, static_cast<float>(p.x)); maxX = std::max(maxX, static_cast<float>(p.x));
-                minY = std::min(minY, static_cast<float>(p.y)); maxY = std::max(maxY, static_cast<float>(p.y));
-            }
-            minimap_.clear();
-            minimap_.reserve(line.size());
-            const float span = std::max(1e-3f, std::max(maxX - minX, maxY - minY));
-            for (const auto& p : line)
-                minimap_.push_back({(static_cast<float>(p.x) - minX) / span, (static_cast<float>(p.y) - minY) / span});
-            minimapMinX_ = minX;
-            minimapMinY_ = minY;
-            minimapSpan_ = span;
-            minimapMaxX_ = maxX;
-            minimapMaxY_ = maxY;
-        }
+        rebuildTrack(trackConfig, trackId);
     }
 
+    // Replace the static track environment and minimap without recreating the
+    // OpenGL context. Static VAO/VBO handles are reused (no GL leaks on repeat
+    // track switches) and all track-dependent caches are reset.
+    void rebuildTrack(const TrackConfig& trackConfig, TrackId trackId) {
+        buildStatic(trackConfig, trackId);
+        track_ = std::make_unique<Track>(trackConfig);
+        minimap_.build(*track_, trackDisplayLabel(trackId), trackIdName(trackId));
+        skidMarks_.vertices.clear();
+        skidActive_.fill(false);
+        lastMarkCarValid_ = false;
+        cameraInitialized_ = false;
+        smoothedEye_ = smoothedTarget_ = {};
+    }
+    void clearGhost() {
+        ghost_ = LapGhost{};
+        ghostAvailable_ = false;
+    }
+    void setTrackChoiceLabel(std::string label) { trackChoiceLabel_ = std::move(label); }
     void setGhost(LapGhost ghost) {
         ghost_ = std::move(ghost);
         ghostAvailable_ = !ghost_.samples.empty();
@@ -1480,6 +1490,8 @@ public:
                 if (vao) gl_->DeleteVertexArrays(1, &vao);
             for (GLuint vbo : {carStaticVbo_, carStaticTransVbo_, wheelVbo_, tireVbo_, caliperVbo_})
                 if (vbo) gl_->DeleteBuffers(1, &vbo);
+            if (hudMapVao_) gl_->DeleteVertexArrays(1, &hudMapVao_);
+            if (hudMapVbo_) gl_->DeleteBuffers(1, &hudMapVbo_);
             if (program_) gl_->DeleteProgram(program_);
             if (skyProgram_) gl_->DeleteProgram(skyProgram_);
             if (depthProgram_) gl_->DeleteProgram(depthProgram_);
@@ -1578,6 +1590,8 @@ public:
 
         ensureCarStaticMeshes(frame.visual);
         Builder carOpaque, carTransparent, worldOpaque, worldTransparent, hud, ghostBuilder;
+        hud.vertices.reserve(4096);
+        hud.textVertices.reserve(24576);
         const auto buildStart = Clock::now();
         buildCarDynamic(frame, carPose, carOpaque, carTransparent, worldOpaque, worldTransparent);
         addShadow(worldTransparent, frame);
@@ -1684,6 +1698,8 @@ public:
         gl_->ActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, fontTexture_);
         gl_->ActiveTexture(GL_TEXTURE0);
+        if (hudMapVisible_ && hudMapMesh_.count && hudMapVao_)
+            drawMesh(hudMapVao_, hudMapMesh_, M4::identity(), ortho, 1.0f, true);
         drawBatch(hud, M4::identity(), ortho, 1.0f, true);
         if (!hud.textVertices.empty()) drawBatchText(hud.textVertices, M4::identity(), ortho);
         glDisable(GL_BLEND);
@@ -1723,6 +1739,7 @@ public:
     const std::string& driver() const { return driver_; }
     bool vsyncEnabled() const { return vsync_; }
     std::size_t skidVertexCount() const { return skidMarks_.vertices.size(); }
+    std::size_t staticVertexCount() const { return static_cast<std::size_t>(std::max<GLsizei>(0, staticMesh_.count)); }
     double profileBuildMs{}, profileShadowMs{}, profileSceneMs{}, profileHudMs{};
     double wheelCenterError{}, wheelSteerError{}, wheelCamberError{};
 
@@ -1938,122 +1955,10 @@ private:
         gl_->BindVertexArray(0);
     }
 
-    void buildStatic(const TrackConfig& trackConfig) {
+    void buildStatic(const TrackConfig& trackConfig, TrackId trackId) {
         Builder b;
-        const Color grass = material(0.011f, 0.025f, 0.016f, 0.94f, 0.0f);
-        const Color asphalt = material(0.017f, 0.020f, 0.024f, 0.80f, 0.0f);
-        const Color whiteLine = material(0.50f, 0.52f, 0.55f, 0.52f, 0.0f);
-        const Color redKerb = material(0.40f, 0.028f, 0.026f, 0.55f, 0.0f);
-        const Color whiteKerb = material(0.48f, 0.49f, 0.48f, 0.55f, 0.0f);
-        const Color dark = material(0.022f, 0.026f, 0.033f, 0.42f, 0.55f);
-        const Color barrierConcrete = material(0.13f, 0.14f, 0.15f, 0.88f, 0.0f);
-        const Color barrierStripe = material(0.36f, 0.032f, 0.030f, 0.60f, 0.0f);
-        // Large ground plane slightly below the road.
-        const float groundSpan = 420.0f;
-        b.quad({-groundSpan, -groundSpan, -0.04f}, {groundSpan, -groundSpan, -0.04f},
-               {groundSpan, groundSpan, -0.04f}, {-groundSpan, groundSpan, -0.04f}, grass, true);
-        // Track road strip.
-        Track track(trackConfig);
-        const int samples = std::max(240, static_cast<int>(track.length() / 2.0));
-        auto roadPoint = [&](const Track::Sample& s, double lateral, double lift) {
-            const double lx = -s.tangentY;
-            const double ly = s.tangentX;
-            const double z = s.z + lateral * std::tan(s.banking) + lift;
-            return V3{static_cast<float>(s.x + lx * lateral), static_cast<float>(s.y + ly * lateral), static_cast<float>(z)};
-        };
-        const double half = 0.5 * track.width();
-        for (int i = 0; i < samples; ++i) {
-            const double s0 = track.length() * i / samples;
-            const double s1 = track.length() * (i + 1) / samples;
-            const auto a = track.sample(s0), c = track.sample(s1);
-            const V3 aL = roadPoint(a, half, 0.005), aR = roadPoint(a, -half, 0.005);
-            const V3 cL = roadPoint(c, half, 0.005), cR = roadPoint(c, -half, 0.005);
-            b.quad(aL, cL, cR, aR, asphalt, true);
-            // Edge lines.
-            const double lineWidth = 0.16;
-            b.quad(roadPoint(a, half, 0.018), roadPoint(c, half, 0.018),
-                   roadPoint(c, half - lineWidth, 0.018), roadPoint(a, half - lineWidth, 0.018), whiteLine, true);
-            b.quad(roadPoint(a, -half + lineWidth, 0.018), roadPoint(c, -half + lineWidth, 0.018),
-                   roadPoint(c, -half, 0.018), roadPoint(a, -half, 0.018), whiteLine, true);
-            // Curbs on corners (detect tangent change).
-            const auto before = track.sample(s0 - 3.0), after = track.sample(s0 + 3.0);
-            const double angle = std::abs(std::atan2(before.tangentX * after.tangentY - before.tangentY * after.tangentX,
-                                                     before.tangentX * after.tangentX + before.tangentY * after.tangentY));
-            if (angle > 0.015) {
-                const Color kerb = (i % 4 < 2) ? redKerb : whiteKerb;
-                const double outer = half + 0.72, inner = half;
-                b.quad(roadPoint(a, outer, 0.03), roadPoint(c, outer, 0.03),
-                       roadPoint(c, inner, 0.03), roadPoint(a, inner, 0.03), kerb, true);
-                b.quad(roadPoint(a, -inner, 0.03), roadPoint(c, -inner, 0.03),
-                       roadPoint(c, -outer, 0.03), roadPoint(a, -outer, 0.03), kerb, true);
-            }
-            // Low run-off barrier walls at the physical barrier limit.
-            const double wallOffset = half + trackConfig.barrierRunoff;
-            for (double sign : {-1.0, 1.0}) {
-                const double lateral = sign * wallOffset;
-                const V3 aBottom = roadPoint(a, lateral, 0.0), cBottom = roadPoint(c, lateral, 0.0);
-                const V3 aTop = roadPoint(a, lateral, 0.62), cTop = roadPoint(c, lateral, 0.62);
-                const V3 aInner = roadPoint(a, lateral - sign * 0.42, 0.0), cInner = roadPoint(c, lateral - sign * 0.42, 0.0);
-                const V3 aInnerTop = roadPoint(a, lateral - sign * 0.42, 0.62), cInnerTop = roadPoint(c, lateral - sign * 0.42, 0.62);
-                const Color wall = (i / 5 % 2 == 0) ? barrierConcrete : barrierStripe;
-                b.quad(aInner, cInner, cInnerTop, aInnerTop, wall, false);
-                b.quad(aTop, cTop, cInnerTop, aInnerTop, wall, true);
-                b.quad(aBottom, cBottom, cTop, aTop, wall, false);
-            }
-        }
-        // Start/finish checkered line.
-        const auto start = track.sample(0.0);
-        const V3 tangent = unit(V3{static_cast<float>(start.tangentX), static_cast<float>(start.tangentY), 0.0f});
-        const V3 left = unit(V3{-tangent.y, tangent.x, 0.0f});
-        const V3 center{static_cast<float>(start.x), static_cast<float>(start.y), 0.022f};
-        const int squares = 16;
-        for (int row = 0; row < 2; ++row) {
-            for (int col = 0; col < squares; ++col) {
-                const float lateral0 = -static_cast<float>(half) + static_cast<float>(col) * static_cast<float>(track.width()) / squares;
-                const float lateral1 = lateral0 + static_cast<float>(track.width()) / squares;
-                const float along0 = (row == 0 ? -0.6f : 0.0f);
-                const float along1 = (row == 0 ? 0.0f : 0.6f);
-                const Color c = ((row + col) % 2 == 0) ? rgba(0.93f, 0.93f, 0.92f) : rgba(0.05f, 0.05f, 0.06f);
-                const V3 p0 = center + left * lateral0 + tangent * along0;
-                const V3 p1 = center + left * lateral1 + tangent * along0;
-                const V3 p2 = center + left * lateral1 + tangent * along1;
-                const V3 p3 = center + left * lateral0 + tangent * along1;
-                b.quad(p0, p1, p2, p3, c, true);
-            }
-        }
-        // Start gantry: two posts outside the road and a top beam.
-        const V3 leftOuter = center + left * static_cast<float>(half + 1.0);
-        const V3 rightOuter = center - left * static_cast<float>(half + 1.0);
-        b.box(leftOuter + V3{0, 0, 2.6f}, {0.14f, 0.14f, 2.65f}, dark);
-        b.box(rightOuter + V3{0, 0, 2.6f}, {0.14f, 0.14f, 2.65f}, dark);
-        const V3 topMid = (leftOuter + rightOuter) * 0.5f + V3{0, 0, 4.9f};
-        const M4 beamRot = M4::rotZ(std::atan2(left.y, left.x));
-        b.box(topMid, {static_cast<float>(half + 1.2), 0.14f, 0.22f}, dark, beamRot);
-        // Checkered header strip on both faces of the start gantry beam.
-        for (int col = 0; col < 12; ++col) {
-            const float t0 = -static_cast<float>(half + 0.9) + col * static_cast<float>(2.0 * (half + 0.9)) / 12.0f;
-            const float t1 = t0 + static_cast<float>(2.0 * (half + 0.9)) / 12.0f;
-            const Color stripe = (col % 2 == 0) ? rgba(0.86f, 0.86f, 0.86f) : rgba(0.05f, 0.05f, 0.055f);
-            for (float face : {-0.145f, 0.145f}) {
-                const V3 off = tangent * face;
-                const V3 p0 = topMid + off + left * t0 + V3{0, 0, -0.12f};
-                const V3 p1 = topMid + off + left * t1 + V3{0, 0, -0.12f};
-                const V3 p2 = topMid + off + left * t1 + V3{0, 0, 0.12f};
-                const V3 p3 = topMid + off + left * t0 + V3{0, 0, 0.12f};
-                b.quad(p0, p1, p2, p3, stripe, false);
-            }
-        }
-        // A few distant low-poly trees outside the oval for depth cues.
-        const std::array<std::pair<float, float>, 14> trees{{
-            {-135.0f, -100.0f}, {-110.0f, -112.0f}, {-70.0f, -118.0f}, {-20.0f, -120.0f},
-            {35.0f, -118.0f}, {85.0f, -112.0f}, {130.0f, -95.0f}, {145.0f, 105.0f},
-            {105.0f, 122.0f}, {55.0f, 128.0f}, {0.0f, 130.0f}, {-55.0f, 126.0f},
-            {-105.0f, 116.0f}, {-140.0f, 95.0f},
-        }};
-        for (const auto& tree : trees) {
-            b.cylinder({tree.first, tree.second, 0.0f}, {tree.first, tree.second, 2.6f}, 0.22f, 0.16f, 8, rgba(0.25f, 0.18f, 0.11f));
-            b.cylinder({tree.first, tree.second, 2.0f}, {tree.first, tree.second, 5.2f}, 1.5f, 0.0f, 10, rgba(0.09f, 0.26f, 0.12f));
-        }
+        TrackWorldGenerator generator(b, trackConfig, trackId);
+        generator.build();
         uploadStatic(b);
     }
 
@@ -2851,13 +2756,33 @@ private:
         (void)carTransparent;
     }
 
+    void prepareMinimap(const MinimapPanelLayout& layout) {
+        minimap_.prepare(layout);
+        if (minimap_.revision() == hudMapRevision_) return;
+        const auto& vertices = minimap_.staticVertices();
+        if (!hudMapVao_) {
+            gl_->GenVertexArrays(1, &hudMapVao_);
+            gl_->GenBuffers(1, &hudMapVbo_);
+            configureVao(hudMapVao_, hudMapVbo_);
+        }
+        if (!vertices.empty()) {
+            gl_->BindBuffer(GL_ARRAY_BUFFER, hudMapVbo_);
+            gl_->BufferData(GL_ARRAY_BUFFER, static_cast<std::ptrdiff_t>(vertices.size() * sizeof(Vtx)),
+                            vertices.data(), GL_STATIC_DRAW);
+            gl_->BindBuffer(GL_ARRAY_BUFFER, 0);
+        }
+        hudMapMesh_.count = static_cast<GLsizei>(vertices.size());
+        hudMapRevision_ = minimap_.revision();
+    }
+
     void drawDynoChart(const FrameState& frame, Builder& b) {
         const float width = static_cast<float>(width_);
         const float height = static_cast<float>(height_);
         constexpr float sidebarWidth = 342.0f;
         const float sx = width - sidebarWidth;
-        const bool minimapDrawn = sx > 230.0f && height > 190.0f && !minimap_.empty();
-        const float panelX = minimapDrawn ? 230.0f : 18.0f;
+        const auto minimapLayout = minimapPanelLayout(width, height, !minimap_.empty());
+        const bool minimapDrawn = minimapLayout.visible;
+        const float panelX = minimapDrawn ? minimapLayout.x + minimapLayout.w + 16.0f : 18.0f;
         const float panelRight = sx - 16.0f;
         const float panelW = panelRight - panelX;
         if (panelW < 320.0f || height < 480.0f) return;
@@ -3415,36 +3340,25 @@ private:
         const std::string gaugeHint = "CLICK / H";
         addText(b, fontInfo_, gaugeButtonX + gaugeButtonWidth - 10.0f - textWidth(fontInfo_, gaugeHint, 1.25f),
                 gaugeButtonY + 25.0f, 1.25f, gaugeHint, muted);
+        // Clickable track selector beneath the gauge toggle.
+        addRect(b, trackButtonX, trackButtonY, trackButtonWidth, trackButtonHeight, panel);
+        addRect(b, trackButtonX, trackButtonY, trackButtonWidth, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+        addText(b, fontInfo_, trackButtonX + 12.0f, trackButtonY + 7.0f, 1.25f, "TRACK", muted);
+        addText(b, fontInfo_, trackButtonX + 12.0f, trackButtonY + 23.0f, 1.75f, trackChoiceLabel_, accent);
+        const std::string trackHint = "CLICK / F3";
+        addText(b, fontInfo_, trackButtonX + trackButtonWidth - 10.0f - textWidth(fontInfo_, trackHint, 1.25f),
+                trackButtonY + 25.0f, 1.25f, trackHint, muted);
         if (dynoVisible_) drawDynoChart(frame, b);
         if (gaugesVisible_) drawGaugeCluster(frame, b);
-        // Compact track map in the lower-left corner of the main viewport.
-        if (sx > 230.0f && height > 190.0f && !minimap_.empty()) {
-            const float mapW = 196.0f, mapH = 146.0f;
-            const float mapX = 18.0f, mapY = height - mapH - 18.0f;
-            addRect(b, mapX, mapY, mapW, mapH, panel);
-            addRect(b, mapX, mapY, mapW, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
-            addText(b, fontInfo_, mapX + 10.0f, mapY + 8.0f, 1.35f, "TRACK MAP", muted);
-            const float innerX = mapX + 14.0f, innerY = mapY + 28.0f;
-            const float innerSize = std::min(mapW - 28.0f, mapH - 40.0f);
-            auto mapPoint = [&](float nx, float ny) {
-                return std::pair<float, float>{innerX + nx * innerSize, innerY + (1.0f - std::clamp(ny, 0.0f, 1.0f)) * innerSize};
-            };
-            auto stroke = [&](float thickness, Color color) {
-                for (std::size_t i = 0; i < minimap_.size(); ++i) {
-                    const auto a = mapPoint(minimap_[i].first, minimap_[i].second);
-                    const auto c = mapPoint(minimap_[(i + 1) % minimap_.size()].first, minimap_[(i + 1) % minimap_.size()].second);
-                    addLine(b, a.first, a.second, c.first, c.second, thickness, color);
-                }
-            };
-            stroke(4.4f, rgba(0.08f, 0.12f, 0.16f, 0.9f));
-            stroke(1.8f, rgba(0.54f, 0.68f, 0.76f, 0.95f));
-            const auto start = mapPoint(minimap_.front().first, minimap_.front().second);
-            addRect(b, start.first - 4.0f, start.second - 4.0f, 8.0f, 8.0f, white);
-            const float carNx = (static_cast<float>(frame.vehicle.x) - minimapMinX_) / std::max(1e-4f, minimapSpan_);
-            const float carNy = (static_cast<float>(frame.vehicle.y) - minimapMinY_) / std::max(1e-4f, minimapSpan_);
-            const auto car = mapPoint(carNx, carNy);
-            addRect(b, car.first - 4.5f, car.second - 4.5f, 9.0f, 9.0f, amber);
-            addRect(b, car.first - 2.5f, car.second - 2.5f, 5.0f, 5.0f, white);
+        // Modern glass HUD track map in the lower-left corner of the main viewport.
+        const auto mapLayout = minimapPanelLayout(width, height, !minimap_.empty());
+        hudMapVisible_ = mapLayout.visible;
+        if (mapLayout.visible) {
+            prepareMinimap(mapLayout);
+            minimap_.draw(b, fontInfo_, mapLayout,
+                          static_cast<float>(frame.vehicle.x), static_cast<float>(frame.vehicle.y),
+                          static_cast<float>(frame.vehicle.yaw), frame.telemetry.lapTime,
+                          ghost_, ghostAvailable_);
         }
         float y = 18.0f;
         auto line = [&](const std::string& label, const std::string& value, Color valueColor) {
@@ -3597,6 +3511,7 @@ private:
     VehicleConfig config_;
     std::string driver_;
     std::string engineChoiceLabel_{"V8"};
+    std::string trackChoiceLabel_{"OVAL"};
     GearboxType gearboxType_{GearboxType::dct};
     std::string gearboxChoiceLabel_{"DCT"};
     DynoView dynoView_;
@@ -3614,8 +3529,11 @@ private:
     std::array<bool, 4> skidActive_{};
     float lastMarkCarX_{}, lastMarkCarY_{};
     bool lastMarkCarValid_{};
-    std::vector<std::pair<float, float>> minimap_;
-    float minimapMinX_{}, minimapMinY_{}, minimapMaxX_{}, minimapMaxY_{}, minimapSpan_{1.0f};
+    MinimapGeometry minimap_;
+    GLuint hudMapVao_{}, hudMapVbo_{};
+    MeshInfo hudMapMesh_;
+    std::uint64_t hudMapRevision_{};
+    bool hudMapVisible_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -3742,6 +3660,20 @@ public:
         }
         if (options_.threads == 0) options_.threads = defaultWorkerCount();
         drivePreset_ = options_.preset.empty() ? defaultDrivePreset() : loadDrivePreset(options_.preset);
+        if (options_.trackExplicit) applyTrackPreset(drivePreset_, executablePath_, options_.track);
+        trackChoice_ = 0;
+        trackChoiceId_ = std::string(trackPresets.front().idName);
+        trackChoiceName_ = std::string(trackPresets.front().label);
+        const TrackId initialTrack = options_.trackExplicit ? options_.track
+            : (options_.preset.empty() ? TrackId::oval : inferTrackId(options_.preset));
+        for (std::size_t i = 0; i < trackPresets.size(); ++i) {
+            if (trackPresets[i].id == initialTrack) {
+                trackChoice_ = static_cast<int>(i);
+                trackChoiceId_ = std::string(trackPresets[i].idName);
+                trackChoiceName_ = std::string(trackPresets[i].label);
+                break;
+            }
+        }
         trackConfig_ = drivePreset_.track;
         vehicleConfig_ = drivePreset_.vehicle;
         if (!options_.ghost.empty() && std::filesystem::exists(options_.ghost))
@@ -3820,6 +3752,7 @@ public:
             gearboxButtonPressed_ = false;
             dynoButtonPressed_ = false;
             gaugeButtonPressed_ = false;
+            trackButtonPressed_ = false;
             syncInput();
             return 0;
         case WM_LBUTTONDOWN: {
@@ -3846,8 +3779,13 @@ public:
                     gaugeButtonPressed_ = true;
                     return 0;
                 }
+                if (mx >= static_cast<int>(trackButtonX) && mx <= static_cast<int>(trackButtonX + trackButtonWidth)
+                    && my >= static_cast<int>(trackButtonY) && my <= static_cast<int>(trackButtonY + trackButtonHeight)) {
+                    trackButtonPressed_ = true;
+                    return 0;
+                }
             }
-            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = false;
+            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = trackButtonPressed_ = false;
             dragging_ = true;
             lastMouseX_ = mx;
             lastMouseY_ = my;
@@ -3855,12 +3793,15 @@ public:
             return 0;
         }
         case WM_LBUTTONUP: {
-            if (engineButtonPressed_ || gearboxButtonPressed_ || dynoButtonPressed_ || gaugeButtonPressed_) {
+            if (engineButtonPressed_ || gearboxButtonPressed_ || dynoButtonPressed_
+                || gaugeButtonPressed_ || trackButtonPressed_) {
                 const bool enginePressed = engineButtonPressed_;
                 const bool gearboxPressed = gearboxButtonPressed_;
                 const bool dynoPressed = dynoButtonPressed_;
                 const bool gaugePressed = gaugeButtonPressed_;
-                engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = false;
+                const bool trackPressed = trackButtonPressed_;
+                engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_
+                    = gaugeButtonPressed_ = trackButtonPressed_ = false;
                 const int mx = static_cast<int>(GET_X_LPARAM(lp));
                 const int my = static_cast<int>(GET_Y_LPARAM(lp));
                 if (enginePressed
@@ -3879,6 +3820,10 @@ public:
                     && mx >= static_cast<int>(gaugeButtonX) && mx <= static_cast<int>(gaugeButtonX + gaugeButtonWidth)
                     && my >= static_cast<int>(gaugeButtonY) && my <= static_cast<int>(gaugeButtonY + gaugeButtonHeight))
                     toggleGauges();
+                else if (trackPressed
+                    && mx >= static_cast<int>(trackButtonX) && mx <= static_cast<int>(trackButtonX + trackButtonWidth)
+                    && my >= static_cast<int>(trackButtonY) && my <= static_cast<int>(trackButtonY + trackButtonHeight))
+                    openTrackMenu(mx, my);
                 return 0;
             }
             dragging_ = false;
@@ -3931,9 +3876,12 @@ private:
         if (renderer_) renderer_->resize(width_, height_);
         if (!renderer_ && width_ > 2) {
             try {
-                renderer_ = std::make_unique<Renderer>(window_, trackConfig_, vehicleConfig_);
+                const TrackId trackId = (trackChoice_ >= 0 && trackChoice_ < static_cast<int>(trackPresets.size()))
+                    ? trackPresets[static_cast<std::size_t>(trackChoice_)].id : TrackId::oval;
+                renderer_ = std::make_unique<Renderer>(window_, trackConfig_, vehicleConfig_, trackId);
                 if (!ghost_.samples.empty()) renderer_->setGhost(ghost_);
                 renderer_->setEngineChoiceLabel(engineChoiceName_);
+                renderer_->setTrackChoiceLabel(trackChoiceName_);
                 renderer_->setGearboxChoice(options_.gearbox);
                 renderer_->setDynoVisible(dynoVisible_);
                 renderer_->setGaugesVisible(gaugesVisible_);
@@ -4209,6 +4157,61 @@ private:
         chooseGearbox((gearboxChoice_ + 1) % static_cast<int>(gearboxPresets.size()));
     }
 
+    void chooseTrack(int index) {
+        if (!options_.capture.empty() || finished_) return;
+        if (index < 0 || index >= static_cast<int>(trackPresets.size())) return;
+        const auto& preset = trackPresets[static_cast<std::size_t>(index)];
+        try {
+            DrivePreset next = drivePreset_;
+            applyTrackPreset(next, executablePath_, preset.id);
+            auto nextTrack = std::make_unique<Track>(next.track);
+            drivePreset_ = std::move(next);
+            trackConfig_ = drivePreset_.track;
+            track_ = std::move(nextTrack);
+            trackLength_ = track_->length();
+        } catch (const std::exception& cause) {
+            error_ = cause.what();
+            return;
+        }
+        trackChoice_ = index;
+        trackChoiceId_ = std::string(preset.idName);
+        trackChoiceName_ = std::string(preset.label);
+        options_.track = preset.id;
+        options_.trackExplicit = true;
+        // A ghost belongs to the previous circuit; start the new track clean.
+        options_.ghost.clear();
+        ghost_ = LapGhost{};
+        if (renderer_) {
+            renderer_->rebuildTrack(trackConfig_, preset.id);
+            renderer_->clearGhost();
+            renderer_->setTrackChoiceLabel(trackChoiceName_);
+        }
+        startEngineSession();
+    }
+
+    void cycleTrack() {
+        if (!options_.capture.empty() || finished_) return;
+        chooseTrack((trackChoice_ + 1) % static_cast<int>(trackPresets.size()));
+    }
+
+    void openTrackMenu(int clientX, int clientY) {
+        if (!options_.capture.empty() || finished_) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        for (std::size_t i = 0; i < trackPresets.size(); ++i) {
+            const auto& preset = trackPresets[i];
+            const std::wstring name(preset.label.begin(), preset.label.end());
+            const UINT flags = MF_STRING | (static_cast<int>(i) == trackChoice_ ? MF_CHECKED : 0);
+            AppendMenuW(menu, flags, static_cast<UINT>(i + 1), name.c_str());
+        }
+        POINT at{clientX, clientY};
+        ClientToScreen(window_, &at);
+        SetForegroundWindow(window_);
+        const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, window_, nullptr);
+        DestroyMenu(menu);
+        if (chosen > 0) chooseTrack(chosen - 1);
+    }
+
     void openGearboxMenu(int clientX, int clientY) {
         if (!options_.capture.empty() || finished_) return;
         HMENU menu = CreatePopupMenu();
@@ -4255,6 +4258,11 @@ private:
         if (first && key == VK_F2) {
             keys_[static_cast<std::size_t>(key)] = false;
             cycleGearbox();
+            return;
+        }
+        if (first && key == VK_F3) {
+            keys_[static_cast<std::size_t>(key)] = false;
+            cycleTrack();
             return;
         }
         if (first && key == 'G') {
@@ -4521,6 +4529,8 @@ private:
             << "scenario=drive3d autopilot=" << (options_.autopilot ? 1 : 0)
             << "\nengine_preset=" << engineChoiceId_
             << "\ngearbox=" << gearboxId(options_.gearbox)
+            << "\ntrack=" << trackChoiceId_
+            << "\ntrack_length_m=" << trackLength_
             << "\nbackend=opengl\nthreads=" << options_.threads
             << "\nsimulated_s=" << frame_.telemetry.time
             << "\nspeed_kmh=" << frame_.telemetry.speedKmh
@@ -4573,6 +4583,7 @@ private:
             << "\nprofile_scene_ms=" << (renderer_ ? renderer_->profileSceneMs : 0.0)
             << "\nprofile_hud_ms=" << (renderer_ ? renderer_->profileHudMs : 0.0)
             << "\nskid_vertices=" << (renderer_ ? renderer_->skidVertexCount() : 0)
+            << "\nstatic_vertices=" << (renderer_ ? renderer_->staticVertexCount() : 0)
             << "\nvsync=" << (renderer_ ? (renderer_->vsyncEnabled() ? 1 : 0) : 0)
             << "\nauto_hold=" << (frame_.telemetry.autoHolding ? 1 : 0)
             << "\nstability_active=" << (frame_.telemetry.stabilityActive ? 1 : 0)
@@ -4646,6 +4657,9 @@ private:
     int engineChoice_{};
     std::string engineChoiceId_{"v8"};
     std::string engineChoiceName_{"V8"};
+    int trackChoice_{};
+    std::string trackChoiceId_{"oval"};
+    std::string trackChoiceName_{"OVAL"};
     int gearboxChoice_{};
     LapGhost ghost_;
     std::unique_ptr<Track> track_;
@@ -4673,6 +4687,7 @@ private:
     bool gearboxButtonPressed_{};
     bool dynoButtonPressed_{};
     bool gaugeButtonPressed_{};
+    bool trackButtonPressed_{};
     bool dynoVisible_{true};
     bool gaugesVisible_{true};
     std::mutex dynoMutex_;
@@ -4731,6 +4746,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else if (value == L"automatic") options.gearbox = GearboxType::automatic;
                 else throw std::invalid_argument("expected gearbox dct, manual, sequential or automatic");
                 options.gearboxExplicit = true;
+            }
+            else if (option == L"--track") {
+                const std::wstring value = argv[++i];
+                std::string narrow;
+                narrow.reserve(value.size());
+                for (wchar_t ch : value) narrow.push_back(static_cast<char>(ch));
+                if (!parseTrackId(narrow, options.track))
+                    throw std::invalid_argument("expected track oval, gp or drag");
+                options.trackExplicit = true;
             }
             else if (option == L"--preset") options.preset = argv[++i];
             else if (option == L"--ghost") options.ghost = argv[++i];

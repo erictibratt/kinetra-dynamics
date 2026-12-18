@@ -5,6 +5,7 @@
 #include "kinetra/presets.hpp"
 #include "kinetra/replay.hpp"
 #include "kinetra/scenario.hpp"
+#include "kinetra/track_presets.hpp"
 
 #include <algorithm>
 #include <array>
@@ -132,7 +133,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
              bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
              std::filesystem::path irFile, ExhaustSource source, AudioMix mix, int rate, double listener,
              bool profileEngine, std::filesystem::path recordReplay, std::filesystem::path playReplay,
-             std::filesystem::path ghostFile, GearboxType gearbox) {
+             std::filesystem::path ghostFile, GearboxType gearbox, TrackId track) {
     Replay playback;
     const bool playing = !playReplay.empty();
     if (playing) playback = loadReplay(playReplay);
@@ -229,6 +230,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     std::cout << std::setprecision(10)
               << "scenario=drive autopilot=" << (autopilot ? 1 : 0)
               << " gearbox=" << gearboxId(gearbox)
+              << " track=" << trackIdName(track)
               << " cells=" << session.engine().cellCount()
               << " backend=" << (cuda ? "cuda" : "cpu")
               << " threads=" << threads << " steps=" << profile.steps
@@ -273,6 +275,8 @@ int run(int argc, char** argv) {
     unsigned threads = 1;
     bool acoustics = false, cuda = false, drive = false, autopilot = false, profileEngine = false;
     GearboxType gearbox = GearboxType::automatic;
+    TrackId trackChoice = TrackId::oval;
+    bool trackExplicit = false;
     ExhaustSource source = ExhaustSource::runner;
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
@@ -283,6 +287,7 @@ int run(int argc, char** argv) {
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
+                         "            [--track oval|gp|drag]\n"
                          "            [--gearbox dct|manual|sequential|automatic] [--dct|--manual|--sequential|--automatic]\n"
                          "            [--record-replay FILE] [--play-replay FILE] [--ghost FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
@@ -311,6 +316,11 @@ int run(int argc, char** argv) {
                 throw std::invalid_argument("expected gearbox dct, manual, sequential or automatic");
         }
         else if (key == "--preset") presetFile = value;
+        else if (key == "--track") {
+            if (!parseTrackId(value, trackChoice))
+                throw std::invalid_argument("expected track oval, gp or drag");
+            trackExplicit = true;
+        }
         else if (key == "--write-preset") writePresetFile = value;
         else if (key == "--record-replay") recordReplayFile = value;
         else if (key == "--play-replay") playReplayFile = value;
@@ -359,6 +369,8 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("cannot combine --config and --engine");
     if (!presetFile.empty() && !drive && writePresetFile.empty())
         throw std::invalid_argument("--preset requires --drive, --autopilot or --write-preset");
+    if (trackExplicit && !drive && writePresetFile.empty())
+        throw std::invalid_argument("--track requires --drive, --autopilot or --write-preset");
     if ((!recordReplayFile.empty() || !playReplayFile.empty() || !ghostFile.empty()) && !drive)
         throw std::invalid_argument("replay and ghost options require --drive or --autopilot");
     if (!recordReplayFile.empty() && !playReplayFile.empty())
@@ -400,6 +412,7 @@ int run(int argc, char** argv) {
         return 0;
     }
     auto preset = presetFile.empty() ? defaultDrivePreset() : loadDrivePreset(presetFile);
+    if (trackExplicit) applyTrackPreset(preset, argv[0], trackChoice);
     if (!writePresetFile.empty()) {
         saveDrivePreset(preset, writePresetFile);
         return 0;
@@ -441,7 +454,8 @@ int run(int argc, char** argv) {
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
                         wavFile, traceFile, irFile, source, mix, rate, listener, profileEngine,
-                        recordReplayFile, playReplayFile, ghostFile, gearbox);
+                        recordReplayFile, playReplayFile, ghostFile, gearbox,
+                        trackExplicit ? trackChoice : (presetFile.empty() ? TrackId::oval : inferTrackId(presetFile)));
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
         if (!targetRpm || !pedal || *targetRpm <= cfg.idleRpm || *targetRpm >= cfg.limitRpm - 180 ||
