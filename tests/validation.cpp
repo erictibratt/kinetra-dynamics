@@ -4,6 +4,7 @@
 #include "kinetra/driveline.hpp"
 #include "kinetra/drive_session.hpp"
 #include "kinetra/dyno_curve.hpp"
+#include "kinetra/gauge.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/pipe.hpp"
 #include "kinetra/replay.hpp"
@@ -279,6 +280,72 @@ void dynoCurve(const std::filesystem::path& file) {
         metric("inline4 partial dyno peak power kW", maxPower ? maxPower->powerKw() : 0.0);
         metric("inline4 partial dyno progress callbacks", static_cast<double>(progressCalls));
     }
+}
+
+void gaugeHelpers(const std::filesystem::path& v8File) {
+    // Speed unit conversion is exact (1 mph = 1.609344 km/h); physics stays SI.
+    check(std::abs(mphToKmh(60.0) - 96.56064) < 1e-12
+          && std::abs(kmhToMph(100.0) - 62.13711922373339) < 1e-10
+          && std::abs(kmhToMph(mphToKmh(123.456)) - 123.456) < 1e-12,
+          "gauge speed unit conversion");
+
+    // Sweep geometry: lower-left (135 deg screen space) clockwise 270 deg to
+    // lower-right; values clamp to the dial without wrapping.
+    check(speedometerAngleDeg(0.0) == gaugeSweepStartDeg
+          && std::abs(speedometerAngleDeg(speedometerFullScaleKmh) - (gaugeSweepStartDeg + gaugeSweepDeg)) < 1e-12
+          && std::abs(speedometerAngleDeg(160.0) - 270.0) < 1e-12
+          && speedometerAngleDeg(-25.0) == gaugeSweepStartDeg
+          && std::abs(speedometerAngleDeg(999.0) - (gaugeSweepStartDeg + gaugeSweepDeg)) < 1e-12
+          && speedometerFraction(80.0) == 0.25
+          && gaugeFraction(12.0, 0.0) == 0.0 && gaugeFraction(12.0, -5.0) == 0.0
+          && gaugeAngleDeg(500.0, 1000.0) == 270.0,
+          "gauge sweep angles and clamping");
+
+    // Tachometer scale, redline zone and warning thresholds derive from each
+    // preset's configured limit RPM rather than a V8-only constant.
+    struct Expected { const char* id; double limit; double fullScale; };
+    const Expected expected[] = {
+        {"v8", 8250.0, 9000.0},
+        {"inline6", 8100.0, 9000.0},
+        {"boxer6", 9000.0, 10000.0},
+        {"inline4", 7300.0, 8000.0},
+        {"v8-single-intake", 8250.0, 9000.0},
+    };
+    for (const auto& item : expected) {
+        const auto cfg = loadConfig(v8File.parent_path() / (std::string(item.id) + ".json"));
+        check(std::abs(cfg.limitRpm - item.limit) < 1e-9 && cfg.idleRpm < cfg.limitRpm,
+              "gauge preset limit RPM");
+        const double fullScale = tachometerFullScaleRpm(cfg.limitRpm);
+        const double limitFraction = tachometerLimitFraction(cfg.limitRpm);
+        const double warningRpm = tachometerWarningRpm(cfg.limitRpm);
+        check(fullScale == item.fullScale && fullScale > cfg.limitRpm
+              && limitFraction > 0.85 && limitFraction < 1.0
+              && warningRpm < cfg.limitRpm && warningRpm > cfg.idleRpm
+              && warningRpm >= cfg.limitRpm - 750.0 - 1e-9,
+              "gauge tachometer scale and redline derived from engine limit");
+        check(!tachometerWarningActive(cfg.idleRpm, cfg.limitRpm)
+              && tachometerWarningActive(warningRpm, cfg.limitRpm)
+              && tachometerWarningActive(cfg.limitRpm, cfg.limitRpm)
+              && std::string(limiterWarningLabel(3, warningRpm, cfg.limitRpm)) == "SHIFT UP"
+              && std::string(limiterWarningLabel(0, cfg.limitRpm, cfg.limitRpm)) == "LIMITER"
+              && std::string(limiterWarningLabel(-1, cfg.limitRpm, cfg.limitRpm)) == "LIMITER"
+              && std::string(limiterWarningLabel(3, cfg.idleRpm, cfg.limitRpm)).empty(),
+              "gauge limiter warning threshold and label");
+    }
+    check(tachometerFullScaleRpm(5000.0) == 6000.0
+          && tachometerFullScaleRpm(8250.0) == 9000.0
+          && std::abs(tachometerAngleDeg(4500.0, 8250.0) - 270.0) < 1e-12
+          && std::abs(tachometerAngleDeg(9000.60, 8250.0) - (gaugeSweepStartDeg + gaugeSweepDeg)) < 1e-12
+          && tachometerAngleDeg(8250.0, 8250.0) > 380.0
+          && tachometerAngleDeg(99999.0, 8250.0) == gaugeSweepStartDeg + gaugeSweepDeg
+          && std::abs(tachometerWarningRpm(8250.0) - 7590.0) < 1e-9
+          && std::abs(tachometerWarningRpm(9000.0) - 8280.0) < 1e-9
+          && std::abs(tachometerWarningRpm(7300.0) - 6716.0) < 1e-9
+          && tachometerWarningRpm(100.0) == 0.0,
+          "gauge tachometer sweep and margin bounds");
+    metric("gauge V8 limit redline fraction", tachometerLimitFraction(8250.0));
+    metric("gauge V8 warning RPM", tachometerWarningRpm(8250.0));
+    metric("gauge 100 km/h mph", kmhToMph(100.0));
 }
 
 void mechanics(const std::filesystem::path& file) {
@@ -2390,6 +2457,7 @@ int main(int argc, char** argv) {
             mechanics(argv[1]);
             dynoHold();
             dynoCurve(argv[1]);
+            gaugeHelpers(argv[1]);
             playbackLatencyProbe();
             sod();
             acoustics();
