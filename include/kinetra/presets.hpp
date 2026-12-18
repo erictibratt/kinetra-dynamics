@@ -26,5 +26,8 @@ struct DrivePreset {
 [[nodiscard]] DrivePreset loadDrivePreset(const std::filesystem::path& file);
 [[nodiscard]] std::string drivePresetJson(const DrivePreset& preset);
 void saveDrivePreset(const DrivePreset& preset, const std::filesystem::path& file);
+// Replaces only preset.driveline.layout, preserving every vehicle, tire,
+// suspension, other driveline setting and track field.
+void applyDriveLayout(DrivePreset& preset, DriveLayout layout);
 
 } // namespace kinetra

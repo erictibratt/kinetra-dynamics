@@ -99,7 +99,8 @@ void driveTraceHeader(std::ostream& out) {
            "drive_fl_nm,drive_fr_nm,drive_rl_nm,drive_rr_nm,barrier_contact,"
            "steer_angle_deg,lateral_m_s2,lateral_limit_m_s2,front_slip_deg,"
            "slip_ratio_fl,slip_ratio_fr,slip_ratio_rl,slip_ratio_rr,"
-           "lateral_force_fl_n,lateral_force_fr_n,lateral_force_rl_n,lateral_force_rr_n\n";
+           "lateral_force_fl_n,lateral_force_fr_n,lateral_force_rl_n,lateral_force_rr_n,"
+           "driveline_layout\n";
 }
 
 void driveTraceRow(std::ostream& out, const DriveSession& session) {
@@ -126,7 +127,8 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
         << telemetry.steeringAngle / degrees << ',' << telemetry.lateralAcceleration << ','
         << telemetry.lateralLimit << ',' << telemetry.frontSlipAngle / degrees << ','
         << vehicle.slipRatio[0] << ',' << vehicle.slipRatio[1] << ',' << vehicle.slipRatio[2] << ',' << vehicle.slipRatio[3] << ','
-        << vehicle.lateralForce[0] << ',' << vehicle.lateralForce[1] << ',' << vehicle.lateralForce[2] << ',' << vehicle.lateralForce[3] << '\n';
+        << vehicle.lateralForce[0] << ',' << vehicle.lateralForce[1] << ',' << vehicle.lateralForce[2] << ',' << vehicle.lateralForce[3] << ','
+        << driveLayoutId(session.driveline().config().layout) << '\n';
 }
 
 int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned threads, bool cuda, bool autopilot,
@@ -137,6 +139,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     Replay playback;
     const bool playing = !playReplay.empty();
     if (playing) playback = loadReplay(playReplay);
+    const DriveLayout layout = preset.driveline.layout;
     LapGhost ghost;
     const bool useGhost = !ghostFile.empty();
     if (useGhost && std::filesystem::exists(ghostFile)) ghost = loadLapGhost(ghostFile);
@@ -231,6 +234,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
               << "scenario=drive autopilot=" << (autopilot ? 1 : 0)
               << " gearbox=" << gearboxId(gearbox)
               << " track=" << trackIdName(track)
+              << " driveline_layout=" << driveLayoutId(layout)
               << " cells=" << session.engine().cellCount()
               << " backend=" << (cuda ? "cuda" : "cpu")
               << " threads=" << threads << " steps=" << profile.steps
@@ -243,7 +247,9 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
               << " laps=" << telemetry.laps << " best_lap_s=" << telemetry.bestLapTime
               << " last_lap_s=" << telemetry.lastLapTime
               << " x_m=" << session.vehicleState().x << " y_m=" << session.vehicleState().y
-              << " off_track=" << (telemetry.offTrack ? 1 : 0) << '\n';
+              << " off_track=" << (telemetry.offTrack ? 1 : 0)
+              << " drive_front_nm=" << (session.drivelineWheels().wheelTorque[0] + session.drivelineWheels().wheelTorque[1])
+              << " drive_rear_nm=" << (session.drivelineWheels().wheelTorque[2] + session.drivelineWheels().wheelTorque[3]) << '\n';
     if (profileEngine)
         std::cout << "engine_profile stable_s=" << profile.stableSeconds
                   << " coupling_s=" << profile.couplingSeconds
@@ -277,6 +283,8 @@ int run(int argc, char** argv) {
     GearboxType gearbox = GearboxType::automatic;
     TrackId trackChoice = TrackId::oval;
     bool trackExplicit = false;
+    DriveLayout driveLayoutChoice = DriveLayout::allWheelDrive;
+    bool driveLayoutExplicit = false;
     ExhaustSource source = ExhaustSource::runner;
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
@@ -288,6 +296,7 @@ int run(int argc, char** argv) {
                          "            [--ir FILE.wav] [--source runner|tailpipe]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--track oval|gp|drag]\n"
+                         "            [--driveline awd|rwd|fwd] [--layout awd|rwd|fwd]\n"
                          "            [--gearbox dct|manual|sequential|automatic] [--dct|--manual|--sequential|--automatic]\n"
                          "            [--record-replay FILE] [--play-replay FILE] [--ghost FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
@@ -320,6 +329,11 @@ int run(int argc, char** argv) {
             if (!parseTrackId(value, trackChoice))
                 throw std::invalid_argument("expected track oval, gp or drag");
             trackExplicit = true;
+        }
+        else if (key == "--driveline" || key == "--layout") {
+            if (!parseDriveLayout(value, driveLayoutChoice))
+                throw std::invalid_argument("expected driveline awd, rwd or fwd");
+            driveLayoutExplicit = true;
         }
         else if (key == "--write-preset") writePresetFile = value;
         else if (key == "--record-replay") recordReplayFile = value;
@@ -371,6 +385,8 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("--preset requires --drive, --autopilot or --write-preset");
     if (trackExplicit && !drive && writePresetFile.empty())
         throw std::invalid_argument("--track requires --drive, --autopilot or --write-preset");
+    if (driveLayoutExplicit && !drive && writePresetFile.empty())
+        throw std::invalid_argument("--driveline requires --drive, --autopilot or --write-preset");
     if ((!recordReplayFile.empty() || !playReplayFile.empty() || !ghostFile.empty()) && !drive)
         throw std::invalid_argument("replay and ghost options require --drive or --autopilot");
     if (!recordReplayFile.empty() && !playReplayFile.empty())
@@ -413,6 +429,7 @@ int run(int argc, char** argv) {
     }
     auto preset = presetFile.empty() ? defaultDrivePreset() : loadDrivePreset(presetFile);
     if (trackExplicit) applyTrackPreset(preset, argv[0], trackChoice);
+    if (driveLayoutExplicit) applyDriveLayout(preset, driveLayoutChoice);
     if (!writePresetFile.empty()) {
         saveDrivePreset(preset, writePresetFile);
         return 0;

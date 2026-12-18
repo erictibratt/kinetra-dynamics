@@ -3113,6 +3113,215 @@ void drivePresets(const std::filesystem::path& presetFile) {
     }
 }
 
+void driveLayoutSelection(const EngineConfig& cfg, const std::filesystem::path& configsDir) {
+    bool catalog = driveLayoutPresets.size() == 3;
+    for (const auto& preset : driveLayoutPresets) {
+        DriveLayout parsed = DriveLayout::allWheelDrive;
+        catalog = catalog && !preset.id.empty() && !preset.label.empty()
+            && driveLayoutId(preset.layout) == preset.id
+            && driveLayoutLabel(preset.layout) == preset.label
+            && parseDriveLayout(preset.id, parsed) && parsed == preset.layout
+            && parseDriveLayout(std::string(preset.label), parsed) && parsed == preset.layout;
+    }
+    check(catalog, "driveline layout catalog resolves AWD/RWD/FWD");
+    DriveLayout parsed = DriveLayout::allWheelDrive;
+    check(parseDriveLayout("all-wheel-drive", parsed) && parsed == DriveLayout::allWheelDrive
+          && parseDriveLayout("allwheeldrive", parsed) && parsed == DriveLayout::allWheelDrive
+          && parseDriveLayout("4WD", parsed) && parsed == DriveLayout::allWheelDrive
+          && parseDriveLayout("rear-wheel-drive", parsed) && parsed == DriveLayout::rearWheelDrive
+          && parseDriveLayout("frontwheeldrive", parsed) && parsed == DriveLayout::frontWheelDrive,
+          "driveline layout aliases resolve case-insensitively");
+    check(!parseDriveLayout("xwd", parsed) && !parseDriveLayout("", parsed) && !parseDriveLayout("2wd", parsed),
+          "driveline layout rejects unknown names");
+
+    const auto defaults = defaultDrivePreset();
+    check(defaults.driveline.layout == DriveLayout::allWheelDrive
+          && std::abs(defaults.driveline.frontTorqueShare - 0.40) < 1e-12,
+          "default driveline preset remains AWD with 0.40 front share");
+    bool jsonRoundTrip = true;
+    for (const auto& preset : driveLayoutPresets) {
+        DrivePreset document = defaults;
+        applyDriveLayout(document, preset.layout);
+        const std::string json = drivePresetJson(document);
+        jsonRoundTrip = jsonRoundTrip
+            && json.find("\"layout\": \"" + std::string(preset.id) + "\"") != std::string::npos;
+        const auto roundTrip = parseDrivePreset(json);
+        jsonRoundTrip = jsonRoundTrip && roundTrip.driveline.layout == preset.layout
+            && roundTrip.driveline.gearRatios == document.driveline.gearRatios
+            && roundTrip.driveline.frontTorqueShare == document.driveline.frontTorqueShare
+            && roundTrip.driveline.rearLsdTorqueCapacity == document.driveline.rearLsdTorqueCapacity
+            && roundTrip.driveline.centreLsdStiffness == document.driveline.centreLsdStiffness
+            && roundTrip.vehicle.mass == document.vehicle.mass
+            && roundTrip.track.width == document.track.width;
+    }
+    check(jsonRoundTrip, "driveline layout JSON round-trip preserves preset fields");
+    check(parseDrivePreset(R"({"driveline": {"layout": "RWD"}})").driveline.layout
+              == DriveLayout::rearWheelDrive,
+          "preset accepts normalized driveline layout names");
+
+    DrivePreset custom = loadDrivePreset(configsDir / "r8-oval.json");
+    custom.vehicle.mass = 1475.0;
+    custom.vehicle.antiRollStiffnessFront = 9000.0;
+    custom.driveline.frontTorqueShare = 0.62;
+    custom.driveline.gearRatios = {3.4, 2.3, 1.6, 1.2, 0.97, 0.8};
+    custom.driveline.rearLsdTorqueCapacity = 333.0;
+    custom.driveline.centreLsdStiffness = 777.0;
+    custom.track.width = 13.0;
+    const auto customGears = custom.driveline.gearRatios;
+    applyDriveLayout(custom, DriveLayout::frontWheelDrive);
+    check(custom.driveline.layout == DriveLayout::frontWheelDrive
+          && custom.driveline.frontTorqueShare == 0.62
+          && custom.driveline.gearRatios == customGears
+          && custom.driveline.rearLsdTorqueCapacity == 333.0
+          && custom.driveline.centreLsdStiffness == 777.0
+          && custom.vehicle.mass == 1475.0
+          && custom.vehicle.antiRollStiffnessFront == 9000.0
+          && custom.track.width == 13.0
+          && custom.track.centerline.size() == defaults.track.centerline.size(),
+          "driveline layout override preserves custom vehicle, driveline and track fields");
+    bool invalidLayoutRejected = false;
+    try {
+        applyDriveLayout(custom, static_cast<DriveLayout>(9));
+    } catch (const std::invalid_argument&) { invalidLayoutRejected = true; }
+    check(invalidLayoutRejected && custom.driveline.layout == DriveLayout::frontWheelDrive,
+          "invalid driveline layout override rejected without mutating preset");
+
+    // Locked equal-speed torque split for each layout.
+    constexpr double dt = 1e-5;
+    const DrivelineConfig base = defaults.driveline;
+    const double ratio = base.totalRatio(1);
+    const std::array<double, 4> omega{10.0, 10.0, 10.0, 10.0};
+    const std::array<double, 4> inertia{2.0, 2.0, 2.0, 2.0};
+    const std::array<double, 4> load{};
+    auto lockedSplit = [&](DriveLayout layout, double frontShare) {
+        DrivelineConfig config = base;
+        config.layout = layout;
+        config.frontTorqueShare = frontShare;
+        return Driveline(config).coupleWheels(ratio * 10.0, 200.0, 0.37, omega, inertia, load,
+                                              {1.0, 1, 0.0}, dt);
+    };
+    const auto awdSplit = lockedSplit(DriveLayout::allWheelDrive, 0.40);
+    const auto awdCustomSplit = lockedSplit(DriveLayout::allWheelDrive, 0.62);
+    const auto rwdSplit = lockedSplit(DriveLayout::rearWheelDrive, 0.40);
+    const auto fwdSplit = lockedSplit(DriveLayout::frontWheelDrive, 0.40);
+    double awdTotal = 0.0, awdCustomTotal = 0.0;
+    for (double torque : awdSplit.wheelTorque) awdTotal += torque;
+    for (double torque : awdCustomSplit.wheelTorque) awdCustomTotal += torque;
+    metric("layout AWD locked front share", (awdSplit.wheelTorque[0] + awdSplit.wheelTorque[1]) / awdTotal);
+    metric("layout AWD 0.62 locked front share",
+           (awdCustomSplit.wheelTorque[0] + awdCustomSplit.wheelTorque[1]) / awdCustomTotal);
+    check(awdSplit.aggregate.locked && awdTotal > 1.0
+          && std::abs((awdSplit.wheelTorque[0] + awdSplit.wheelTorque[1]) / awdTotal - 0.40) < 1e-9
+          && std::abs((awdCustomSplit.wheelTorque[0] + awdCustomSplit.wheelTorque[1]) / awdCustomTotal - 0.62) < 1e-9,
+          "AWD locked per-wheel split follows configured front torque share");
+    check(rwdSplit.wheelTorque[0] == 0.0 && rwdSplit.wheelTorque[1] == 0.0
+          && rwdSplit.wheelTorque[2] > 1.0 && std::abs(rwdSplit.wheelTorque[2] - rwdSplit.wheelTorque[3]) < 1e-9,
+          "RWD driveline locks front wheels at zero drive torque");
+    check(fwdSplit.wheelTorque[2] == 0.0 && fwdSplit.wheelTorque[3] == 0.0
+          && fwdSplit.wheelTorque[0] > 1.0 && std::abs(fwdSplit.wheelTorque[0] - fwdSplit.wheelTorque[1]) < 1e-9,
+          "FWD driveline locks rear wheels at zero drive torque");
+
+    // DriveSession straight-line launch: per-wheel drive torque and acceleration
+    // for each layout. Engine zero-load code does not read the layout.
+    DriveOptions options;
+    options.threads = defaultWorkerCount();
+    struct LaunchResult {
+        double maxFront{}, maxRear{}, meanFrontShare{}, speedKmh{}, finalRpm{};
+        bool finite{true};
+    };
+    auto runLaunch = [&](DriveLayout layout, double frontShare) {
+        DrivelineConfig driveline = base;
+        driveline.layout = layout;
+        driveline.frontTorqueShare = frontShare;
+        DriveSession session(cfg, driveline, defaults.vehicle, defaults.track, options);
+        for (int i = 0; i < 85; ++i) session.advance(DriverInput{}, 0.02);
+        DriverInput launch;
+        launch.throttle = 0.85;
+        LaunchResult result;
+        double shareSum = 0.0;
+        int shareCount = 0;
+        for (int i = 0; i < 260; ++i) {
+            session.advance(launch, 0.005);
+            const auto telemetry = session.telemetry();
+            const double front = telemetry.wheelDriveTorque[0] + telemetry.wheelDriveTorque[1];
+            const double rear = telemetry.wheelDriveTorque[2] + telemetry.wheelDriveTorque[3];
+            result.maxFront = std::max(result.maxFront, std::abs(front));
+            result.maxRear = std::max(result.maxRear, std::abs(rear));
+            if (front + rear > 100.0) {
+                shareSum += front / (front + rear);
+                ++shareCount;
+            }
+            result.finite = result.finite && std::isfinite(front) && std::isfinite(rear)
+                && std::isfinite(telemetry.speedKmh) && std::isfinite(telemetry.rpm);
+        }
+        const auto finalTelemetry = session.telemetry();
+        result.speedKmh = finalTelemetry.speedKmh;
+        result.finalRpm = finalTelemetry.rpm;
+        result.meanFrontShare = shareCount > 0 ? shareSum / shareCount : 0.0;
+        result.finite = result.finite && session.engine().profile().retries == 0;
+        return result;
+    };
+    const auto awdLaunch = runLaunch(DriveLayout::allWheelDrive, 0.40);
+    const auto rwdLaunch = runLaunch(DriveLayout::rearWheelDrive, 0.40);
+    const auto fwdLaunch = runLaunch(DriveLayout::frontWheelDrive, 0.40);
+    metric("layout launch AWD speed km/h", awdLaunch.speedKmh);
+    metric("layout launch AWD front torque share", awdLaunch.meanFrontShare);
+    metric("layout launch AWD max front/rear Nm", std::min(awdLaunch.maxFront, awdLaunch.maxRear));
+    metric("layout launch RWD speed km/h", rwdLaunch.speedKmh);
+    metric("layout launch RWD max front drive Nm", rwdLaunch.maxFront);
+    metric("layout launch FWD speed km/h", fwdLaunch.speedKmh);
+    metric("layout launch FWD max rear drive Nm", fwdLaunch.maxRear);
+    check(awdLaunch.finite && rwdLaunch.finite && fwdLaunch.finite,
+          "layout launch integration finite with no retries");
+    check(awdLaunch.maxFront > 100.0 && awdLaunch.maxRear > 100.0
+          && std::abs(awdLaunch.meanFrontShare - 0.40) < 0.05,
+          "AWD session launch applies configured front torque share");
+    check(rwdLaunch.maxFront < 1e-9 && rwdLaunch.maxRear > 100.0,
+          "RWD session drives only rear wheels");
+    check(fwdLaunch.maxRear < 1e-9 && fwdLaunch.maxFront > 100.0,
+          "FWD session drives only front wheels");
+    check(rwdLaunch.speedKmh > 5.0 && fwdLaunch.speedKmh > 5.0 && awdLaunch.speedKmh > 5.0,
+          "all three layouts accelerate the car");
+
+    // Fresh-session restart semantics: applying a layout and constructing a
+    // session resets time/vehicle/lap state while carrying seeded best-lap and
+    // producing deterministic states across repeated restarts.
+    DriveOptions seeded = options;
+    seeded.seededBestLap = 25.5;
+    DriveSession driven(cfg, base, defaults.vehicle, defaults.track, seeded);
+    const double startX = driven.vehicleState().x;
+    const double startY = driven.vehicleState().y;
+    const double startYaw = driven.vehicleState().yaw;
+    DriverInput launch;
+    launch.throttle = 0.85;
+    for (int i = 0; i < 300; ++i) driven.advance(launch, 0.005);
+    check(std::abs(driven.vehicleState().x - startX) > 0.5, "layout restart baseline is moving before reset");
+    DrivePreset switched = defaults;
+    applyDriveLayout(switched, DriveLayout::rearWheelDrive);
+    DriveSession restarted(cfg, switched.driveline, switched.vehicle, switched.track, seeded);
+    const auto initial = restarted.telemetry();
+    check(initial.time == 0.0 && initial.laps == 0 && initial.gear == 1 && initial.targetGear == 1
+          && initial.lapTime == 0.0 && initial.bestLapTime == 25.5
+          && std::abs(initial.speed) < 1e-12
+          && std::abs(restarted.vehicleState().x - startX) < 1e-12
+          && std::abs(restarted.vehicleState().y - startY) < 1e-12
+          && std::abs(restarted.vehicleState().yaw - startYaw) < 1e-12
+          && restarted.driveline().config().layout == DriveLayout::rearWheelDrive,
+          "layout change restarts fresh session deterministically with seeded best lap");
+    DriveSession repeatA(cfg, switched.driveline, switched.vehicle, switched.track, seeded);
+    DriveSession repeatB(cfg, switched.driveline, switched.vehicle, switched.track, seeded);
+    for (int i = 0; i < 40; ++i) {
+        repeatA.advance(DriverInput{}, 0.005);
+        repeatB.advance(DriverInput{}, 0.005);
+    }
+    check(repeatA.time() == repeatB.time()
+          && repeatA.telemetry().rpm == repeatB.telemetry().rpm
+          && repeatA.vehicleState().x == repeatB.vehicleState().x
+          && repeatA.vehicleState().y == repeatB.vehicleState().y
+          && repeatA.telemetry().wheelDriveTorque == repeatB.telemetry().wheelDriveTorque,
+          "layout switch restart is deterministic across repeated sessions");
+}
+
 void trackCatalogTest(const EngineConfig& cfg, const std::filesystem::path& configsDir) {
     // Catalog ids/labels, aliases and rejection of unknown tracks.
     bool catalog = trackPresets.size() == 3;
@@ -3610,6 +3819,7 @@ int main(int argc, char** argv) {
             startupAudioGateTest();
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
+            driveLayoutSelection(loadConfig(argv[1]), std::filesystem::path(argv[1]).parent_path());
             trackCatalogTest(loadConfig(argv[1]), std::filesystem::path(argv[1]).parent_path());
             idleGovernorPresets(std::filesystem::path(argv[1]).parent_path());
             shiftSchedule(std::filesystem::path(argv[1]).parent_path());

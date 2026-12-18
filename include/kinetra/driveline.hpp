@@ -8,6 +8,25 @@ namespace kinetra {
 
 enum class DriveLayout { rearWheelDrive = 0, frontWheelDrive = 1, allWheelDrive = 2 };
 
+struct DriveLayoutPresetInfo {
+    DriveLayout layout;
+    std::string_view id;
+    std::string_view label;
+};
+
+// Ordered for the interactive DRIVELINE selector (AWD, RWD, FWD).
+inline constexpr std::array<DriveLayoutPresetInfo, 3> driveLayoutPresets{{
+    {DriveLayout::allWheelDrive, "awd", "AWD"},
+    {DriveLayout::rearWheelDrive, "rwd", "RWD"},
+    {DriveLayout::frontWheelDrive, "fwd", "FWD"},
+}};
+
+[[nodiscard]] std::string_view driveLayoutId(DriveLayout layout);
+[[nodiscard]] std::string_view driveLayoutLabel(DriveLayout layout);
+// Accepts awd/rwd/fwd (case-insensitive) and the all-/rear-/front-wheel-drive
+// aliases. The canonical ids round-trip through JSON presets.
+[[nodiscard]] bool parseDriveLayout(std::string_view name, DriveLayout& result);
+
 // Driveline parameters are provisional defaults. Gear ratios and clutch/brake
 // capacities need vehicle measurements before being treated as calibrated.
 struct DrivelineConfig {

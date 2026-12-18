@@ -277,10 +277,8 @@ void parseDriveline(const Json::Object& o, DrivelineConfig& c) {
                       "centre_lsd_stiffness_nm_s_rad", "centre_lsd_torque_capacity_nm"}, "driveline");
     if (const auto it = o.find("layout"); it != o.end()) {
         const auto name = it->second.string("driveline.layout");
-        if (name == "awd") c.layout = DriveLayout::allWheelDrive;
-        else if (name == "rwd") c.layout = DriveLayout::rearWheelDrive;
-        else if (name == "fwd") c.layout = DriveLayout::frontWheelDrive;
-        else throw std::invalid_argument("driveline.layout must be awd, rwd or fwd");
+        if (!parseDriveLayout(name, c.layout))
+            throw std::invalid_argument("driveline.layout must be awd, rwd or fwd");
     }
     if (const auto it = o.find("gear_ratios"); it != o.end()) {
         const auto& values = it->second.array("driveline.gear_ratios");
@@ -341,12 +339,6 @@ void parseTrack(const Json::Object& o, TrackConfig& c) {
         }
         c.centerline = std::move(points);
     }
-}
-
-std::string layoutName(DriveLayout layout) {
-    if (layout == DriveLayout::allWheelDrive) return "awd";
-    if (layout == DriveLayout::frontWheelDrive) return "fwd";
-    return "rwd";
 }
 
 } // namespace
@@ -437,7 +429,7 @@ std::string drivePresetJson(const DrivePreset& preset) {
     writeNumber(out, "camber_gain_rad_m", v.suspensionCamberGain);
     writeNumber(out, "bump_steer_gain_rad_m", v.bumpSteerGain, false);
     out << "  },\n  \"driveline\": {\n";
-    out << "    \"layout\": \"" << layoutName(preset.driveline.layout) << "\",\n";
+    out << "    \"layout\": \"" << driveLayoutId(preset.driveline.layout) << "\",\n";
     out << "    \"gear_ratios\": [";
     for (std::size_t i = 0; i < preset.driveline.gearRatios.size(); ++i) {
         if (i) out << ", ";
@@ -478,6 +470,16 @@ void saveDrivePreset(const DrivePreset& preset, const std::filesystem::path& fil
     if (!out) throw std::runtime_error("cannot write drive preset");
     out << drivePresetJson(preset);
     if (!out) throw std::runtime_error("drive preset write failed");
+}
+
+void applyDriveLayout(DrivePreset& preset, DriveLayout layout) {
+    if (layout != DriveLayout::allWheelDrive && layout != DriveLayout::rearWheelDrive
+        && layout != DriveLayout::frontWheelDrive)
+        throw std::invalid_argument("driveline layout is invalid");
+    DrivelineConfig updated = preset.driveline;
+    updated.layout = layout;
+    updated.validate();
+    preset.driveline.layout = layout;
 }
 
 } // namespace kinetra
