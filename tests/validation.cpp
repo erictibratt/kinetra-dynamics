@@ -10,6 +10,7 @@
 #include "kinetra/scenario.hpp"
 #include "kinetra/tire.hpp"
 #include "kinetra/track.hpp"
+#include "kinetra/track_presets.hpp"
 #include "kinetra/vehicle.hpp"
 #ifdef KINETRA_HAS_CUDA
 #include "kinetra/cuda_backend.hpp"
@@ -2156,6 +2157,229 @@ void drivePresets(const std::filesystem::path& presetFile) {
     }
 }
 
+void trackCatalogTest(const EngineConfig& cfg, const std::filesystem::path& configsDir) {
+    // Catalog ids/labels, aliases and rejection of unknown tracks.
+    bool catalog = trackPresets.size() == 3;
+    for (const auto& preset : trackPresets) {
+        TrackId parsed{};
+        catalog = catalog && !preset.idName.empty() && !preset.label.empty()
+            && !preset.configFile.empty()
+            && trackIdName(preset.id) == preset.idName
+            && trackDisplayLabel(preset.id) == preset.label
+            && parseTrackId(preset.idName, parsed) && parsed == preset.id;
+        catalog = catalog && std::filesystem::is_regular_file(configsDir / preset.configFile);
+    }
+    TrackId parsed{};
+    check(catalog, "track preset catalog resolves every selectable track");
+    check(parseTrackId("gp-circuit", parsed) && parsed == TrackId::gp
+          && parseTrackId("circuit", parsed) && parsed == TrackId::gp
+          && parseTrackId("drag-strip", parsed) && parsed == TrackId::drag
+          && parseTrackId("oval-circuit", parsed) && parsed == TrackId::oval,
+          "track preset aliases resolve");
+    check(!parseTrackId("nurburgring", parsed) && !parseTrackId("", parsed),
+          "track preset rejects unknown names");
+    check(inferTrackId(configsDir / "r8-gp.json") == TrackId::gp
+          && inferTrackId(configsDir / "r8-drag.json") == TrackId::drag
+          && inferTrackId(configsDir / "r8-oval.json") == TrackId::oval
+          && inferTrackId(configsDir / "custom.json") == TrackId::oval,
+          "track preset infers catalog ids from preset filenames");
+
+    // Default procedural oval and the drag strip geometry are unchanged.
+    const auto defaults = defaultDrivePreset();
+    const auto oval = loadDrivePreset(configsDir / "r8-oval.json");
+    check(defaults.track.centerline.size() == oval.track.centerline.size()
+          && defaults.track.width == oval.track.width
+          && defaults.track.barrierRunoff == oval.track.barrierRunoff,
+          "default oval preset dimensions unchanged");
+    bool ovalIdentical = true;
+    for (std::size_t i = 0; i < oval.track.centerline.size(); ++i) {
+        const auto& a = defaults.track.centerline[i];
+        const auto& b = oval.track.centerline[i];
+        ovalIdentical = ovalIdentical && a.x == b.x && a.y == b.y && a.z == b.z && a.banking == b.banking;
+    }
+    check(ovalIdentical, "default procedural oval matches r8-oval preset");
+    const auto drag = loadDrivePreset(configsDir / "r8-drag.json");
+    const Track dragTrack(drag.track);
+    check(drag.track.centerline.size() == 192 && drag.track.width == 14.0
+          && drag.track.barrierRunoff == 12.0
+          && drag.track.centerline.front().x == 0.0 && drag.track.centerline.front().y == 0.0
+          && drag.track.centerline.front().z == 0.0 && drag.track.centerline.front().banking == 0.0
+          && std::abs(dragTrack.length() - 3376.8715068365) < 1e-6
+          && drag.track.centerline.back().x < 0.0 && drag.track.centerline.back().y < 0.0,
+          "drag strip preset geometry unchanged");
+
+    // Load r8-gp.json and validate the original closed technical GP circuit.
+    const auto gp = loadDrivePreset(configsDir / "r8-gp.json");
+    gp.validate();
+    check(gp.vehicle.mass == oval.vehicle.mass
+          && gp.vehicle.tire.peakFriction == oval.vehicle.tire.peakFriction
+          && gp.driveline.layout == oval.driveline.layout
+          && gp.driveline.gearRatios == oval.driveline.gearRatios
+          && std::abs(gp.driveline.finalDrive - oval.driveline.finalDrive) < 1e-12,
+          "GP preset shares the R8-class vehicle and driveline");
+    check(gp.track.width == 14.0 && gp.track.barrierRunoff == 12.0
+          && gp.track.centerline.size() >= 400,
+          "GP preset track dimensions and centerline density");
+    const Track gpTrack(gp.track);
+    metric("GP track length m", gpTrack.length());
+    metric("GP centerline points", static_cast<double>(gp.track.centerline.size()));
+    check(gpTrack.length() > 900.0 && gpTrack.length() < 1300.0,
+          "GP track length in expected 0.9-1.3 km range");
+    const auto& line = gp.track.centerline;
+    const std::size_t n = line.size();
+    double minX = line.front().x, maxX = minX, minY = line.front().y, maxY = minY;
+    double minZ = line.front().z, maxZ = minZ;
+    double minSpacing = 1e9, maxSpacing = 0.0;
+    bool finite = true;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& a = line[i];
+        const auto& b = line[(i + 1) % n];
+        finite = finite && std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z)
+              && std::isfinite(a.banking);
+        minX = std::min(minX, a.x); maxX = std::max(maxX, a.x);
+        minY = std::min(minY, a.y); maxY = std::max(maxY, a.y);
+        minZ = std::min(minZ, a.z); maxZ = std::max(maxZ, a.z);
+        const double spacing = std::hypot(b.x - a.x, b.y - a.y);
+        minSpacing = std::min(minSpacing, spacing);
+        maxSpacing = std::max(maxSpacing, spacing);
+    }
+    metric("GP bounds x min", minX); metric("GP bounds x max", maxX);
+    metric("GP bounds y min", minY); metric("GP bounds y max", maxY);
+    metric("GP centerline min spacing m", minSpacing);
+    metric("GP centerline max spacing m", maxSpacing);
+    check(finite && minX > -80.0 && maxX < 320.0 && minY > -20.0 && maxY < 320.0
+          && minZ > -6.0 && maxZ < 6.0,
+          "GP centerline finite with expected bounds");
+    check(minSpacing > 1.0 && maxSpacing < 3.0,
+          "GP centerline segment spacing remains smooth");
+    // Start position/tangent and launch straight.
+    const auto gpStart = gpTrack.sample(0.0);
+    metric("GP start x m", gpStart.x); metric("GP start y m", gpStart.y);
+    const double startDx = line[1].x - line[0].x, startDy = line[1].y - line[0].y;
+    check(std::abs(gpStart.x - 40.0) < 0.05 && std::abs(gpStart.y) < 0.05
+          && startDx > 1.5 && std::abs(startDy) < 0.05
+          && std::abs(gpStart.tangentX - 1.0) < 1e-4 && std::abs(gpStart.tangentY) < 1e-4,
+          "GP start position and tangent on the main straight");
+    // Long main straight ahead of the line.
+    double straightAhead = 0.0;
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+        const double ds = std::hypot(line[i + 1].x - line[i].x, line[i + 1].y - line[i].y);
+        if (std::abs(line[i + 1].y - line[i].y) > 1e-3 * std::max(1.0, ds)) break;
+        straightAhead += ds;
+        if (straightAhead > 400.0) break;
+    }
+    metric("GP launch straight ahead m", straightAhead);
+    check(straightAhead > 200.0, "GP launch run-off straight ahead");
+    // Minimum corner radius, both turn directions and banking/elevation.
+    double minRadius = 1e9;
+    bool leftTurn = false, rightTurn = false;
+    int significantCorners = 0;
+    double maxBanking = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& a = line[(i + n - 1) % n];
+        const auto& b = line[i];
+        const auto& c = line[(i + 1) % n];
+        maxBanking = std::max(maxBanking, std::abs(b.banking));
+        const double v1x = b.x - a.x, v1y = b.y - a.y;
+        const double v2x = c.x - b.x, v2y = c.y - b.y;
+        const double cross = v1x * v2y - v1y * v2x;
+        const double dot = v1x * v2x + v1y * v2y;
+        const double angle = std::atan2(cross, dot);
+        if (std::abs(angle) < 1.5e-3) continue;
+        const double ds = 0.5 * (std::hypot(v1x, v1y) + std::hypot(v2x, v2y));
+        minRadius = std::min(minRadius, ds / std::abs(angle));
+        ++significantCorners;
+        if (angle > 0.01) leftTurn = true;
+        if (angle < -0.01) rightTurn = true;
+    }
+    metric("GP minimum corner radius m", minRadius);
+    check(minRadius > 25.0 && minRadius < 35.0, "GP hairpin radius designed for physics/autopilot");
+    check(leftTurn && rightTurn && significantCorners > 80,
+          "GP includes left/right corners, hairpin, esses and chicane");
+    metric("GP max banking rad", maxBanking);
+    metric("GP elevation range m", maxZ - minZ);
+    check(maxBanking > 0.01 && maxBanking <= 0.06 && (maxZ - minZ) > 1.0 && (maxZ - minZ) < 6.0,
+          "GP moderate banking and elevation data");
+    // Self-intersection avoidance and generous separation of non-adjacent sections.
+    auto orientation = [](double ax, double ay, double bx, double by, double cx, double cy) {
+        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    };
+    bool intersects = false;
+    double minNonAdjacent = 1e9;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& a = line[i];
+        const auto& b = line[(i + 1) % n];
+        for (std::size_t j = i + 1; j < n; ++j) {
+            const std::size_t separation = std::min(j - i, n - (j - i));
+            if (separation < 18) continue;
+            const auto& c = line[j];
+            const auto& d = line[(j + 1) % n];
+            const double o1 = orientation(a.x, a.y, b.x, b.y, c.x, c.y);
+            const double o2 = orientation(a.x, a.y, b.x, b.y, d.x, d.y);
+            const double o3 = orientation(c.x, c.y, d.x, d.y, a.x, a.y);
+            const double o4 = orientation(c.x, c.y, d.x, d.y, b.x, b.y);
+            if (((o1 > 0) != (o2 > 0)) && ((o3 > 0) != (o4 > 0))) intersects = true;
+            if (separation >= 24)
+                minNonAdjacent = std::min(minNonAdjacent, std::hypot(a.x - c.x, a.y - c.y));
+        }
+    }
+    metric("GP minimum non-adjacent section separation m", minNonAdjacent);
+    check(!intersects
+          && minNonAdjacent > gp.track.width + 2.0 * gp.track.barrierRunoff + 2.0,
+          "GP centerline avoids self-intersections and overlapping run-off");
+    // Surface/banking query on the GP track at a banked section.
+    double bankedS = 0.0;
+    for (std::size_t i = 0; i < n; ++i)
+        if (line[i].banking > 0.03) { bankedS = static_cast<double>(i) * 2.0; break; }
+    const auto bankedSample = gpTrack.sample(bankedS);
+    const auto leftSurface = gpTrack.surface(bankedSample.x - bankedSample.tangentY * 3.0,
+                                             bankedSample.y + bankedSample.tangentX * 3.0);
+    const auto rightSurface = gpTrack.surface(bankedSample.x + bankedSample.tangentY * 3.0,
+                                              bankedSample.y - bankedSample.tangentX * 3.0);
+    check(leftSurface.height > rightSurface.height + 0.05
+          && leftSurface.normalZ < 0.9998 && rightSurface.normalZ < 0.9998,
+          "GP banked surface raises left edge like the physics model");
+
+    // Track selection preserves custom vehicle/driveline while replacing track.
+    auto custom = parseDrivePreset(R"({
+        "vehicle": {"mass_kg": 1475.0, "cg_height_m": 0.43},
+        "tire": {"peak_friction": 1.18},
+        "suspension": {"anti_roll_rear_n_m": 14000.0},
+        "driveline": {"layout": "rwd", "front_torque_share": 0.0,
+                      "gear_ratios": [3.4, 2.2, 1.6, 1.25, 1.0, 0.85]}
+    })");
+    const auto testExecutable = configsDir.parent_path() / "kinetra_tests.exe";
+    applyTrackPreset(custom, testExecutable, TrackId::gp);
+    check(custom.track.centerline.size() == gp.track.centerline.size()
+          && custom.track.centerline.front().x == gp.track.centerline.front().x
+          && custom.vehicle.mass == 1475.0 && custom.vehicle.cgHeight == 0.43
+          && custom.vehicle.tire.peakFriction == 1.18
+          && custom.vehicle.antiRollStiffnessRear == 14000.0
+          && custom.driveline.layout == DriveLayout::rearWheelDrive
+          && custom.driveline.frontTorqueShare == 0.0
+          && custom.driveline.gearRatios[0] == 3.4,
+          "track selection preserves custom vehicle and driveline");
+    applyTrackPreset(custom, testExecutable, TrackId::drag);
+    check(custom.track.centerline.size() == drag.track.centerline.size()
+          && custom.track.centerline.front().x == drag.track.centerline.front().x
+          && custom.vehicle.mass == 1475.0
+          && custom.driveline.layout == DriveLayout::rearWheelDrive,
+          "second track switch preserves vehicle/driveline and replaces only track");
+    const auto loadedGp = loadTrackPreset(testExecutable, TrackId::gp);
+    check(loadedGp.track.centerline.size() == gp.track.centerline.size(),
+          "installed track catalog loads GP preset by id");
+    // A session constructed from the GP preset starts on the elevated/banked
+    // surface at the rotated start line with the track heading.
+    DriveOptions options;
+    options.threads = 1;
+    DriveSession gpSession(cfg, gp.driveline, gp.vehicle, gp.track, options);
+    const auto& startState = gpSession.vehicleState();
+    check(std::abs(startState.x - gpStart.x) < 1e-6 && std::abs(startState.y - gpStart.y) < 1e-6
+          && std::abs(startState.yaw) < 1e-4 && !gpSession.offTrack()
+          && std::abs(startState.z - (gpStart.z + gp.vehicle.cgHeight)) < 0.05,
+          "GP drive session starts at the line on its surface");
+}
+
 void tireAudioTest() {
     TireAudio audio(48000);
     AudioFrame silence{};
@@ -2427,6 +2651,7 @@ int main(int argc, char** argv) {
             startupAudioGateTest();
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
+            trackCatalogTest(loadConfig(argv[1]), std::filesystem::path(argv[1]).parent_path());
             driveSession(loadConfig(argv[1]));
             geometryFlow();
             expansion();
