@@ -23,8 +23,11 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -2161,6 +2164,192 @@ void driveSession(const EngineConfig& cfg) {
           "drive session runs on elevated banked 3D surface");
 }
 
+struct IdleWindowStats {
+    double peak{}, minAfter2{}, lastMean{}, smoothPeakToPeak{}, halfDrift{};
+};
+
+IdleWindowStats idleWindowStats(const std::vector<double>& times, const std::vector<double>& rpm,
+                                double endTime, double sampleDt) {
+    IdleWindowStats stats;
+    stats.minAfter2 = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < times.size(); ++i) {
+        if (times[i] > endTime + 1e-6) continue;
+        stats.peak = std::max(stats.peak, rpm[i]);
+        if (times[i] >= 2.0) stats.minAfter2 = std::min(stats.minAfter2, rpm[i]);
+    }
+    check(std::isfinite(stats.minAfter2), "idle analysis has post-start samples");
+    std::vector<double> window;
+    for (std::size_t i = 0; i < times.size(); ++i)
+        if (times[i] >= endTime - 2.0 - 1e-9 && times[i] <= endTime + 1e-6)
+            window.push_back(rpm[i]);
+    check(!window.empty(), "idle analysis window has samples");
+    stats.lastMean = std::accumulate(window.begin(), window.end(), 0.0) / double(window.size());
+    const int smoothCount = std::max(1, static_cast<int>(std::round(0.1 / sampleDt)));
+    check(window.size() >= static_cast<std::size_t>(smoothCount), "idle analysis window covers smoothing span");
+    double smoothMin = 1e9, smoothMax = -1e9;
+    for (std::size_t i = static_cast<std::size_t>(smoothCount) - 1; i < window.size(); ++i) {
+        const std::size_t first = i - static_cast<std::size_t>(smoothCount) + 1;
+        double sum = 0.0;
+        for (std::size_t j = first; j <= i; ++j) sum += window[j];
+        const double average = sum / double(smoothCount);
+        smoothMin = std::min(smoothMin, average);
+        smoothMax = std::max(smoothMax, average);
+    }
+    stats.smoothPeakToPeak = smoothMax - smoothMin;
+    const std::size_t half = window.size() / 2;
+    const double firstHalf = std::accumulate(window.begin(), window.begin() + static_cast<std::ptrdiff_t>(half), 0.0)
+                             / double(half);
+    const double secondHalf = std::accumulate(window.begin() + static_cast<std::ptrdiff_t>(half), window.end(), 0.0)
+                              / double(window.size() - half);
+    stats.halfDrift = std::abs(firstHalf - secondHalf);
+    return stats;
+}
+
+void idleGovernorPresets(const std::filesystem::path& configDir) {
+    constexpr double dt = 0.005;
+    // Drive-mode governor (automatic gearbox, stationary, no input).  The
+    // 0.1 s smoothed peak-to-peak and half-window drift separate real hunting
+    // from normal cycle-to-cycle combustion ripple.
+    for (const auto& preset : enginePresets) {
+        const auto cfg = loadConfig(configDir / (std::string(preset.id) + ".json"));
+        DriveOptions options;
+        options.threads = 4;
+        DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+        const double startX = session.vehicleState().x, startY = session.vehicleState().y;
+        std::vector<double> times, rpm;
+        for (int i = 0; i < 1600; ++i) {
+            session.advance(DriverInput{}, dt);
+            times.push_back(session.time());
+            rpm.push_back(session.engineState().rpm());
+        }
+        const double target = cfg.idleRpm * 1.08;
+        const auto stats = idleWindowStats(times, rpm, 8.0, dt);
+        const std::string prefix = std::string(preset.id) + " drive idle ";
+        metric((prefix + "mean RPM").c_str(), stats.lastMean);
+        metric((prefix + "target RPM").c_str(), target);
+        metric((prefix + "0.1s p-p RPM").c_str(), stats.smoothPeakToPeak);
+        metric((prefix + "half-drift RPM").c_str(), stats.halfDrift);
+        metric((prefix + "peak RPM").c_str(), stats.peak);
+        metric((prefix + "min after 2s RPM").c_str(), stats.minAfter2);
+        metric((prefix + "position drift m").c_str(),
+               std::hypot(session.vehicleState().x - startX, session.vehicleState().y - startY));
+        check(session.telemetry().engineRunning && session.telemetry().autoHolding
+              && session.telemetry().speed < 1e-3
+              && std::hypot(session.vehicleState().x - startX, session.vehicleState().y - startY) < 1e-4,
+              "drive idle governor holds stationary car with auto-hold across presets");
+        check(std::abs(stats.lastMean - target) <= 0.06 * target,
+              "drive idle governor settles near target across engine presets");
+        check(stats.smoothPeakToPeak <= 0.06 * target && stats.halfDrift <= 0.03 * target,
+              "drive idle governor stable without hunting across engine presets");
+        check(stats.minAfter2 >= 0.85 * target && stats.peak < 0.6 * cfg.limitRpm,
+              "drive idle governor avoids stall and runaway across engine presets");
+        check(session.engine().profile().retries == 0, "drive idle engine integration stability");
+    }
+
+    // Free-rev to ~4000 RPM with the clutch held disengaged (manual gearbox)
+    // and release.  The engine must return to the governor target without a
+    // stall/undershoot, limiter runaway or sticking above idle.  Return takes
+    // several seconds because only friction and pumping losses decelerate an
+    // unloaded engine.
+    for (const auto& preset : enginePresets) {
+        const auto cfg = loadConfig(configDir / (std::string(preset.id) + ".json"));
+        DriveOptions options;
+        options.gearbox = GearboxType::manual;
+        options.threads = 4;
+        DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+        DriverInput input;
+        input.clutch = 0.0; // clutch pedal pressed/disengaged
+        bool released = false;
+        double releaseTime = -1.0, peakAfterRelease = 0.0, minLate = 1e9, enterTime = -1.0;
+        double maxSpeed = 0.0;
+        const double target = cfg.idleRpm * 1.08;
+        std::vector<double> times, rpm;
+        for (int i = 0; i < 2200; ++i) {
+            const double now = session.time();
+            const double current = session.engineState().rpm();
+            if (released || now < 2.0) {
+                input.throttle = 0.0;
+            } else {
+                input.throttle = 0.15;
+                if (current >= 4000.0) {
+                    released = true;
+                    releaseTime = now;
+                    input.throttle = 0.0;
+                }
+            }
+            session.advance(input, dt);
+            times.push_back(session.time());
+            rpm.push_back(session.engineState().rpm());
+            maxSpeed = std::max(maxSpeed, session.telemetry().speed);
+            if (released) {
+                peakAfterRelease = std::max(peakAfterRelease, session.engineState().rpm());
+                if (session.time() > releaseTime + 1.5)
+                    minLate = std::min(minLate, session.engineState().rpm());
+                if (enterTime < 0.0 && session.time() > releaseTime + 0.2
+                    && std::abs(session.engineState().rpm() - target) <= 0.05 * target)
+                    enterTime = session.time();
+            }
+        }
+        const auto stats = idleWindowStats(times, rpm, 11.0, dt);
+        const std::string prefix = std::string(preset.id) + " rev release ";
+        metric((prefix + "time s").c_str(), releaseTime);
+        metric((prefix + "enter 5% after s").c_str(), enterTime >= 0.0 ? enterTime - releaseTime : -1.0);
+        metric((prefix + "peak after release RPM").c_str(), peakAfterRelease);
+        metric((prefix + "min after 1.5s RPM").c_str(), minLate);
+        metric((prefix + "final mean RPM").c_str(), stats.lastMean);
+        metric((prefix + "target RPM").c_str(), target);
+        metric((prefix + "0.1s p-p RPM").c_str(), stats.smoothPeakToPeak);
+        check(released && releaseTime > 2.0 && releaseTime < 6.0,
+              "free-rev reaches the requested 4000 RPM before release");
+        check(enterTime >= 0.0 && enterTime - releaseTime < 7.5 && minLate >= 0.85 * target,
+              "rev release returns to idle without stall or undershoot");
+        check(peakAfterRelease < 0.65 * cfg.limitRpm && maxSpeed < 0.05,
+              "rev release remains bounded and the stationary car is held");
+        check(std::abs(stats.lastMean - target) <= 0.06 * target
+              && stats.smoothPeakToPeak <= 0.08 * target && stats.halfDrift <= 0.05 * target,
+              "rev release settles near idle target without hunting");
+        check(session.engine().profile().retries == 0, "rev release engine integration stability");
+    }
+
+    // Standalone start scenario path (idleGovernor false, idleRpm target).
+    for (const auto& preset : enginePresets) {
+        const auto cfg = loadConfig(configDir / (std::string(preset.id) + ".json"));
+        Engine engine(cfg);
+        engine.setThreadCount(4);
+        std::vector<double> times, rpm;
+        double nextSample = dt;
+        while (engine.state().time < 8.0 - 1e-12) {
+            Control control;
+            control.ignition = true;
+            control.idleGovernor = false;
+            control.starter = engine.state().time < 0.9;
+            engine.step(control, std::min(1.0 / 30000.0, 8.0 - engine.state().time));
+            if (engine.state().time >= nextSample - 1e-12) {
+                times.push_back(engine.state().time);
+                rpm.push_back(engine.state().rpm());
+                while (nextSample <= engine.state().time + 1e-12) nextSample += dt;
+            }
+        }
+        const double target = cfg.idleRpm;
+        const auto stats = idleWindowStats(times, rpm, 8.0, dt);
+        const std::string prefix = std::string(preset.id) + " start idle ";
+        metric((prefix + "mean RPM").c_str(), stats.lastMean);
+        metric((prefix + "target RPM").c_str(), target);
+        metric((prefix + "0.1s p-p RPM").c_str(), stats.smoothPeakToPeak);
+        metric((prefix + "half-drift RPM").c_str(), stats.halfDrift);
+        metric((prefix + "peak RPM").c_str(), stats.peak);
+        metric((prefix + "min after 2s RPM").c_str(), stats.minAfter2);
+        check(std::abs(stats.lastMean - target) <= 0.06 * target,
+              "standalone start idle settles near target across engine presets");
+        check(stats.smoothPeakToPeak <= 0.06 * target && stats.halfDrift <= 0.03 * target,
+              "standalone start idle stable without hunting across engine presets");
+        check(stats.minAfter2 >= 0.85 * target && stats.peak < 0.6 * cfg.limitRpm,
+              "standalone start idle avoids stall and runaway across engine presets");
+        check(engine.profile().retries == 0 && engine.profile().firstOrder == 0,
+              "standalone idle integration stability");
+    }
+}
+
 void drivePresets(const std::filesystem::path& presetFile) {
     const auto defaults = defaultDrivePreset();
     defaults.validate();
@@ -2720,6 +2909,7 @@ int main(int argc, char** argv) {
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
             trackCatalogTest(loadConfig(argv[1]), std::filesystem::path(argv[1]).parent_path());
+            idleGovernorPresets(std::filesystem::path(argv[1]).parent_path());
             driveSession(loadConfig(argv[1]));
             geometryFlow();
             expansion();
