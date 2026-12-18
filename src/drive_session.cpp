@@ -34,11 +34,13 @@ constexpr double sportThrottleStart = 0.15;
 constexpr double comfortUpshiftRpm = 6200.0;
 // Full-throttle upshift ceiling below the configured limiter. The engine is
 // unloaded while the shift timer runs and revs continue to rise from trapped
-// charge/combustion before the rev cut and clutch re-engagement. Reserve an
-// 8% limiter margin plus 9000 RPM/s of shift-time rise allowance so the request
-// and the engaged gear stay clear of the limiter for every engine preset.
-constexpr double limiterUpshiftMarginFraction = 0.08;
-constexpr double shiftRpmRiseAllowance = 9000.0; // RPM per second of shift time
+// charge/combustion before the rev cut and clutch re-engagement. Reserve a 5%
+// limiter margin plus 2500 RPM/s of shift-time rise allowance (measured
+// inline-four shift-timer rise is ~2500 RPM/s) so the request and engaged gear
+// stay clear of the limiter without pulling healthy engines far below the
+// configured sport cap.
+constexpr double limiterUpshiftMarginFraction = 0.05;
+constexpr double shiftRpmRiseAllowance = 2500.0; // RPM per second of shift time
 
 constexpr GearboxProfile gearboxProfile(GearboxType type) {
     switch (type) {

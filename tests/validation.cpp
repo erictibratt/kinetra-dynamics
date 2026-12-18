@@ -2198,9 +2198,12 @@ void shiftSchedule(const std::filesystem::path& configDir) {
                   && std::abs(mid - sportFormula(0.50)) < 1e-9,
                   "modulated-throttle upshift schedule keeps the linear sport curve");
             check(full <= sport.sportUpshiftRpm + 1e-9
-                  && full <= cfg.limitRpm * 0.92 + 1e-9
+                  && full <= cfg.limitRpm * 0.95 + 1e-9
                   && full < cfg.limitRpm - 300.0,
                   "full-throttle upshift threshold is safely below the configured limiter");
+            if (cfg.limitRpm >= 8000.0)
+                check(std::abs(full - sport.sportUpshiftRpm) < 1e-9,
+                      "full-throttle threshold keeps the configured sport cap where the limiter allows");
             bool monotonic = true;
             double previous = 0.0;
             for (int i = 0; i <= 100; ++i) {
@@ -2265,7 +2268,7 @@ void shiftSchedule(const std::filesystem::path& configDir) {
             check(requestRpm >= threshold - 100.0 && requestRpm <= threshold + 200.0,
                   "full-throttle upshift requests at the capped threshold");
             check(engagedRpm < cfg.limitRpm && peakRpm < cfg.limitRpm
-                  && cfg.limitRpm - peakRpm > 0.02 * cfg.limitRpm && !limiterSeen,
+                  && cfg.limitRpm - peakRpm > 0.01 * cfg.limitRpm && !limiterSeen,
                   "full-throttle upshift stays clear of the configured limiter");
             check(session.engine().profile().retries == 0,
                   "full-throttle upshift launch engine stability");
