@@ -96,6 +96,7 @@ struct VehicleState {
     std::array<double, 4> wheelHeight{};       // m, wheel-centre world z
     std::array<double, 4> wheelVerticalVelocity{}; // m/s
     std::array<double, 4> camber{};            // rad, wheel inclination from body roll
+    std::array<double, 4> wheelSteerAngle{};   // rad, per-wheel road-wheel steer angle (Ackermann front axle)
     [[nodiscard]] double speed() const { return std::hypot(vx, vy); }
     [[nodiscard]] double speed3D() const { return std::sqrt(vx * vx + vy * vy + vz * vz); }
     [[nodiscard]] double drivenAxleOmega() const { return 0.5 * (wheelOmega[rearLeft] + wheelOmega[rearRight]); }

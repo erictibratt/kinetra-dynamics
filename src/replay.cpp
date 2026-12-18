@@ -13,6 +13,8 @@ namespace {
 
 constexpr std::string_view replayMagic = "kinetra_replay_v1";
 constexpr std::string_view replayHeader =
+    "time_s,dt_s,throttle,brake,steer,handbrake,clutch,shift_up,shift_down,reset,ignition,reverse";
+constexpr std::string_view replayHeaderLegacy =
     "time_s,dt_s,throttle,brake,steer,handbrake,clutch,shift_up,shift_down,reset,ignition";
 constexpr std::string_view ghostMagic = "kinetra_ghost_v1";
 constexpr std::string_view ghostHeader =
@@ -117,13 +119,15 @@ void Replay::validate() const {
 
 Replay parseReplay(std::string_view document) {
     const auto rows = lines(document);
-    if (rows.size() < 2 || rows[0] != replayMagic || rows[1] != replayHeader)
+    if (rows.size() < 2 || rows[0] != replayMagic
+        || (rows[1] != replayHeader && rows[1] != replayHeaderLegacy))
         fail("unexpected replay magic or header");
+    const bool legacy = rows[1] == replayHeaderLegacy;
     Replay replay;
     replay.frames.reserve(rows.size() - 2);
     for (std::size_t i = 2; i < rows.size(); ++i) {
         const auto fields = split(rows[i]);
-        if (fields.size() != 11) fail("replay row has the wrong number of columns");
+        if (fields.size() != (legacy ? 11u : 12u)) fail("replay row has the wrong number of columns");
         ReplayFrame frame;
         frame.time = numberField(fields[0], "time_s");
         frame.dt = numberField(fields[1], "dt_s");
@@ -136,6 +140,7 @@ Replay parseReplay(std::string_view document) {
         frame.input.shiftDown = boolField(fields[8], "shift_down");
         frame.input.reset = boolField(fields[9], "reset");
         frame.input.ignition = boolField(fields[10], "ignition");
+        frame.input.reverse = legacy ? false : boolField(fields[11], "reverse");
         replay.frames.push_back(frame);
     }
     replay.validate();
@@ -160,7 +165,8 @@ std::string replayCsv(const Replay& replay) {
             << format(frame.input.steer) << ',' << format(frame.input.handbrake) << ','
             << format(frame.input.clutch) << ','
             << (frame.input.shiftUp ? 1 : 0) << ',' << (frame.input.shiftDown ? 1 : 0) << ','
-            << (frame.input.reset ? 1 : 0) << ',' << (frame.input.ignition ? 1 : 0) << '\n';
+            << (frame.input.reset ? 1 : 0) << ',' << (frame.input.ignition ? 1 : 0) << ','
+            << (frame.input.reverse ? 1 : 0) << '\n';
     }
     return out.str();
 }

@@ -140,6 +140,7 @@ void Vehicle::reset(VehicleState initial) {
         state_.lateralForce[index] = 0.0;
         state_.brakeTorque[index] = 0.0;
         state_.camber[index] = 0.0;
+        state_.wheelSteerAngle[index] = 0.0;
         lastWheelExternalTorque_[index] = 0.0;
     }
     syncEuler(state_);
@@ -251,6 +252,20 @@ void Vehicle::step(double dt, const VehicleInput& input,
         throw std::invalid_argument("vehicle surface slope out of range");
 
     const double steer = std::clamp(input.steer, -1.0, 1.0) * config_.maxSteerAngle;
+    // Ackermann front-axle geometry: the steering demand is the equivalent
+    // centre/bicycle angle; the inner wheel receives a larger angle and the
+    // outer wheel a smaller one so both traces share the turn centre.
+    double steerFrontLeft = steer;
+    double steerFrontRight = steer;
+    if (std::abs(steer) > 1e-12) {
+        const double wheelbase = config_.wheelbase();
+        const double halfTrack = 0.5 * config_.trackWidth;
+        const double tanSteer = std::tan(steer);
+        const double safeTan = std::copysign(
+            std::min(std::abs(tanSteer), 0.98 * wheelbase / std::max(halfTrack, 1e-6)), tanSteer);
+        steerFrontLeft = std::atan(wheelbase * safeTan / std::max(wheelbase - halfTrack * safeTan, 0.25 * wheelbase));
+        steerFrontRight = std::atan(wheelbase * safeTan / std::max(wheelbase + halfTrack * safeTan, 0.25 * wheelbase));
+    }
     const double brake = std::clamp(input.brake, 0.0, 1.0);
     const double handbrake = std::clamp(input.handbrake, 0.0, 1.0);
     const double sprungMass = config_.sprungMass();
@@ -343,7 +358,9 @@ void Vehicle::step(double dt, const VehicleInput& input,
 
         const double sideSign = (i == frontLeft || i == rearLeft) ? 1.0 : -1.0;
         const double toeAngle = -sideSign * config_.bumpSteerGain * rawCompression[index];
-        const double wheelSteer = (i < 2 ? steer : 0.0) + toeAngle;
+        const double frontSteer = i == frontLeft ? steerFrontLeft : i == frontRight ? steerFrontRight : 0.0;
+        const double wheelSteer = frontSteer + toeAngle;
+        state_.wheelSteerAngle[index] = wheelSteer;
         const Vec3 heading = Quat::fromAxisAngle(surfaceNormal, wheelSteer).rotate(baseTangent);
         const Vec3 lateralDirection = normalized(cross(surfaceNormal, heading));
         contactPoint[index] = {mountPosition[index].x, mountPosition[index].y, groundZ};

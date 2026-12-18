@@ -13,13 +13,21 @@ namespace kinetra {
 struct DriveOptions {
     bool automaticClutch{true};
     bool automaticShift{true};
-    double shiftTime{0.16};         // s with clutch cut
+    double shiftTime{0.08};         // s with clutch cut (sport-shift default)
     double clutchEngageTime{0.22};  // s ramp at full demand
     double clutchReleaseTime{0.05}; // s ramp
-    double steeringSmoothing{0.08}; // s time constant
+    double steeringSmoothing{0.06}; // s time constant
     double steeringAssistLimit{12.0}; // m/s^2 upper lateral acceleration target at speed
     double steeringGripMargin{0.92}; // fraction of current tire grip usable by steering assist
     double steeringUndersteerGradient{0.0020}; // rad/(m/s^2) steering compensation for tire slip
+    bool steeringYawRateAssist{true}; // yaw-rate target PI steering trim with automatic countersteer
+    double steeringYawRateGain{0.12}; // rad of front steer per rad/s yaw-rate error
+    double steeringYawIntegralGain{0.25}; // rad of front steer per integrated rad/s error
+    double steeringYawTrimLimit{0.10}; // rad, maximum yaw-rate steering correction
+    bool sportShift{true};          // sporty shift schedule; false keeps the older comfort schedule
+    double sportUpshiftRpm{7400.0}; // full-throttle upshift speed
+    double sportDownshiftRpm{3200.0}; // braking downshift speed in current gear
+    double revMatchBlipGain{0.0015}; // throttle fraction per rpm of downshift matching error
     unsigned threads{};             // 0 keeps engine defaults
     bool cuda{};
     bool tractionControl{true};
@@ -42,6 +50,7 @@ struct DriverInput {
     bool shiftDown{};
     bool reset{};
     bool ignition{true};
+    bool reverse{};      // direct reverse-gear request (only engages near standstill)
 };
 
 struct DriveTelemetry {
@@ -54,6 +63,8 @@ struct DriveTelemetry {
     double lateralAcceleration{}; // m/s^2, body-frame lateral specific force
     double frontSlipAngle{};      // rad, max absolute front relaxed slip angle
     double lateralLimit{};        // m/s^2, current steering-assist lateral target
+    double yawRateTarget{};       // rad/s, yaw-rate steering target (forward, zero when inactive)
+    double steeringTrim{};        // rad, yaw-rate steering correction added to feedforward angle
     std::array<double, 4> wheelSlipRatio{};
     std::array<double, 4> normalLoad{};
     std::array<double, 4> suspensionCompression{};
@@ -122,9 +133,16 @@ private:
     double previousEngineStep_{1e-5};
     double trackTimer_{};
     double steeringState_{};
+    double steeringTrim_{};
+    double yawIntegral_{};
+    double yawRateTarget_{};
     double throttleDemand_{}, brakeDemand_{}, steerDemand_{};
     double engineThrottleCommand_{};
     double lateralLimit_{9.0};
+    double revMatchTargetRpm_{};
+    double revMatchBlipTimer_{};
+    bool revMatchBlipping_{};
+    bool reverseRequested_{};
     double vehicleAccumulator_{};
     std::array<double, 4> accumulatedWheelDriveTorque_{};
     std::array<double, 4> accumulatedReflectedInertia_{};

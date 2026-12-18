@@ -788,7 +788,7 @@ struct Options {
 struct SharedInput {
     std::mutex mutex;
     double throttle{}, brake{}, steer{}, handbrake{};
-    bool shiftUp{}, shiftDown{}, reset{};
+    bool shiftUp{}, shiftDown{}, reset{}, reverse{};
 };
 
 struct SharedOutput {
@@ -931,7 +931,8 @@ private:
                     input.shiftUp = input_->shiftUp;
                     input.shiftDown = input_->shiftDown;
                     input.reset = input_->reset;
-                    input_->shiftUp = input_->shiftDown = input_->reset = false;
+                    input.reverse = input_->reverse;
+                    input_->shiftUp = input_->shiftDown = input_->reset = input_->reverse = false;
                 }
                 if (options_.autopilot) input = autopilotInput(session);
                 const auto now = Clock::now();
@@ -2361,9 +2362,9 @@ private:
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
         y += 10.0f;
         addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S THROTTLE / BRAKE  A/D STEER", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "E/Q SHIFT  SPACE HANDBRAKE", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "1-4 CAMERA  3+DRAG ORBIT", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "WHEEL ZOOM  R RESET  ESC QUIT", muted);
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "E/Q SHIFT  SPACE HANDBRAKE  R REV", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "1-4 CAMERA  3+DRAG/WHEEL ZOOM", muted); y += 19.0f;
+        addText(b, fontInfo_, sx + 18, y, hudSmall, "R REVERSE  BKSP RESET  ESC QUIT", muted);
         // Bottom status.
         const float bottom = height - 88.0f;
         addText(b, fontInfo_, sx + 18, bottom, hudSmall,
@@ -2611,7 +2612,8 @@ private:
             std::lock_guard lock(input_->mutex);
             if (key == 'E' || key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) input_->shiftUp = true;
             if (key == 'Q' || key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL) input_->shiftDown = true;
-            if (key == 'R') input_->reset = true;
+            if (key == 'R') input_->reverse = true;
+            if (key == VK_BACK) input_->reset = true;
             if (key == 'V') camera_.mode = (camera_.mode + 1) % 4;
             if (key >= '1' && key <= '4') camera_.mode = key - '1';
             if (key == VK_ESCAPE) PostMessageW(window_, WM_CLOSE, 0, 0);
@@ -2661,9 +2663,15 @@ private:
             std::lock_guard lock(input_->mutex);
             input_->reset = true;
         }
+        const bool reverse = (state.Gamepad.wButtons & 0x0002) != 0; // D-pad down
+        if (reverse && !gamepadReverse_) {
+            std::lock_guard lock(input_->mutex);
+            input_->reverse = true;
+        }
         gamepadUp_ = up;
         gamepadDown_ = down;
         gamepadReset_ = (state.Gamepad.wButtons & 0x0008) != 0;
+        gamepadReverse_ = reverse;
     }
 
     void syncInput() {
@@ -2690,7 +2698,7 @@ private:
                                - (keyPressed({'D', VK_RIGHT}) ? 1.0 : 0.0);
         {
             const double dt = std::clamp(realDt, 0.0, 0.05);
-            const double rate = keyTarget != 0.0 ? (1.0 / 0.40) : (1.0 / 0.22);
+            const double rate = keyTarget != 0.0 ? (1.0 / 0.30) : (1.0 / 0.18);
             keyboardSteer_ += std::clamp(keyTarget - keyboardSteer_, -rate * dt, rate * dt);
         }
         frameTimes_[frameTimeIndex_] = realDt;
@@ -2921,7 +2929,7 @@ private:
     int lastMouseX_{}, lastMouseY_{};
     std::string error_;
     struct PadState { float throttle{}, brake{}, steer{}, handbrake{}; } gamepad_;
-    bool gamepadUp_{}, gamepadDown_{}, gamepadReset_{}, xinputLoaded_{};
+    bool gamepadUp_{}, gamepadDown_{}, gamepadReset_{}, gamepadReverse_{}, xinputLoaded_{};
     HMODULE xinputModule_{};
     XInputGetStateFn xinputGetState_{};
 };

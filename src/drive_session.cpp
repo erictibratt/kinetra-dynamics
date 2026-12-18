@@ -73,6 +73,11 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
           && options_.steeringSmoothing > 0 && options_.steeringAssistLimit > 0
           && options_.steeringGripMargin > 0 && options_.steeringGripMargin <= 1.0
           && options_.steeringUndersteerGradient >= 0 && options_.steeringUndersteerGradient < 0.02
+          && options_.steeringYawRateGain >= 0 && options_.steeringYawIntegralGain >= 0
+          && options_.steeringYawTrimLimit >= 0 && options_.steeringYawTrimLimit <= 0.5
+          && options_.sportUpshiftRpm > 1000 && options_.sportUpshiftRpm < 9000
+          && options_.sportDownshiftRpm > 500 && options_.sportDownshiftRpm < options_.sportUpshiftRpm
+          && options_.revMatchBlipGain >= 0 && options_.revMatchBlipGain <= 0.05
           && options_.vehicleStep >= 1.0 / 30000.0 && options_.vehicleStep <= 0.005
           && std::isfinite(options_.seededBestLap) && options_.seededBestLap >= 0.0))
         throw std::invalid_argument("invalid drive options");
@@ -108,9 +113,16 @@ void DriveSession::reset() {
     revCutTimer_ = 0;
     clutch_ = 0;
     steeringState_ = 0;
+    steeringTrim_ = 0;
+    yawIntegral_ = 0;
+    yawRateTarget_ = 0;
     throttleDemand_ = brakeDemand_ = steerDemand_ = 0;
     engineThrottleCommand_ = 0;
     lateralLimit_ = options_.steeringAssistLimit;
+    revMatchTargetRpm_ = 0;
+    revMatchBlipTimer_ = 0;
+    revMatchBlipping_ = false;
+    reverseRequested_ = false;
     vehicleAccumulator_ = 0;
     accumulatedWheelDriveTorque_ = {};
     accumulatedReflectedInertia_ = {};
@@ -163,43 +175,90 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
         const double ratio = std::abs(driveline_.config().totalRatio(gear));
         return ratio > 0 ? vehicleSpeed / radius * ratio * 60.0 / (2.0 * pi) : 0.0;
     };
+    if (revMatchBlipTimer_ > 0) revMatchBlipTimer_ = std::max(0.0, revMatchBlipTimer_ - dt);
     if (shiftTimer_ > 0) {
         shiftTimer_ -= dt;
         if (shiftTimer_ <= 0) {
+            const bool downshift = targetGear_ < gear_;
             gear_ = targetGear_;
             shiftTimer_ = 0;
-            revMatchCut_ = true;
-            revCutTimer_ = 0.22;
+            if (downshift && gear_ >= 1) {
+                revMatchCut_ = false;
+                revMatchBlipTimer_ = 0.14;
+                revCutTimer_ = 0;
+                revMatchTargetRpm_ = predictedEngineRpm(speed, gear_);
+            } else if (downshift && gear_ <= 0) {
+                revMatchCut_ = false;
+                revMatchBlipTimer_ = 0;
+                revCutTimer_ = 0;
+            } else {
+                revMatchCut_ = true;
+                revCutTimer_ = 0.12;
+                revMatchBlipTimer_ = 0;
+            }
         }
     } else {
         auto request = [&](int candidate) {
             if (candidate < -1 || candidate > driveline_.config().gearCount()) return;
-            if (candidate == -1 && speed > 1.5 && gear_ >= 0) return;
+            if (candidate == -1 && speed > 1.5) return;
             if (candidate == gear_) return;
             targetGear_ = candidate;
             shiftTimer_ = options_.shiftTime;
             revMatchCut_ = false;
             revCutTimer_ = 0;
+            revMatchBlipTimer_ = 0;
+            revMatchBlipping_ = candidate >= 1 && candidate < gear_;
+            revMatchTargetRpm_ = revMatchBlipping_ ? predictedEngineRpm(speed, candidate) : 0.0;
         };
-        if (shiftUp) request(gear_ + 1);
-        else if (shiftDown) request(gear_ - 1);
-        else if (options_.automaticShift && gear_ >= 1 && !revMatchCut_) {
+        auto downshiftCandidate = [&](double upperRpm) {
+            int best = 0;
+            for (int candidate = gear_ - 1; candidate >= 1; --candidate) {
+                const double candidateRpm = predictedEngineRpm(speed, candidate);
+                if (candidateRpm <= upperRpm) best = candidate;
+                else break;
+            }
+            return best;
+        };
+        if (reverseRequested_) {
+            if (speed <= 1.5) request(-1);
+            reverseRequested_ = false;
+        } else if (shiftUp) {
+            request(gear_ == -1 ? 1 : gear_ + 1);
+        } else if (shiftDown) {
+            if (gear_ == 1 && speed <= 1.5 && throttleDemand_ < 0.05) request(-1);
+            else request(gear_ - 1);
+        } else if (options_.automaticShift && gear_ >= 1 && !revMatchCut_ && revMatchBlipTimer_ <= 0.0) {
             const double predicted = predictedEngineRpm(speed, gear_);
-            if (speed > 2.0 && clutch_ > 0.99 && drivelineOutput_.locked
-                && std::abs(drivelineOutput_.slip) < 2.0) {
-                if (rpm > 6200 && gear_ < driveline_.config().gearCount() && input.throttle > 0.15)
+            const bool locked = speed > 2.0 && clutch_ > 0.99 && drivelineOutput_.locked
+                && std::abs(drivelineOutput_.slip) < 2.0;
+            const double upshiftRpm = options_.sportShift
+                ? std::min(options_.sportUpshiftRpm,
+                           4800.0 + 2600.0 * std::clamp((input.throttle - 0.15) / 0.85, 0.0, 1.0))
+                : 6200.0;
+            const double brakeDownshiftRpm = options_.sportShift ? options_.sportDownshiftRpm : 1850.0;
+            if (locked) {
+                if (input.throttle > 0.15 && rpm > upshiftRpm
+                    && gear_ < driveline_.config().gearCount())
                     request(gear_ + 1);
-                else if (rpm < 1850 && gear_ > 1 && input.brake > 0.05)
+                else if (gear_ > 1 && input.brake > 0.05 && rpm < brakeDownshiftRpm) {
+                    const int target = options_.sportShift ? downshiftCandidate(6200.0) : gear_ - 1;
+                    if (target > 0) request(target);
+                } else if (options_.sportShift && gear_ > 1 && input.throttle > 0.65 && rpm < 3500.0) {
+                    const int target = downshiftCandidate(6200.0);
+                    if (target > 0) request(target);
+                } else if (rpm < 1100 && gear_ > 1) {
                     request(gear_ - 1);
-                else if (rpm < 1100 && gear_ > 1)
-                    request(gear_ - 1);
-                else if (gear_ > 1) {
+                } else if (gear_ > 1) {
                     const double ratio = std::abs(driveline_.config().totalRatio(gear_));
                     const double minimumSpeed = 230.0 * radius / ratio;
                     if (speed < minimumSpeed * 0.95) request(gear_ - 1);
                 }
-            } else if (gear_ > 1 && input.brake > 0.05 && predicted < idle * 1.7) {
-                request(gear_ - 1);
+            } else if (gear_ > 1 && input.brake > 0.05) {
+                const double trigger = options_.sportShift ? options_.sportDownshiftRpm : idle * 1.7;
+                if (predicted < trigger) {
+                    const int target = options_.sportShift ? downshiftCandidate(6200.0) : gear_ - 1;
+                    if (target > 0) request(target);
+                }
             } else if (gear_ > 1 && predicted < idle * 1.05) {
                 request(gear_ - 1);
             }
@@ -212,6 +271,11 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
             || clutch_ > 0.95 || std::abs(rpm - expectedRpm) < 450.0)
             revMatchCut_ = false;
     }
+    const bool blipping = (shiftTimer_ > 0 && targetGear_ >= 1 && targetGear_ < gear_)
+        || (revMatchBlipTimer_ > 0 && gear_ >= 1);
+    if (blipping)
+        revMatchTargetRpm_ = predictedEngineRpm(speed, shiftTimer_ > 0 ? targetGear_ : gear_);
+    revMatchBlipping_ = blipping;
 
     double desired = 0;
     bool declutching = false;
@@ -257,6 +321,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
     if (!(maxSimulationTime >= 0) || !std::isfinite(maxSimulationTime))
         throw std::invalid_argument("simulation time must be finite and nonnegative");
     if (input.reset) reset();
+    if (input.reverse) reverseRequested_ = true;
     throttleDemand_ = std::clamp(std::isfinite(input.throttle) ? input.throttle : 0.0, 0.0, 1.0);
     brakeDemand_ = std::clamp(std::isfinite(input.brake) ? input.brake : 0.0, 0.0, 1.0);
     steerDemand_ = clampInput(input.steer);
@@ -297,6 +362,10 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         Control control;
         control.throttle = throttleDemand_;
         if (shiftTimer_ > 0 || revMatchCut_) control.throttle = 0.0;
+        if (revMatchBlipping_ && input.ignition) {
+            const double blip = std::clamp((revMatchTargetRpm_ - rpm) * options_.revMatchBlipGain, 0.0, 0.85);
+            control.throttle = std::max(control.throttle, blip);
+        }
         if (options_.tractionControl && gear_ > 0) {
             double spin = 0.0;
             int count = 0;
@@ -334,9 +403,9 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         const double lateralLimit = std::min(options_.steeringAssistLimit,
                                               gripCapacity * options_.steeringGripMargin * gripReserve);
         lateralLimit_ = lateralLimit;
-        // Bicycle steering angle plus an understeer-gradient term that supplies
-        // the front tire slip angle needed to actually develop the requested
-        // lateral acceleration.
+        // Speed-sensitive feedforward steering: at low speed full lock is
+        // available; with speed the wheel angle shrinks toward the grip-limited
+        // bicycle angle (plus an understeer-gradient slip-angle term).
         const double understeerFactor = 1.0 + options_.steeringUndersteerGradient
             * updatedSpeed * updatedSpeed / vehicle_.config().wheelbase();
         double assist = std::min(1.0,
@@ -349,7 +418,45 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
             assist *= std::clamp(1.0 - (frontSlip - 0.95 * peakFrontSlip) / (0.8 * peakFrontSlip), 0.75, 1.0);
         }
         assist = std::clamp(assist, 0.0, 1.0);
-        const double steerTarget = steerInput * assist;
+        const double feedforward = steerInput * assist;
+        double steerTarget = feedforward;
+        yawRateTarget_ = 0.0;
+        steeringTrim_ = 0.0;
+        if (options_.steeringYawRateAssist && vehicle_.state().vx > 1.0) {
+            // Forza-style normal steering: driver input maps to a desired
+            // yaw rate bounded by both the kinematic full-lock response and
+            // available lateral grip. A PI trim adjusts the actual front
+            // steering angle toward that target (adding angle under
+            // understeer and automatically countersteering on oversteer).
+            const double vx = vehicle_.state().vx;
+            const double kinematicYaw = vx * std::tan(vehicle_.config().maxSteerAngle)
+                                      / std::max(vehicle_.config().wheelbase(), 0.25);
+            const double gripYaw = lateralLimit / std::max(vx, 1.0);
+            yawRateTarget_ = steerInput * std::min(kinematicYaw, gripYaw);
+            const double yawError = yawRateTarget_ - vehicle_.state().yawRate;
+            const double kp = options_.steeringYawRateGain;
+            const double ki = options_.steeringYawIntegralGain;
+            const double limit = options_.steeringYawTrimLimit;
+            double rawTrim = kp * yawError + ki * yawIntegral_;
+            if (ki > 1e-12) {
+                const double candidateIntegral = yawIntegral_ + yawError * dt;
+                const double maxIntegral = limit / ki;
+                const double clampedIntegral = std::clamp(candidateIntegral, -maxIntegral, maxIntegral);
+                const double candidateTrim = kp * yawError + ki * clampedIntegral;
+                if ((candidateTrim > limit && yawError > 0.0)
+                    || (candidateTrim < -limit && yawError < 0.0)) {
+                    // Hold the integral at the saturation boundary (anti-windup).
+                    rawTrim = kp * yawError + ki * yawIntegral_;
+                } else {
+                    yawIntegral_ = clampedIntegral;
+                    rawTrim = candidateTrim;
+                }
+            }
+            steeringTrim_ = std::clamp(rawTrim, -limit, limit);
+            steerTarget = std::clamp(feedforward + steeringTrim_ / vehicle_.config().maxSteerAngle, -1.0, 1.0);
+        } else {
+            yawIntegral_ = 0.0;
+        }
         steeringState_ += (steerTarget - steeringState_)
                         * (1.0 - std::exp(-dt / options_.steeringSmoothing));
 
@@ -368,11 +475,16 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         stabilityActive_ = false;
         if (options_.stabilityAssist && !autoHolding_ && vehicle_.state().vx > 4.0) {
             const double escVx = vehicle_.state().vx;
-            const double effectiveWheelbase = vehicle_.config().wheelbase()
-                + options_.steeringUndersteerGradient * escVx * escVx;
-            double desiredYawRate = escVx * std::tan(steeringState_) / std::max(effectiveWheelbase, 0.5);
-            const double maxYawRate = gripCapacity * options_.steeringGripMargin / std::max(escVx, 2.0);
-            desiredYawRate = std::clamp(desiredYawRate, -maxYawRate, maxYawRate);
+            double desiredYawRate{};
+            if (options_.steeringYawRateAssist && vehicle_.state().vx > 1.0) {
+                desiredYawRate = yawRateTarget_;
+            } else {
+                const double effectiveWheelbase = vehicle_.config().wheelbase()
+                    + options_.steeringUndersteerGradient * escVx * escVx;
+                desiredYawRate = escVx * std::tan(steeringState_) / std::max(effectiveWheelbase, 0.5);
+                const double maxYawRate = gripCapacity * options_.steeringGripMargin / std::max(escVx, 2.0);
+                desiredYawRate = std::clamp(desiredYawRate, -maxYawRate, maxYawRate);
+            }
             const double yawError = desiredYawRate - vehicle_.state().yawRate;
             if (std::abs(yawError) > 0.14) {
                 const double magnitude = std::clamp((std::abs(yawError) - 0.14) / 1.0, 0.0, 1.0);
@@ -457,6 +569,8 @@ DriveTelemetry DriveSession::telemetry() const {
     result.frontSlipAngle = std::max(std::abs(vehicle.slipAngle[frontLeft]),
                                      std::abs(vehicle.slipAngle[frontRight]));
     result.lateralLimit = lateralLimit_;
+    result.yawRateTarget = yawRateTarget_;
+    result.steeringTrim = steeringTrim_;
     for (int i = 0; i < 4; ++i) {
         const auto index = static_cast<std::size_t>(i);
         result.wheelSlipRatio[index] = vehicle.slipRatio[index];

@@ -1102,6 +1102,33 @@ void vehicle() {
               "right steer produces symmetric right yaw, lateral acceleration and body roll");
     }
     {
+        // Ackermann front axle: for a left turn the inner (left) wheel turns
+        // more than the outer wheel and cot(outer)-cot(inner) = track/wheelbase.
+        Vehicle ackLeft(config, moving);
+        ackLeft.step(dt, {0.5, 0.0, 0.0}, 0.0);
+        const double leftInner = ackLeft.state().wheelSteerAngle[frontLeft];
+        const double leftOuter = ackLeft.state().wheelSteerAngle[frontRight];
+        const double ackermannErrorLeft = std::abs(
+            (1.0 / std::tan(leftOuter) - 1.0 / std::tan(leftInner)) - config.trackWidth / config.wheelbase());
+        metric("Ackermann left front steer deg", leftInner / degrees);
+        metric("Ackermann right front steer deg", leftOuter / degrees);
+        metric("Ackermann geometry error left", ackermannErrorLeft);
+        check(leftInner > leftOuter && leftInner > 0.5 * config.maxSteerAngle
+              && leftOuter < 0.5 * config.maxSteerAngle && ackermannErrorLeft < 1e-9,
+              "Ackermann geometry steers inner front wheel more on left turn");
+        Vehicle ackRight(config, moving);
+        ackRight.step(dt, {-0.5, 0.0, 0.0}, 0.0);
+        const double rightOuter = ackRight.state().wheelSteerAngle[frontLeft];
+        const double rightInner = ackRight.state().wheelSteerAngle[frontRight];
+        const double ackermannErrorRight = std::abs(
+            std::abs(1.0 / std::tan(rightOuter) - 1.0 / std::tan(rightInner)) - config.trackWidth / config.wheelbase());
+        metric("Ackermann right-turn inner magnitude deg", -rightInner / degrees);
+        check(rightInner < rightOuter && rightInner < 0.0 && rightOuter < 0.0
+              && std::abs(rightInner + leftInner) < 1e-12
+              && std::abs(rightOuter + leftOuter) < 1e-12 && ackermannErrorRight < 1e-9,
+              "Ackermann geometry mirrors on right turn");
+    }
+    {
         // Timestep convergence of the stiff 14-DOF chassis/tire integration:
         // the same 0.5 s cornering maneuver at 1 ms and 0.25 ms must agree.
         Vehicle coarse(config, moving), fine(config, moving);
@@ -1327,15 +1354,26 @@ void driveSession(const EngineConfig& cfg) {
     // Full-throttle straight launch through the automatic clutch and gearbox.
     DriverInput launch;
     launch.throttle = 0.85;
-    for (int i = 0; i < 650; ++i) session.advance(launch, 0.005, onState);
+    double upshiftRequestRpm = 0.0;
+    int previousTargetGear = session.targetGear();
+    for (int i = 0; i < 650; ++i) {
+        session.advance(launch, 0.005, onState);
+        const auto telemetry = session.telemetry();
+        if (previousTargetGear == 1 && telemetry.targetGear == 2 && upshiftRequestRpm == 0.0)
+            upshiftRequestRpm = telemetry.rpm;
+        previousTargetGear = telemetry.targetGear;
+    }
     const auto launched = session.telemetry();
     metric("drive launch speed km/h", launched.speedKmh);
     metric("drive launch RPM", launched.rpm);
     metric("drive launch gear", launched.gear);
+    metric("drive launch upshift request RPM", upshiftRequestRpm);
     metric("drive launch audio frames", double(audioFrames));
     check(launched.speedKmh > 40 && launched.gear >= 2 && !launched.offTrack
           && !launched.autoHolding,
           "drive launch, automatic upshift and track retention");
+    check(upshiftRequestRpm > 6500.0 && upshiftRequestRpm < 8000.0,
+          "sport shift schedule holds gear into the high-RPM power band");
     check(std::isfinite(launched.speed) && std::isfinite(launched.rpm)
           && std::isfinite(session.vehicleState().yawRate)
           && std::isfinite(session.vehicleState().vx) && std::isfinite(session.vehicleState().vy),
@@ -1395,8 +1433,17 @@ void driveSession(const EngineConfig& cfg) {
     corner.throttle = 0.4;
     corner.steer = 1.0;
     for (int i = 0; i < 160; ++i) session.advance(corner, 0.005, onState);
+    const auto cornerTelemetry = session.telemetry();
     metric("drive manual steer yaw change rad", session.vehicleState().yaw - yawBefore);
+    metric("drive manual steer yaw target rad/s", cornerTelemetry.yawRateTarget);
+    metric("drive manual steer actual yaw rate rad/s", session.vehicleState().yawRate);
+    metric("drive manual steer trim deg", cornerTelemetry.steeringTrim / degrees);
+    metric("drive manual steer wheel angle deg", cornerTelemetry.steeringAngle / degrees);
     check(session.vehicleState().yaw > yawBefore + 0.05, "drive manual left steering yaws vehicle");
+    check(cornerTelemetry.yawRateTarget > 0.0 && session.vehicleState().yawRate > 0.0
+          && cornerTelemetry.steeringAngle > 0.0
+          && cornerTelemetry.steeringAngle < 0.55 * session.vehicle().config().maxSteerAngle,
+          "speed-sensitive yaw-rate steering limits high-speed wheel angle");
     check(std::isfinite(session.vehicleState().vx) && std::isfinite(session.vehicleState().vy),
           "drive manual steering finite");
 
@@ -1440,6 +1487,53 @@ void driveSession(const EngineConfig& cfg) {
     check(std::hypot(manual.vehicleState().x - holdX, manual.vehicleState().y - holdY) < 1e-3
           && manual.telemetry().speed < 0.05,
           "auto-hold keeps car stationary after braking");
+
+    // Direct reverse request engages gear R near standstill, drives backward,
+    // brakes to rest, and shifts back to 1st for forward motion. Requests at
+    // higher forward speed are rejected.
+    const double reverseStartX = manual.vehicleState().x;
+    DriverInput reverseRequest;
+    reverseRequest.reverse = true;
+    manual.advance(reverseRequest, 0.005);
+    for (int i = 0; i < 25; ++i) manual.advance(DriverInput{}, 0.005);
+    metric("manual reverse gear after request", manual.gear());
+    check(manual.gear() == -1 && manual.telemetry().gear == -1,
+          "direct reverse request engages gear R near standstill");
+    DriverInput backing;
+    backing.throttle = 0.6;
+    for (int i = 0; i < 240; ++i) manual.advance(backing, 0.005);
+    metric("reverse speed km/h", manual.telemetry().speedKmh);
+    metric("reverse longitudinal velocity m/s", manual.vehicleState().vx);
+    metric("reverse displacement m", manual.vehicleState().x - reverseStartX);
+    check(manual.vehicleState().vx < -1.0 && manual.vehicleState().x < reverseStartX - 0.5
+          && manual.gear() == -1,
+          "reverse gear drives the car backward");
+    DriverInput stopReverse;
+    stopReverse.brake = 1.0;
+    for (int i = 0; i < 400; ++i) manual.advance(stopReverse, 0.005);
+    check(manual.telemetry().speedKmh < 1.0 && manual.gear() == -1,
+          "braking stops reverse motion");
+    DriverInput shiftOutOfReverse;
+    shiftOutOfReverse.shiftUp = true;
+    manual.advance(shiftOutOfReverse, 0.005);
+    for (int i = 0; i < 25; ++i) manual.advance(DriverInput{}, 0.005);
+    metric("gear after upshift from reverse", manual.gear());
+    check(manual.gear() == 1, "upshift from R selects first gear");
+    DriverInput forwardDrive;
+    forwardDrive.throttle = 0.5;
+    const double forwardStartX = manual.vehicleState().x;
+    for (int i = 0; i < 240; ++i) manual.advance(forwardDrive, 0.005);
+    metric("forward speed after reverse km/h", manual.telemetry().speedKmh);
+    check(manual.vehicleState().vx > 1.0 && manual.vehicleState().x > forwardStartX + 0.5
+          && manual.gear() == 1,
+          "first gear drives forward after reverse");
+    DriverInput invalidReverse;
+    invalidReverse.reverse = true;
+    invalidReverse.throttle = 0.5;
+    manual.advance(invalidReverse, 0.005);
+    for (int i = 0; i < 25; ++i) manual.advance(forwardDrive, 0.005);
+    check(manual.gear() == 1 && manual.targetGear() == 1,
+          "reverse request rejected while moving forward");
 
     // Elevated banked 3D oval: the session places the car on the local
     // surface plane and keeps the 14-DOF state finite while driving.
