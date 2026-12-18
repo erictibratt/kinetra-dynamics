@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace kinetra {
@@ -22,6 +23,20 @@ constexpr double engineInputCutoff = 1900.0;
 constexpr double airNoiseCutoff = 2000.0;
 constexpr double jitterCutoff = 10000.0;
 constexpr double jitterScale = 0.6;
+constexpr double jetVelocityReference = 50.0;
+constexpr double jetStrouhal = 0.2;
+constexpr double gateCatchRpm = 750.0;
+constexpr double gateStopRpm = 450.0;
+constexpr double gateRunHoldSeconds = 0.18;
+constexpr double gateFadeInSeconds = 0.28;
+constexpr double gateFadeOutSeconds = 0.15;
+
+double ambientSoundSpeed() { return std::sqrt(gammaGas * gasR * roomTemperature); }
+double exhaustSoundSpeed(double temperature) {
+    if (!(std::isfinite(temperature) && temperature > 100.0 && temperature < 3000.0))
+        return ambientSoundSpeed();
+    return std::sqrt(gammaGas * gasR * temperature);
+}
 
 double sinc(double x) { return x == 0 ? 1 : std::sin(pi2 * 0.5 * x) / (pi2 * 0.5 * x); }
 double hannWindow(double x) { return 0.5 + 0.5 * std::cos(pi * std::clamp(x, -1.0, 1.0)); }
@@ -291,33 +306,227 @@ float PartitionedConvolver::process(float input) {
     return static_cast<float>(output);
 }
 
+AcousticTopology acousticTopology(const EngineConfig& config) {
+    AcousticTopology topology;
+    topology.twinIntake = config.intakeBranches() == 2;
+    topology.inlineEvenFire = inlineEvenFireLayout(config);
+    topology.boxerSix = boxerSixLayout(config);
+    bool used[2]{};
+    for (const int bank : config.banks)
+        if (bank >= 0 && bank <= 1) used[bank] = true;
+    topology.bankActive = {used[0], used[1]};
+    topology.activeBanks = static_cast<int>(used[0]) + static_cast<int>(used[1]);
+    if (topology.boxerSix) {
+        topology.sourceX = {-0.28, 0.28, topology.twinIntake ? -0.29 : 0.0, 0.29, 0.0};
+        topology.bankDelaySeconds = {0.0, 0.0};
+        topology.bankGain = {1.0, 1.0};
+    } else if (topology.inlineEvenFire) {
+        topology.sourceX = {-0.22, 0.22, topology.twinIntake ? -0.29 : 0.0, 0.29, 0.0};
+        topology.bankDelaySeconds = {0.0, 0.0};
+        topology.bankGain = {1.0, 1.0};
+    } else if (topology.activeBanks <= 1) {
+        // Single-bank layouts (inline-4) must not radiate from a ghost second bank.
+        const double x = used[1] ? 0.0 : 0.0;
+        topology.sourceX = {x, x, topology.twinIntake ? -0.29 : 0.0, 0.29, 0.0};
+        topology.bankDelaySeconds = {0.0, 0.0};
+        topology.bankGain = {1.0, 0.0};
+    } else {
+        topology.sourceX = {-0.42, 0.42, topology.twinIntake ? -0.29 : 0.0, 0.29, 0.0};
+        topology.bankDelaySeconds = {0.0, 0.00045};
+        topology.bankGain = {1.0, 0.86};
+    }
+    return topology;
+}
+
+void validateAudioOptions(const AudioOptions& options) {
+    const auto finitePositive = [](double value, const char* label) {
+        if (!(std::isfinite(value) && value > 0.0 && value <= 1e6))
+            throw std::invalid_argument(std::string("invalid audio option: ") + label);
+    };
+    finitePositive(options.exhaustStaticGain, "exhaustStaticGain");
+    finitePositive(options.outletRadiationGain, "outletRadiationGain");
+    finitePositive(options.exhaustJetNoiseGain, "exhaustJetNoiseGain");
+    finitePositive(options.intakeNoiseGain, "intakeNoiseGain");
+}
+
+bool parseMasteringMode(std::string_view text, MasteringMode& mode) {
+    if (text == "legacy") { mode = MasteringMode::legacy; return true; }
+    if (text == "fixed" || text == "fixed-gain") { mode = MasteringMode::fixedGain; return true; }
+    if (text == "raw") { mode = MasteringMode::raw; return true; }
+    return false;
+}
+bool parseStartupGateMode(std::string_view text, StartupGateMode& mode) {
+    if (text == "legacy") { mode = StartupGateMode::legacy; return true; }
+    if (text == "state" || text == "state-machine") { mode = StartupGateMode::stateMachine; return true; }
+    return false;
+}
+bool parsePropagationMode(std::string_view text, PropagationMode& mode) {
+    if (text == "legacy") { mode = PropagationMode::legacy; return true; }
+    if (text == "path" || text == "path-resolved" || text == "temperature") {
+        mode = PropagationMode::pathResolved; return true;
+    }
+    return false;
+}
+bool parseFlowNoiseMode(std::string_view text, FlowNoiseMode& mode) {
+    if (text == "legacy") { mode = FlowNoiseMode::legacy; return true; }
+    if (text == "state" || text == "state-driven") { mode = FlowNoiseMode::stateDriven; return true; }
+    return false;
+}
+bool parseExhaustSource(std::string_view text, ExhaustSource& source) {
+    if (text == "runner") { source = ExhaustSource::runner; return true; }
+    if (text == "tailpipe") { source = ExhaustSource::tailpipe; return true; }
+    if (text == "outlet-radiation" || text == "outlet" || text == "radiation") {
+        source = ExhaustSource::outletRadiation; return true;
+    }
+    return false;
+}
+bool parseExhaustIrMode(std::string_view text, ExhaustIrMode& mode) {
+    if (text == "procedural" || text == "modal") { mode = ExhaustIrMode::procedural; return true; }
+    if (text == "dry" || text == "none" || text == "bypass") { mode = ExhaustIrMode::dry; return true; }
+    return false;
+}
+std::string_view audioModeName(MasteringMode mode) {
+    switch (mode) {
+        case MasteringMode::legacy: return "legacy";
+        case MasteringMode::fixedGain: return "fixed";
+        case MasteringMode::raw: return "raw";
+    }
+    return "legacy";
+}
+std::string_view audioModeName(StartupGateMode mode) {
+    return mode == StartupGateMode::legacy ? "legacy" : "state";
+}
+std::string_view audioModeName(PropagationMode mode) {
+    return mode == PropagationMode::legacy ? "legacy" : "path";
+}
+std::string_view audioModeName(FlowNoiseMode mode) {
+    return mode == FlowNoiseMode::legacy ? "legacy" : "state";
+}
+std::string_view audioModeName(ExhaustSource source) {
+    switch (source) {
+        case ExhaustSource::runner: return "runner";
+        case ExhaustSource::tailpipe: return "tailpipe";
+        case ExhaustSource::outletRadiation: return "outlet-radiation";
+    }
+    return "runner";
+}
+std::string_view audioModeName(ExhaustIrMode mode) {
+    return mode == ExhaustIrMode::procedural ? "procedural" : "dry";
+}
+std::string_view audioModeName(StartupGateState state) {
+    switch (state) {
+        case StartupGateState::off: return "off";
+        case StartupGateState::cranking: return "cranking";
+        case StartupGateState::running: return "running";
+        case StartupGateState::stopped: return "stopped";
+    }
+    return "off";
+}
+
+double radiationDirectivity(double cosTheta, double mach) {
+    const double cosAngle = std::clamp(cosTheta, -1.0, 1.0);
+    const double m = std::clamp(mach, 0.0, 0.8);
+    const double aperture = 0.5 * (1.0 + cosAngle);
+    const double convective = 1.0 - m * cosAngle;
+    return aperture / (convective * convective);
+}
+
 Acoustics::Acoustics(int sampleRate, double listenerDistance, double listenerOffset, bool twinIntake,
-                     bool inlineEvenFire, bool boxerSix)
-    : sampleRate_(sampleRate), oversampleRate_(2 * sampleRate), twinIntake_(twinIntake) {
+                     bool inlineEvenFire, bool boxerSix, const AudioOptions& options) {
+    initialize(sampleRate, listenerDistance, listenerOffset, twinIntake, inlineEvenFire, boxerSix,
+               options, nullptr);
+}
+
+Acoustics::Acoustics(const EngineConfig& config, int sampleRate, double listenerDistance,
+                     double listenerOffset, const AudioOptions& options) {
+    const auto topology = acousticTopology(config);
+    initialize(sampleRate, listenerDistance, listenerOffset, topology.twinIntake,
+               topology.inlineEvenFire, topology.boxerSix, options, &topology);
+}
+
+void Acoustics::initialize(int sampleRate, double listenerDistance, double listenerOffset, bool twinIntake,
+                           bool inlineEvenFire, bool boxerSix, const AudioOptions& options,
+                           const AcousticTopology* topology) {
+    sampleRate_ = sampleRate;
+    oversampleRate_ = 2 * sampleRate;
+    twinIntake_ = twinIntake;
+    listenerDistance_ = listenerDistance;
+    listenerOffset_ = listenerOffset;
+    inlineEvenFire_ = inlineEvenFire;
+    boxerSix_ = boxerSix;
+    if (topology) {
+        configTopology_ = *topology;
+        configTopologyValid_ = true;
+    }
     if (sampleRate != 48000 && sampleRate != 96000) throw std::invalid_argument("audio supports 48 or 96 kHz");
     if (!(listenerDistance > 0.3 && listenerDistance < 5.2 && std::abs(listenerOffset) < 2))
         throw std::invalid_argument("listener outside supported position");
-    if (inlineEvenFire || boxerSix) {
-        // A V8-style asymmetric bank delay/gain turns interleaved six-cylinder
-        // exhaust pulses into a 3-cylinder half-order warble. Keep both groups
-        // equal and close together so they merge into a smooth 3rd-order tone.
+    validateAudioOptions(options);
+    options_ = options;
+    legacyChain_ = options_.mastering == MasteringMode::legacy
+        && options_.startupGate == StartupGateMode::legacy
+        && options_.propagation == PropagationMode::legacy
+        && options_.flowNoise == FlowNoiseMode::legacy
+        && options_.exhaustSource == ExhaustSource::runner
+        && options_.exhaustIr == ExhaustIrMode::procedural
+        && options_.notchHalfOrder && options_.notchFirstOrder
+        && !options_.exhaustDirectivity;
+    exhaustSource_ = options_.exhaustSource;
+    if (topology) {
+        topology_ = *topology;
+    } else {
+        topology_ = {};
+        topology_.twinIntake = twinIntake;
+        topology_.inlineEvenFire = inlineEvenFire;
+        topology_.boxerSix = boxerSix;
+        topology_.activeBanks = 2;
+        topology_.bankActive = {true, true};
+        if (inlineEvenFire || boxerSix) {
+            // A V8-style asymmetric bank delay/gain turns interleaved six-cylinder
+            // exhaust pulses into a 3-cylinder half-order warble. Keep both groups
+            // equal and close together so they merge into a smooth 3rd-order tone.
+            topology_.bankDelaySeconds = {0.0, 0.0};
+            topology_.bankGain = {1.0, 1.0};
+        } else {
+            topology_.bankDelaySeconds = {0.0, 0.00045};
+            topology_.bankGain = {1.0, 0.86};
+        }
+        topology_.sourceX = boxerSix
+            ? std::array{-0.28, 0.28, twinIntake ? -0.29 : 0.0, 0.29, 0.0}
+            : inlineEvenFire
+            ? std::array{-0.22, 0.22, twinIntake ? -0.29 : 0.0, 0.29, 0.0}
+            : std::array{-0.42, 0.42, twinIntake ? -0.29 : 0.0, 0.29, 0.0};
+    }
+    const bool pathResolved = options_.propagation == PropagationMode::pathResolved;
+    if (pathResolved) {
+        bankDelaySeconds_ = topology_.bankDelaySeconds;
+        bankGain_ = topology_.bankGain;
+        for (int bank = 0; bank < 2; ++bank)
+            if (!topology_.bankActive[bank]) bankGain_[bank] = 0.0;
+    } else if (inlineEvenFire || boxerSix) {
         bankDelaySeconds_ = {0.0, 0.0};
         bankGain_ = {1.0, 1.0};
+    } else {
+        bankDelaySeconds_ = {0.0, 0.00045};
+        bankGain_ = {1.0, 0.86};
     }
-    const std::array sourceX = boxerSix
+    const std::array sourceX = pathResolved
+        ? topology_.sourceX
+        : boxerSix
         ? std::array{-0.28, 0.28, twinIntake ? -0.29 : 0.0, 0.29, 0.0}
         : inlineEvenFire
         ? std::array{-0.22, 0.22, twinIntake ? -0.29 : 0.0, 0.29, 0.0}
         : std::array{-0.42, 0.42, twinIntake ? -0.29 : 0.0, 0.29, 0.0};
-    const std::array sourceHeight{0.29, 0.29, 0.63, 0.63, 0.44};
+    const std::array sourceHeight = topology_.sourceHeight;
+    const double propagationSpeed = pathResolved ? ambientSoundSpeed() : soundSpeed;
     for (int ear = 0; ear < 2; ++ear) {
         const double earX = listenerOffset + (ear == 0 ? -0.0875 : 0.0875);
         for (int source = 0; source < 5; ++source) {
             const double distance = std::hypot(listenerDistance, earX - sourceX[source]);
             const double d = std::hypot(distance, 1.18 - sourceHeight[source]);
             const double reflected = std::hypot(distance, 1.18 + sourceHeight[source]);
-            direct_[ear][source] = {d / soundSpeed * oversampleRate_, airDensity / (4 * pi * d)};
-            ground_[ear][source] = {reflected / soundSpeed * oversampleRate_, 0.23 * airDensity / (4 * pi * reflected)};
+            direct_[ear][source] = {d / propagationSpeed * oversampleRate_, airDensity / (4 * pi * d)};
+            ground_[ear][source] = {reflected / propagationSpeed * oversampleRate_, 0.23 * airDensity / (4 * pi * reflected)};
         }
     }
     for (int ear = 0; ear < 2; ++ear) {
@@ -328,6 +537,16 @@ Acoustics::Acoustics(int sampleRate, double listenerDistance, double listenerOff
             };
             exhaustDirect_[ear][bank] = convert(direct_[ear][bank]);
             exhaustGround_[ear][bank] = convert(ground_[ear][bank]);
+            if (pathResolved && !topology_.bankActive[bank]) {
+                exhaustDirect_[ear][bank] = {1.0, 0.0};
+                exhaustGround_[ear][bank] = {1.0, 0.0};
+            }
+            const double earX = listenerOffset + (ear == 0 ? -0.0875 : 0.0875);
+            const double dx = listenerDistance;
+            const double dy = earX - sourceX[bank];
+            const double dz = 1.18 - sourceHeight[bank];
+            exhaustCosTheta_[ear][bank] = dx / std::sqrt(dx * dx + dy * dy + dz * dz);
+            exhaustDirectivity_[ear][bank] = 1.0;
         }
     }
     const std::array frequencies{410.0, 870.0, 1470.0, 2410.0, 3850.0};
@@ -338,9 +557,20 @@ Acoustics::Acoustics(int sampleRate, double listenerDistance, double listenerOff
         const double radius = std::exp(-pi * frequency / (quality[i] * oversampleRate_));
         modes_[i] = {0, 0, 2 * radius * std::cos(pi2 * frequency / oversampleRate_),
                      radius * radius, weights[i] * (1 - radius)};
+        // The direct-form structural resonator peak gain scales as
+        // 1/sin(2*pi*f/oversampleRate); normalize non-legacy chains so the
+        // mechanical layer has the same physical gain at 48 and 96 kHz.
+        modeScale_[i] = legacyChain_ ? 1.0
+            : std::sin(pi2 * frequency / oversampleRate_)
+            / std::sin(pi2 * frequency / 96000.0);
     }
+    seatDecayFactor_ = legacyChain_ ? 0.32
+        : std::exp(std::log(0.32) * 96000.0 / oversampleRate_);
     double sum = 0;
-    constexpr double cutoff = 0.205;
+    // Candidate chains keep a fixed physical decimator bandwidth (19.68 kHz at
+    // 48 and 96 kHz) so the 96 kHz render is not wider-band than the 48 kHz
+    // render. The legacy chain preserves its 0.205 * oversample-rate cutoff.
+    const double cutoff = legacyChain_ ? 0.205 : (0.205 * 96000.0) / oversampleRate_;
     for (int i = 0; i < firLength; ++i) {
         const double center = i - (firLength - 1) / 2.0;
         const double taper = 0.42 - 0.5 * std::cos(pi2 * i / (firLength - 1))
@@ -350,7 +580,8 @@ Acoustics::Acoustics(int sampleRate, double listenerDistance, double listenerOff
     }
     for (auto& tap : taps_) tap /= sum;
     for (int ear = 0; ear < 2; ++ear) {
-        outputLowpass_[ear].setCutoff(0.45 * sampleRate_, sampleRate_);
+        const double outputCutoff = legacyChain_ ? 0.45 * sampleRate_ : 18000.0;
+        outputLowpass_[ear].setCutoff(outputCutoff, sampleRate_);
         for (auto& notch : exhaustNotch_[ear]) notch.setBandwidth(2.0, sampleRate_);
     }
     exhaust_[0].seed = 0x1f123bb5u;
@@ -361,6 +592,67 @@ Acoustics::Acoustics(int sampleRate, double listenerDistance, double listenerOff
         channel.airNoiseFilter.setCutoff(airNoiseCutoff, sampleRate_);
     }
     buildProceduralImpulseResponse();
+}
+
+void Acoustics::configure(const AudioOptions& options) {
+    if (tick_ != 0 || previousTime_ != 0.0)
+        throw std::logic_error("audio options must be configured before the first update");
+    validateAudioOptions(options);
+    initialize(sampleRate_, listenerDistance_, listenerOffset_, twinIntake_, inlineEvenFire_, boxerSix_,
+               options, configTopologyValid_ ? &configTopology_ : nullptr);
+}
+
+AudioDiagnostics Acoustics::diagnostics() const {
+    AudioDiagnostics result;
+    result.rawExhaustPeak = diagRawPeak_;
+    result.masteredExhaustPeak = diagMasteredPeak_;
+    result.outputPeak = diagOutputPeak_;
+    if (diagFrames_ > 0) {
+        result.rawExhaustRms = std::sqrt(diagRawSquares_ / diagFrames_);
+        result.masteredExhaustRms = std::sqrt(diagMasteredSquares_ / diagFrames_);
+        result.outputRms = std::sqrt(diagOutputSquares_ / diagFrames_);
+    }
+    result.appliedGain = options_.mastering == MasteringMode::legacy
+        ? exhaustLevelGain_ : options_.exhaustStaticGain;
+    result.minAppliedGain = diagMinGain_ > 0.0 ? diagMinGain_ : result.appliedGain;
+    result.maxAppliedGain = diagMaxGain_ > 0.0 ? diagMaxGain_ : result.appliedGain;
+    result.gateGain = options_.startupGate == StartupGateMode::legacy ? runGate_ : candidateGate_;
+    result.gateState = gateState_;
+    result.activeBanks = topology_.activeBanks;
+    result.bankActive = topology_.bankActive;
+    result.travelTimeSeconds = travelTimeSeconds_;
+    result.layerGain = gain_;
+    result.outputFrames = diagFrames_;
+    result.finite = diagFinite_;
+    return result;
+}
+
+void Acoustics::resetDiagnostics() {
+    diagRawPeak_ = diagMasteredPeak_ = diagOutputPeak_ = 0.0;
+    diagRawSquares_ = diagMasteredSquares_ = diagOutputSquares_ = 0.0;
+    diagMinGain_ = diagMaxGain_ = 0.0;
+    diagFrames_ = 0;
+    diagFinite_ = true;
+}
+
+void Acoustics::resetStartupGate() {
+    runGate_ = 0.0;
+    runHold_ = 0.0;
+    runLatched_ = false;
+    firstUpdate_ = true;
+    gateState_ = StartupGateState::off;
+    gateTarget_ = 0.0;
+    candidateGate_ = 0.0;
+}
+
+std::unique_ptr<Acoustics> makeAcoustics(const EngineConfig& config, const AcousticsSetup& setup) {
+    validateAudioOptions(setup.options);
+    if (!setup.impulseResponse.empty() && setup.options.exhaustIr == ExhaustIrMode::dry)
+        throw std::invalid_argument("cannot combine an external impulse response with dry exhaust filtering");
+    auto acoustics = std::make_unique<Acoustics>(config, setup.rate, setup.listenerDistance,
+                                                 setup.listenerOffset, setup.options);
+    if (!setup.impulseResponse.empty()) acoustics->loadImpulseResponse(setup.impulseResponse);
+    return acoustics;
 }
 
 void Acoustics::applyImpulseResponse(std::vector<float> impulse) {
@@ -460,27 +752,68 @@ double Acoustics::Mode::update(double forcing) {
     return current;
 }
 
-AudioFrame Acoustics::sample(const std::array<double, 5>& values, const std::array<double, 4>& speed, AudioMix layers) {
-    const std::array target{layers.exhaust ? 1.0 : 0.0, layers.intake ? 1.0 : 0.0,
-                            layers.mechanical ? 1.0 : 0.0, layers.turbulence ? 1.0 : 0.0};
+double Acoustics::gridNoise(int slot, std::uint32_t seed, double time) {
+    // Rate-independent deterministic noise on a fixed 48 kHz grid, linearly
+    // interpolated to the local processing rate. This makes 48 and 96 kHz
+    // candidate renders share the same underlying stochastic waveform.
+    const double position = time * 48000.0;
+    const std::uint64_t index = static_cast<std::uint64_t>(std::floor(std::max(0.0, position)));
+    const double fraction = std::max(0.0, position) - static_cast<double>(index);
+    const auto hash = [&](std::uint64_t value) {
+        std::uint64_t x = value + (static_cast<std::uint64_t>(seed) << 32) + 0x9e3779b97f4a7c15ull;
+        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27; x *= 0x94d049bb133111ebull;
+        x ^= x >> 31;
+        return static_cast<double>(static_cast<std::uint32_t>(x >> 32)) / 2147483648.0 - 1.0;
+    };
+    if (!gridNoiseInit_[static_cast<std::size_t>(slot)] || index != gridNoiseIndex_[static_cast<std::size_t>(slot)]) {
+        if (gridNoiseInit_[static_cast<std::size_t>(slot)]
+            && index == gridNoiseIndex_[static_cast<std::size_t>(slot)] + 1) {
+            gridNoisePrev_[static_cast<std::size_t>(slot)] = gridNoiseNext_[static_cast<std::size_t>(slot)];
+        } else {
+            gridNoisePrev_[static_cast<std::size_t>(slot)] = hash(index);
+        }
+        gridNoiseNext_[static_cast<std::size_t>(slot)] = hash(index + 1);
+        gridNoiseIndex_[static_cast<std::size_t>(slot)] = index;
+        gridNoiseInit_[static_cast<std::size_t>(slot)] = true;
+    }
+    const auto s = static_cast<std::size_t>(slot);
+    return (1.0 - fraction) * gridNoisePrev_[s] + fraction * gridNoiseNext_[s];
+}
+
+AudioFrame Acoustics::sample(const std::array<double, 5>& values, const std::array<double, 4>& speed, AudioMix layers,
+                             double time) {
+    const bool stateNoise = options_.flowNoise == FlowNoiseMode::stateDriven;
+    const std::array target{
+        layers.exhaust ? 1.0 : 0.0,
+        (layers.intake ? 1.0 : 0.0) * mixScale_[1],
+        (layers.mechanical ? 1.0 : 0.0) * mixScale_[2],
+        (layers.turbulence ? 1.0 : 0.0) * mixScale_[3]};
     for (int i = 0; i < 4; ++i) gain_[i] += (target[i] - gain_[i]) * (75.0 / oversampleRate_);
     const int intakeSources = twinIntake_ ? 2 : 1;
     for (int s = 0; s < intakeSources; ++s) {
         const int i = 2 + s;
-        noiseSeed_ ^= noiseSeed_ << 13;
-        noiseSeed_ ^= noiseSeed_ >> 17;
-        noiseSeed_ ^= noiseSeed_ << 5;
-        const double excitation = static_cast<double>(noiseSeed_) / 2147483648.0 - 1.0;
+        double excitation = 0.0;
+        if (stateNoise) {
+            static constexpr std::array<std::uint32_t, 2> seeds{0xc2b2ae35u, 0x27d4eb2fu};
+            excitation = gridNoise(i, seeds[static_cast<std::size_t>(s)], time);
+        } else {
+            noiseSeed_ ^= noiseSeed_ << 13;
+            noiseSeed_ ^= noiseSeed_ >> 17;
+            noiseSeed_ ^= noiseSeed_ << 5;
+            excitation = static_cast<double>(noiseSeed_) / 2147483648.0 - 1.0;
+        }
         const double velocity = std::abs(speed[i]);
         const double cutoff = std::min(5500.0, 120 + 21 * velocity);
         const double weight = (pi2 * cutoff) / (oversampleRate_ + pi2 * cutoff);
         turbulence_[i] += (excitation - turbulence_[i]) * weight;
-        const double strength = 0.0025 * velocity * velocity;
+        const double strength = (stateNoise ? options_.intakeNoiseGain : 0.0025) * velocity * velocity;
         delays_[i][writeDelay_] = static_cast<float>(values[i] * gain_[1] + gain_[3] * strength * turbulence_[i]);
     }
     double structural = 0;
-    for (auto& mode : modes_) structural += mode.update(values[4] + seatImpulse_);
-    seatImpulse_ *= 0.32;
+    for (std::size_t i = 0; i < modes_.size(); ++i)
+        structural += modes_[i].update(values[4] + seatImpulse_) * modeScale_[i];
+    seatImpulse_ *= seatDecayFactor_;
     delays_[4][writeDelay_] = static_cast<float>(structural * gain_[2]);
     auto arrival = [&](int source, Path path) {
         const auto index = static_cast<int>(path.delay);
@@ -506,6 +839,102 @@ AudioFrame Acoustics::sample(const std::array<double, 5>& values, const std::arr
     return stereo;
 }
 
+void Acoustics::updateStartupGate(const EngineState& state, double dt, double rpmNow) {
+    const bool flags = state.engineFlagsValid;
+    const bool ignitionOff = flags && !state.ignitionOn;
+    const bool starter = flags && state.starterActive;
+    const bool runningSignal = flags ? state.running : (rpmNow > gateCatchRpm);
+    const bool starting = starter || (!flags && rpmNow > 0.0 && rpmNow <= gateCatchRpm);
+    if (firstUpdate_) {
+        firstUpdate_ = false;
+        runHold_ = 0.0;
+        runLatched_ = false;
+        if (ignitionOff && rpmNow < 30.0) {
+            gateState_ = StartupGateState::off;
+            candidateGate_ = gateTarget_ = 0.0;
+        } else if (starting) {
+            gateState_ = StartupGateState::cranking;
+            candidateGate_ = gateTarget_ = 0.0;
+        } else if (rpmNow > gateCatchRpm && runningSignal) {
+            gateState_ = StartupGateState::running;
+            candidateGate_ = gateTarget_ = 1.0;
+            runLatched_ = true;
+        } else {
+            gateState_ = StartupGateState::off;
+            candidateGate_ = gateTarget_ = 0.0;
+        }
+        return;
+    }
+    if (ignitionOff) {
+        if (gateState_ != StartupGateState::off) gateState_ = StartupGateState::stopped;
+        gateTarget_ = 0.0;
+        runHold_ = 0.0;
+        runLatched_ = false;
+        if (gateState_ == StartupGateState::stopped && candidateGate_ <= 1e-6)
+            gateState_ = StartupGateState::off;
+    } else if (gateState_ == StartupGateState::off) {
+        if (starting) {
+            gateState_ = StartupGateState::cranking;
+            gateTarget_ = 0.0;
+        } else if (rpmNow > gateCatchRpm && runningSignal) {
+            runHold_ += dt;
+            if (runHold_ >= gateRunHoldSeconds) {
+                gateState_ = StartupGateState::running;
+                runLatched_ = true;
+                gateTarget_ = 1.0;
+            }
+        } else {
+            runHold_ = 0.0;
+            gateTarget_ = 0.0;
+        }
+    } else if (gateState_ == StartupGateState::cranking) {
+        if (starting) {
+            gateTarget_ = 0.0;
+            runHold_ = 0.0;
+        } else if (rpmNow > gateCatchRpm && runningSignal) {
+            runHold_ += dt;
+            if (runHold_ >= gateRunHoldSeconds) {
+                gateState_ = StartupGateState::running;
+                runLatched_ = true;
+                gateTarget_ = 1.0;
+            }
+        } else if (rpmNow < gateStopRpm) {
+            gateState_ = StartupGateState::stopped;
+            gateTarget_ = 0.0;
+            runHold_ = 0.0;
+        } else {
+            gateTarget_ = 0.0;
+        }
+    } else if (gateState_ == StartupGateState::running) {
+        if (rpmNow < gateStopRpm || !runningSignal || starter) {
+            gateState_ = StartupGateState::stopped;
+            gateTarget_ = 0.0;
+            runLatched_ = false;
+        } else {
+            gateTarget_ = 1.0;
+        }
+    } else { // stopped
+        if (starting) {
+            gateState_ = StartupGateState::cranking;
+            gateTarget_ = 0.0;
+            runHold_ = 0.0;
+        } else if (rpmNow > gateCatchRpm && runningSignal && !ignitionOff) {
+            runHold_ += dt;
+            if (runHold_ >= gateRunHoldSeconds) {
+                gateState_ = StartupGateState::running;
+                runLatched_ = true;
+                gateTarget_ = 1.0;
+            }
+        } else {
+            gateTarget_ = 0.0;
+        }
+        if (gateState_ == StartupGateState::stopped && candidateGate_ <= 1e-6
+            && (ignitionOff || rpmNow < gateStopRpm)) {
+            gateState_ = StartupGateState::off;
+        }
+    }
+}
+
 AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
     const double dt = state.time - previousTime_;
     if (!(dt > 0 && dt < 1.01 / 30000))
@@ -513,6 +942,11 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
     double angleDelta = state.angle - previousAngle_;
     if (angleDelta < -0.5 * cycle) angleDelta += cycle;
     if (angleDelta > 0.5 * cycle) angleDelta -= cycle;
+    const bool legacyMastering = options_.mastering == MasteringMode::legacy;
+    const bool rawMastering = options_.mastering == MasteringMode::raw;
+    const bool stateNoise = options_.flowNoise == FlowNoiseMode::stateDriven;
+    const bool pathResolved = options_.propagation == PropagationMode::pathResolved;
+    const bool stateGate = options_.startupGate == StartupGateMode::stateMachine;
     const std::array flows{0.0, 0.0,
                            twinIntake_ ? state.inletFlow[0] : state.intakeFlow,
                            twinIntake_ ? state.inletFlow[1] : 0.0};
@@ -540,22 +974,57 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
     // running exhaust in smoothly. If the first state is already running
     // (steady-state tests or warm sessions), open immediately.
     const double rpmNow = std::abs(state.rpm());
-    if (firstUpdate_) {
-        firstUpdate_ = false;
-        if (rpmNow > 750.0) {
-            runLatched_ = true;
-            runGate_ = 1.0;
+    if (!stateGate) {
+        if (firstUpdate_) {
+            firstUpdate_ = false;
+            if (rpmNow > 750.0) {
+                runLatched_ = true;
+                runGate_ = 1.0;
+            }
         }
-    }
-    if (!runLatched_) {
-        if (rpmNow > 750.0) {
-            runHold_ += dt;
-            if (runHold_ >= 0.18) runLatched_ = true;
-        } else {
-            runHold_ = 0.0;
+        if (!runLatched_) {
+            if (rpmNow > 750.0) {
+                runHold_ += dt;
+                if (runHold_ >= 0.18) runLatched_ = true;
+            } else {
+                runHold_ = 0.0;
+            }
         }
+        if (runLatched_) runGate_ = std::min(1.0, runGate_ + dt / 0.28);
+    } else {
+        updateStartupGate(state, dt, rpmNow);
     }
-    if (runLatched_) runGate_ = std::min(1.0, runGate_ + dt / 0.28);
+
+    // State-driven load mix: intake/mechanical layers follow pedal/throttle
+    // demand in the candidate; turbulence/exhaust are flow-driven already.
+    if (stateNoise && options_.loadDependentMix) {
+        const double load = std::clamp(std::max(state.pedal, state.throttle), 0.0, 1.0);
+        mixScale_ = {1.0, 0.35 + 0.65 * load, 0.75 + 0.25 * load, 1.0};
+    } else {
+        mixScale_ = {1.0, 1.0, 1.0, 1.0};
+    }
+
+    // State quantities used by temperature/path propagation, outlet radiation,
+    // flow noise and directivity. All are read-only views of the CFD state.
+    const double exhaustTemperature = state.exhaustTemperature > 1.0 ? state.exhaustTemperature : roomTemperature;
+    const double hotSoundSpeed = exhaustSoundSpeed(exhaustTemperature);
+    double pressureRatio = state.exhaustPressure > 1.0 ? state.exhaustPressure / atmosphere : 1.0;
+    pressureRatio = std::clamp(pressureRatio, 0.2, 5.0);
+    const double temperatureRatio = std::clamp(roomTemperature / exhaustTemperature, 0.2, 5.0);
+    const double outletDensityRatio = pressureRatio * temperatureRatio;
+    const double outletRadius = state.exhaustOutletRadius > 1e-4 ? state.exhaustOutletRadius : 0.031;
+    for (int bank = 0; bank < 2; ++bank) {
+        bankDensityRatio_[bank] = outletDensityRatio;
+        const double velocity = std::isfinite(state.exhaustVelocity[bank])
+            ? std::abs(state.exhaustVelocity[bank]) : 0.0;
+        bankMach_[bank] = std::clamp(velocity / hotSoundSpeed, 0.0, 0.8);
+        const double ratio = velocity / jetVelocityReference;
+        const double ratio2 = ratio * ratio;
+        bankJetAmplitude_[bank] = options_.exhaustJetNoiseGain * outletDensityRatio
+                                * ratio2 * ratio2;
+        const double cutoff = std::clamp(jetStrouhal * velocity / (2.0 * outletRadius), 80.0, 6000.0);
+        bankJetWeight_[bank] = (pi2 * cutoff) / (sampleRate_ + pi2 * cutoff);
+    }
 
     const int cylinderCount = std::clamp(state.cylinderCount, 1, EngineState::maxAcousticCylinders);
     const double runnerLength = state.exhaustRunnerLength > 0 ? state.exhaustRunnerLength : runnerReference;
@@ -571,20 +1040,37 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
             sum[bank] += state.exhaustRunnerPressure[i] + 0.1 * state.exhaustRunnerDynamic[i];
         }
         for (int bank = 0; bank < 2; ++bank) bankRaw_[bank] = scale * sum[bank];
-    } else {
+    } else if (exhaustSource_ == ExhaustSource::tailpipe) {
         for (int bank = 0; bank < 2; ++bank) {
             const double derivative = (state.exhaustFlow[bank] - previousBankFlow_[bank]) / dt;
             const double k = pi2 * 6800.0 * dt;
             tailpipeRadiation_[bank] += (derivative - tailpipeRadiation_[bank]) * (k / (1 + k));
             bankRaw_[bank] = 0.02 * tailpipeRadiation_[bank];
         }
+    } else { // outletRadiation: monopole strength rho_exit/rho_air * dQ/dt
+        const bool firstState = previousTime_ == 0.0;
+        for (int bank = 0; bank < 2; ++bank) {
+            const double derivative = firstState ? 0.0
+                : (state.exhaustFlow[bank] - previousBankFlow_[bank]) / dt;
+            bankRaw_[bank] = options_.outletRadiationGain * bankDensityRatio_[bank] * derivative;
+        }
     }
     for (int bank = 0; bank < 2; ++bank) {
-        const double physicalDelay = exhaustSource_ == ExhaustSource::runner
-            ? (runnerLength + tailLength) / soundSpeed : 0.0;
+        double physicalDelay = 0.0;
+        if (exhaustSource_ == ExhaustSource::runner) {
+            physicalDelay = pathResolved
+                ? (runnerLength + tailLength) / hotSoundSpeed
+                : (runnerLength + tailLength) / soundSpeed;
+        }
         exhaustDelaySamples_[bank] = std::max(1.0, physicalDelay * sampleRate_
                                               + bankDelaySeconds_[bank] * sampleRate_);
+        travelTimeSeconds_[bank] = (pathResolved && !topology_.bankActive[bank])
+            ? 0.0 : physicalDelay + bankDelaySeconds_[bank];
     }
+    for (int ear = 0; ear < 2; ++ear)
+        for (int bank = 0; bank < 2; ++bank)
+            exhaustDirectivity_[ear][bank] = options_.exhaustDirectivity
+                ? radiationDirectivity(exhaustCosTheta_[ear][bank], bankMach_[bank]) : 1.0;
 
     AudioFrames result;
     while ((tick_ + 1) / static_cast<double>(oversampleRate_) <= state.time) {
@@ -600,7 +1086,8 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
         input[0] = input[1] = 0;
         velocities[0] = velocities[1] = 0;
         input[4] = std::lerp(previousSignal_[4], signals[4], t);
-        fir_[writeFir_] = sample(input, velocities, layers);
+        const double tickTime = static_cast<double>(tick_) / oversampleRate_;
+        fir_[writeFir_] = sample(input, velocities, layers, tickTime);
         for (int bank = 0; bank < 2; ++bank)
             exhaust_[bank].fir[writeFir_] = static_cast<float>(std::lerp(previousBankRaw_[bank], bankRaw_[bank], t));
         if (tick_ % 2 == 0) {
@@ -629,35 +1116,52 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
                 channel.staticDelay[channel.staticWrite] = static_cast<float>(smoothed);
                 const double delayed = readRing(channel.staticDelay, channel.staticWrite, exhaustDelaySamples_[bank]);
                 channel.staticWrite = (channel.staticWrite + 1) & (outputDelayLength - 1);
-                channel.jitterHistory[channel.jitterWrite] = static_cast<float>(delayed);
-                channel.jitterWrite = (channel.jitterWrite + 1) % 10;
-                channel.seed ^= channel.seed << 13;
-                channel.seed ^= channel.seed >> 17;
-                channel.seed ^= channel.seed << 5;
-                const double jitterUniform = static_cast<double>(channel.seed) / 4294967296.0 * (9.0 * jitterScale);
-                const double jitterRaw = channel.jitterNoiseFilter.process(jitterUniform);
-                const double jitterDelay = std::clamp(jitterRaw, 0.0, 9.0);
-                const int jitterWhole = static_cast<int>(std::floor(jitterDelay));
-                const double jitterFraction = jitterDelay - jitterWhole;
-                const auto jitterAt = [&](int offset) {
-                    int index = (channel.jitterWrite - 1 - offset) % 10;
-                    if (index < 0) index += 10;
-                    return static_cast<double>(channel.jitterHistory[static_cast<std::size_t>(index)]);
-                };
-                const double jittered = (1 - jitterFraction) * jitterAt(jitterWhole)
-                                      + jitterFraction * jitterAt(jitterWhole + 1);
-                channel.dc += (jittered - channel.dc) * dcCoefficient;
-                const double filtered = jittered - channel.dc;
-                const double derivative = (jittered - channel.previousInput) * sampleRate_;
-                channel.previousInput = jittered;
-                channel.seed ^= channel.seed << 13;
-                channel.seed ^= channel.seed >> 17;
-                channel.seed ^= channel.seed << 5;
-                const double noiseRandom = static_cast<double>(channel.seed) / 2147483648.0 - 1.0;
-                channel.airNoise = channel.airNoiseFilter.process(noiseRandom);
-                const double mixed = derivative * 0.01 + filtered * channel.airNoise * (1.0 - 0.01);
+                double mixed = 0.0;
+                if (!stateNoise) {
+                    channel.jitterHistory[channel.jitterWrite] = static_cast<float>(delayed);
+                    channel.jitterWrite = (channel.jitterWrite + 1) % 10;
+                    channel.seed ^= channel.seed << 13;
+                    channel.seed ^= channel.seed >> 17;
+                    channel.seed ^= channel.seed << 5;
+                    const double jitterUniform = static_cast<double>(channel.seed) / 4294967296.0 * (9.0 * jitterScale);
+                    const double jitterRaw = channel.jitterNoiseFilter.process(jitterUniform);
+                    const double jitterDelay = std::clamp(jitterRaw, 0.0, 9.0);
+                    const int jitterWhole = static_cast<int>(std::floor(jitterDelay));
+                    const double jitterFraction = jitterDelay - jitterWhole;
+                    const auto jitterAt = [&](int offset) {
+                        int index = (channel.jitterWrite - 1 - offset) % 10;
+                        if (index < 0) index += 10;
+                        return static_cast<double>(channel.jitterHistory[static_cast<std::size_t>(index)]);
+                    };
+                    const double jittered = (1 - jitterFraction) * jitterAt(jitterWhole)
+                                          + jitterFraction * jitterAt(jitterWhole + 1);
+                    channel.dc += (jittered - channel.dc) * dcCoefficient;
+                    const double filtered = jittered - channel.dc;
+                    const double derivative = (jittered - channel.previousInput) * sampleRate_;
+                    channel.previousInput = jittered;
+                    channel.seed ^= channel.seed << 13;
+                    channel.seed ^= channel.seed >> 17;
+                    channel.seed ^= channel.seed << 5;
+                    const double noiseRandom = static_cast<double>(channel.seed) / 2147483648.0 - 1.0;
+                    channel.airNoise = channel.airNoiseFilter.process(noiseRandom);
+                    mixed = derivative * 0.01 + filtered * channel.airNoise * (1.0 - 0.01);
+                } else {
+                    // Deterministic state-driven conditioning: fixed propagation
+                    // delay (no synthetic jitter) plus band-limited jet noise
+                    // with Lighthill U^4 pressure amplitude scaling.
+                    channel.dc += (delayed - channel.dc) * dcCoefficient;
+                    const double filtered = delayed - channel.dc;
+                    const double derivative = (delayed - channel.previousInput) * sampleRate_;
+                    channel.previousInput = delayed;
+                    static constexpr std::array<std::uint32_t, 2> seeds{0x1f123bb5u, 0x6a09e667u};
+                    const double jetRandom = gridNoise(4 + bank, seeds[static_cast<std::size_t>(bank)], tickTime);
+                    channel.jetNoise += (jetRandom - channel.jetNoise) * bankJetWeight_[bank];
+                    const double jet = bankJetAmplitude_[bank] * channel.jetNoise;
+                    mixed = derivative * 0.01 + filtered * (1.0 - 0.01) + jet;
+                }
                 const float conditioned = static_cast<float>(mixed * gain_[0]);
-                const float convolved = channel.convolver.process(conditioned);
+                const float convolved = options_.exhaustIr == ExhaustIrMode::dry
+                    ? conditioned : channel.convolver.process(conditioned);
                 channel.spatialDelay[channel.spatialWrite] = convolved;
             }
             const double carrier1 = std::cos(angle), carrier1Sin = std::sin(angle);
@@ -669,8 +1173,16 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
                     const auto& channel = exhaust_[bank];
                     const auto& directPath = exhaustDirect_[ear][bank];
                     const auto& groundPath = exhaustGround_[ear][bank];
-                    signal += directPath.gain * readRing(channel.spatialDelay, channel.spatialWrite, directPath.delay);
-                    signal += groundPath.gain * readRing(channel.spatialDelay, channel.spatialWrite, groundPath.delay);
+                    if (options_.exhaustDirectivity) {
+                        const double directivity = exhaustDirectivity_[ear][bank];
+                        signal += directivity * directPath.gain
+                                * readRing(channel.spatialDelay, channel.spatialWrite, directPath.delay);
+                        signal += directivity * groundPath.gain
+                                * readRing(channel.spatialDelay, channel.spatialWrite, groundPath.delay);
+                    } else {
+                        signal += directPath.gain * readRing(channel.spatialDelay, channel.spatialWrite, directPath.delay);
+                        signal += groundPath.gain * readRing(channel.spatialDelay, channel.spatialWrite, groundPath.delay);
+                    }
                 }
                 signal = outputLowpass_[ear].process(signal);
                 if (ear == 0) exhaustFrame.left = static_cast<float>(signal);
@@ -679,27 +1191,66 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
             for (int bank = 0; bank < 2; ++bank)
                 exhaust_[bank].spatialWrite = (exhaust_[bank].spatialWrite + 1) & (outputDelayLength - 1);
             const double peak = std::max(std::abs(exhaustFrame.left), std::abs(exhaustFrame.right));
-            exhaustLevelPeak_ = std::max(peak, exhaustLevelPeak_ * 0.999);
-            if (exhaustLevelPeak_ > 1e-12) {
-                const double rawGain = std::clamp(exhaustLevelTarget / exhaustLevelPeak_,
-                                                  exhaustMinGain, exhaustMaxGain);
-                const double attack = rawGain < exhaustLevelGain_ ? 0.35 : 0.05;
-                exhaustLevelGain_ += (rawGain - exhaustLevelGain_) * attack;
+            diagRawPeak_ = std::max(diagRawPeak_, peak);
+            diagRawSquares_ += 0.5 * (static_cast<double>(exhaustFrame.left) * exhaustFrame.left
+                                    + static_cast<double>(exhaustFrame.right) * exhaustFrame.right);
+            double appliedGain = 0.0;
+            if (legacyMastering) {
+                exhaustLevelPeak_ = std::max(peak, exhaustLevelPeak_ * 0.999);
+                if (exhaustLevelPeak_ > 1e-12) {
+                    const double rawGain = std::clamp(exhaustLevelTarget / exhaustLevelPeak_,
+                                                      exhaustMinGain, exhaustMaxGain);
+                    const double attack = rawGain < exhaustLevelGain_ ? 0.35 : 0.05;
+                    exhaustLevelGain_ += (rawGain - exhaustLevelGain_) * attack;
+                }
+                appliedGain = exhaustLevelGain_;
+            } else {
+                appliedGain = options_.exhaustStaticGain;
             }
-            std::array<double, 2> level{exhaustFrame.left * exhaustLevelGain_,
-                                        exhaustFrame.right * exhaustLevelGain_};
+            if (appliedGain > 0.0) {
+                diagMinGain_ = diagMinGain_ > 0.0 ? std::min(diagMinGain_, appliedGain) : appliedGain;
+                diagMaxGain_ = std::max(diagMaxGain_, appliedGain);
+            }
+            std::array<double, 2> level{exhaustFrame.left * appliedGain,
+                                        exhaustFrame.right * appliedGain};
+            const double masteredPeak = std::max(std::abs(level[0]), std::abs(level[1]));
+            diagMasteredPeak_ = std::max(diagMasteredPeak_, masteredPeak);
+            diagMasteredSquares_ += 0.5 * (level[0] * level[0] + level[1] * level[1]);
+            if (stateGate) {
+                const double rate = gateTarget_ > candidateGate_
+                    ? 1.0 / (gateFadeInSeconds * sampleRate_)
+                    : 1.0 / (gateFadeOutSeconds * sampleRate_);
+                const double delta = std::clamp(gateTarget_ - candidateGate_, -rate, rate);
+                candidateGate_ = std::clamp(candidateGate_ + delta, 0.0, 1.0);
+            }
             // Suppress 0.5 and 1.0 crank-order rumble after the peak leveler.
             // The carriers use the interpolated crank angle, so the baseband
             // low-pass tracks engine speed without coefficient stepping.
-            for (int ear = 0; ear < 2; ++ear) {
-                level[ear] = exhaustNotch_[ear][0].process(level[ear], carrierHalf, carrierHalfSin);
-                level[ear] = exhaustNotch_[ear][1].process(level[ear], carrier1, carrier1Sin);
-                level[ear] *= runGate_;
+            if (legacyMastering) {
+                for (int ear = 0; ear < 2; ++ear) {
+                    level[ear] = exhaustNotch_[ear][0].process(level[ear], carrierHalf, carrierHalfSin);
+                    level[ear] = exhaustNotch_[ear][1].process(level[ear], carrier1, carrier1Sin);
+                    level[ear] *= runGate_;
+                }
+            } else if (!rawMastering) {
+                for (int ear = 0; ear < 2; ++ear) {
+                    if (options_.notchHalfOrder)
+                        level[ear] = exhaustNotch_[ear][0].process(level[ear], carrierHalf, carrierHalfSin);
+                    if (options_.notchFirstOrder)
+                        level[ear] = exhaustNotch_[ear][1].process(level[ear], carrier1, carrier1Sin);
+                    level[ear] *= stateGate ? candidateGate_ : runGate_;
+                }
             }
-            result.values[result.count++] = {
+            const AudioFrame output{
                 static_cast<float>(softLimit(base.left + level[0])),
                 static_cast<float>(softLimit(base.right + level[1])),
             };
+            diagOutputPeak_ = std::max(diagOutputPeak_, std::max(std::abs(double(output.left)), std::abs(double(output.right))));
+            diagOutputSquares_ += 0.5 * (static_cast<double>(output.left) * output.left
+                                       + static_cast<double>(output.right) * output.right);
+            ++diagFrames_;
+            diagFinite_ = diagFinite_ && std::isfinite(output.left) && std::isfinite(output.right);
+            result.values[result.count++] = output;
         }
         writeFir_ = (writeFir_ + 1) % firLength;
     }

@@ -305,6 +305,8 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
     state_.cylinderCount = static_cast<int>(layout_.size());
     state_.exhaustRunnerLength = config_.exhaustRunner;
     state_.exhaustTailLength = config_.tailLength;
+    state_.engineFlagsValid = true;
+    state_.exhaustOutletRadius = 0.5 * config_.tailDiameter;
     for (std::size_t i = 0; i < layout_.size(); ++i) state_.cylinderBank[i] = layout_[i].bank;
     const double plenumVolume = config_.plenumVolume / config_.intakePlenums();
     for (int i=0; i<config_.intakePlenums(); ++i)
@@ -565,6 +567,12 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     nextState_.throttle += (commanded - state_.throttle) * (dt / (0.025 + dt));
     nextState_.limiter = rpm > config_.limitRpm || (state_.limiter && rpm > config_.limitRpm - 180);
     const auto fuelEnabled = control.ignition && !nextState_.limiter && rpm > 110;
+    nextState_.ignitionOn = control.ignition;
+    nextState_.starterActive = cranking;
+    nextState_.fuelEnabled = fuelEnabled;
+    nextState_.cylinderSpark.fill(false);
+    nextState_.cylinderFueling.fill(false);
+    nextState_.cylinderBurning.fill(false);
     if (config_.intakeCamRetard != 0 || config_.exhaustCamRetard != 0) {
         const double speed = std::clamp((rpm - config_.camRampStartRpm) /
                          (config_.camRampEndRpm - config_.camRampStartRpm), 0.0, 1.0);
@@ -744,6 +752,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
             cyl.chargeResidual = cyl.residualMass();
             cyl.burnProgress = 0;
             cyl.burnFuel = 0;
+            nextState_.cylinderSpark[static_cast<std::size_t>(i)] = true;
             if (fuelEnabled) {
                 constexpr double stoichiometric = 14.7;
                 const double amount = cyl.gas.fresh / config_.airFuelRatio;
@@ -756,6 +765,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
                 nextState_.fuelUsed += amount;
                 nextBalance_.fuel += amount;
                 nextBalance_.fuelSensible += sensible;
+                nextState_.cylinderFueling[static_cast<std::size_t>(i)] = true;
             }
         }
         if (cyl.burnFuel > 0 && cyl.burnProgress < 1) {
@@ -772,6 +782,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
             }
             cyl.burnProgress = progress;
         }
+        nextState_.cylinderBurning[static_cast<std::size_t>(i)] = cyl.burnFuel > 0 && cyl.burnProgress < 1;
         const auto thermodynamic = cyl.state();
         const double surface = 2 * config_.pistonArea() + 4 * cyl.volume / config_.bore;
         const double heat = config_.heatTransfer * surface * (config_.wallTemperature - thermodynamic.temperature(variable)) * dt;
@@ -838,6 +849,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     nextState_.omega = std::max(0.0, state_.omega
         + (nextState_.shaftTorque + starter - brake + drivelineTorque) * dt / inertia);
     nextState_.power = nextState_.shaftTorque * nextState_.omega;
+    nextState_.running = nextState_.ignitionOn && !nextState_.starterActive && nextState_.rpm() > 110.0;
     nextState_.angle = wrap(state_.angle + delta, cycle);
     nextState_.time += dt;
     if (detailedProfiling_) profile_.cylinderSeconds += elapsed(thermoStart);

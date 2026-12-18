@@ -1262,7 +1262,7 @@ struct Options {
     DriveLayout driveline{DriveLayout::allWheelDrive};
     bool drivelineExplicit{};
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
-    ExhaustSource source{ExhaustSource::runner};
+    AudioOptions audio{};
 };
 
 struct SharedInput {
@@ -1403,11 +1403,14 @@ private:
                 std::lock_guard lock(output_->mutex);
                 output_->visual = visual;
             }
-            Acoustics mixer(deviceRate, 1.65, 0, session.engine().config().intakeBranches() == 2,
-                            inlineEvenFireLayout(session.engine().config()),
-                            boxerSixLayout(session.engine().config()));
-            mixer.setExhaustSource(options_.source);
-            if (!options_.ir.empty()) mixer.loadImpulseResponse(options_.ir);
+            AcousticsSetup audioSetup;
+            audioSetup.rate = deviceRate;
+            audioSetup.listenerDistance = 1.65;
+            audioSetup.listenerOffset = 0.0;
+            audioSetup.impulseResponse = options_.ir;
+            audioSetup.options = options_.audio;
+            auto mixerPtr = makeAcoustics(session.engine().config(), audioSetup);
+            Acoustics& mixer = *mixerPtr;
             const auto begin = Clock::now();
             const double simulatedStart = session.time();
             constexpr double lead = 0.12;
@@ -5125,6 +5128,13 @@ private:
             << "\naudio_latency_ms=" << (player_ ? player_->latencyMs() : -1)
             << "\naudio_underrun_blocks=" << (player_ ? player_->underruns() : 0)
             << "\naudio_device_queue_drains=" << (player_ ? player_->queueDrains() : 0)
+            << "\naudio_mastering=" << audioModeName(options_.audio.mastering)
+            << "\naudio_source=" << audioModeName(options_.audio.exhaustSource)
+            << "\naudio_gate=" << audioModeName(options_.audio.startupGate)
+            << "\naudio_propagation=" << audioModeName(options_.audio.propagation)
+            << "\naudio_noise=" << audioModeName(options_.audio.flowNoise)
+            << "\naudio_exhaust_ir=" << audioModeName(options_.audio.exhaustIr)
+            << "\naudio_directivity=" << (options_.audio.exhaustDirectivity ? 1 : 0)
             << "\nframes=" << frameCounter_
             << "\nwindow_width=" << width_ << "\nwindow_height=" << height_
             << "\nrenderer=" << (renderer_ ? renderer_->driver() : std::string("unavailable"))
@@ -5213,10 +5223,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     int argc{};
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 1;
+    const auto narrowArg = [](const wchar_t* text) {
+        std::string result;
+        for (; text && *text; ++text) result.push_back(static_cast<char>(*text));
+        return result;
+    };
     try {
+        for (int i = 1; i < argc; ++i) {
+            if (std::wstring_view(argv[i]) == L"--audio-candidate") {
+                options.audio.mastering = MasteringMode::fixedGain;
+                options.audio.startupGate = StartupGateMode::stateMachine;
+                options.audio.propagation = PropagationMode::pathResolved;
+                options.audio.flowNoise = FlowNoiseMode::stateDriven;
+                options.audio.exhaustSource = ExhaustSource::outletRadiation;
+                options.audio.exhaustIr = ExhaustIrMode::dry;
+                options.audio.exhaustDirectivity = true;
+                options.audio.outletRadiationGain = candidateOutletRadiationGain;
+                break;
+            }
+        }
         for (int i = 1; i < argc; ++i) {
             const std::wstring option = argv[i];
             if (option == L"--autopilot") { options.autopilot = true; continue; }
+            if (option == L"--audio-candidate") { continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
             if (option == L"--dct") { options.gearbox = GearboxType::dct; options.gearboxExplicit = true; continue; }
             if (option == L"--manual") { options.gearbox = GearboxType::manual; options.gearboxExplicit = true; continue; }
@@ -5225,6 +5254,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--hide-dyno" || option == L"--no-dyno") { options.hideDyno = true; continue; }
             if (option == L"--hide-gauges" || option == L"--no-gauges") { options.hideGauges = true; continue; }
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
+            if (option == L"--directivity") { options.audio.exhaustDirectivity = true; continue; }
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
             else if (option == L"--engine") {
@@ -5292,14 +5322,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else if (cam == L"engine" || cam == L"cutaway") options.camera = 3;
                 else throw std::invalid_argument("expected chase, front, orbit or engine camera");
             } else if (option == L"--source") {
-                const std::wstring source = argv[++i];
-                if (source == L"runner") options.source = ExhaustSource::runner;
-                else if (source == L"tailpipe") options.source = ExhaustSource::tailpipe;
-                else throw std::invalid_argument("expected runner or tailpipe exhaust source");
-            } else throw std::invalid_argument("unknown command-line option");
+                if (!parseExhaustSource(narrowArg(argv[++i]), options.audio.exhaustSource))
+                    throw std::invalid_argument("expected runner, tailpipe or outlet-radiation exhaust source");
+            } else if (option == L"--mastering") {
+                if (!parseMasteringMode(narrowArg(argv[++i]), options.audio.mastering))
+                    throw std::invalid_argument("expected mastering legacy, fixed or raw");
+            } else if (option == L"--gate") {
+                if (!parseStartupGateMode(narrowArg(argv[++i]), options.audio.startupGate))
+                    throw std::invalid_argument("expected gate legacy or state");
+            } else if (option == L"--propagation") {
+                if (!parsePropagationMode(narrowArg(argv[++i]), options.audio.propagation))
+                    throw std::invalid_argument("expected propagation legacy or path");
+            } else if (option == L"--noise") {
+                if (!parseFlowNoiseMode(narrowArg(argv[++i]), options.audio.flowNoise))
+                    throw std::invalid_argument("expected noise legacy or state");
+            } else if (option == L"--exhaust-ir") {
+                if (!parseExhaustIrMode(narrowArg(argv[++i]), options.audio.exhaustIr))
+                    throw std::invalid_argument("expected exhaust-ir procedural or dry");
+            } else if (option == L"--notches") {
+                const std::wstring mode = argv[++i];
+                if (mode == L"all") options.audio.notchHalfOrder = options.audio.notchFirstOrder = true;
+                else if (mode == L"none") options.audio.notchHalfOrder = options.audio.notchFirstOrder = false;
+                else if (mode == L"half") { options.audio.notchHalfOrder = true; options.audio.notchFirstOrder = false; }
+                else if (mode == L"first") { options.audio.notchHalfOrder = false; options.audio.notchFirstOrder = true; }
+                else throw std::invalid_argument("expected notches all, none, half or first");
+            } else if (option == L"--exhaust-gain") options.audio.exhaustStaticGain = std::stod(argv[++i]);
+            else if (option == L"--outlet-gain") options.audio.outletRadiationGain = std::stod(argv[++i]);
+            else if (option == L"--jet-gain") options.audio.exhaustJetNoiseGain = std::stod(argv[++i]);
+            else if (option == L"--intake-gain") options.audio.intakeNoiseGain = std::stod(argv[++i]);
+            else throw std::invalid_argument("unknown command-line option");
         }
         if (!options.config.empty() && !options.engine.empty())
             throw std::invalid_argument("cannot combine --config and --engine");
+        validateAudioOptions(options.audio);
+        if (!options.ir.empty() && options.audio.exhaustIr == ExhaustIrMode::dry)
+            throw std::invalid_argument("cannot combine an external impulse response with dry exhaust filtering");
         LocalFree(argv);
         argv = nullptr;
         SetProcessDPIAware();
