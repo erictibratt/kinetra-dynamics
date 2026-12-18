@@ -903,7 +903,8 @@ private:
                 std::lock_guard lock(output_->mutex);
                 output_->visual = visual;
             }
-            Acoustics mixer(deviceRate, 1.65, 0, session.engine().config().intakeBranches() == 2);
+            Acoustics mixer(deviceRate, 1.65, 0, session.engine().config().intakeBranches() == 2,
+                            inlineEvenFireLayout(session.engine().config()));
             mixer.setExhaustSource(options_.source);
             if (!options_.ir.empty()) mixer.loadImpulseResponse(options_.ir);
             const auto begin = Clock::now();

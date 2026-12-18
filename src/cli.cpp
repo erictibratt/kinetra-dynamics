@@ -152,7 +152,8 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
     if (acoustics) {
-        mixer = std::make_unique<Acoustics>(rate, listener, 0, session.engine().config().intakeBranches() == 2);
+        mixer = std::make_unique<Acoustics>(rate, listener, 0, session.engine().config().intakeBranches() == 2,
+                                            inlineEvenFireLayout(session.engine().config()));
         mixer->setExhaustSource(source);
         if (!irFile.empty()) mixer->loadImpulseResponse(irFile);
     }
@@ -377,7 +378,7 @@ int run(int argc, char** argv) {
     std::unique_ptr<WavWriter> wav;
     std::ofstream trace;
     if (acoustics) {
-        mixer = std::make_unique<Acoustics>(rate,listener,0,cfg.intakeBranches()==2);
+        mixer = std::make_unique<Acoustics>(rate,listener,0,cfg.intakeBranches()==2,inlineEvenFireLayout(cfg));
         mixer->setExhaustSource(source);
         if (!irFile.empty()) mixer->loadImpulseResponse(irFile);
     }

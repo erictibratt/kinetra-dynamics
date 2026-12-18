@@ -544,11 +544,55 @@ void balance(const Engine& engine,Gas initial) {
     check(std::abs(mass)<2e-10&&std::abs(energy)<5e-5,"pipe/valve/junction mass or energy balance");
 }
 
+double inline6HalfOrderRatio(const EngineConfig& cfg, bool inlineProfile) {
+    EngineState state;
+    state.cylinderCount = 6;
+    state.omega = 6000.0 * 2.0 * pi / 60.0;
+    state.cylinderBank.fill(0);
+    const auto layout = geometry(cfg);
+    for (int i = 0; i < 6; ++i) state.cylinderBank[static_cast<std::size_t>(i)] = layout[static_cast<std::size_t>(i)].bank;
+    state.exhaustRunnerLength = cfg.exhaustRunner;
+    state.exhaustTailLength = cfg.tailLength;
+    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2, inlineProfile);
+    constexpr double dt = 1.0 / 48000.0;
+    constexpr int warmup = 2400, measure = 7680;
+    state.time = dt;
+    const double orders[] = {1.5, 3.0, 4.5, 6.0, 7.5, 9.0};
+    std::array<double, 6> re{}, im{};
+    int sample = 0;
+    for (int step = 0; step < warmup + measure; ++step) {
+        for (int i = 0; i < 6; ++i) {
+            const double local = wrap(state.angle - layout[static_cast<std::size_t>(i)].phase, cycle);
+            state.exhaustRunnerPressure[static_cast<std::size_t>(i)] = 1.0e5 * std::exp(6.0 * (std::cos(0.5 * local) - 1.0));
+        }
+        const auto frames = mixer.update(state);
+        for (int f = 0; f < frames.count; ++f) {
+            if (step >= warmup) {
+                const double value = 0.5 * (frames.values[f].left + frames.values[f].right);
+                const double t = static_cast<double>(sample) / 48000.0;
+                for (std::size_t o = 0; o < std::size(orders); ++o) {
+                    const double phase = 2.0 * pi * orders[o] * 100.0 * t;
+                    re[o] += value * std::cos(phase);
+                    im[o] += value * std::sin(phase);
+                }
+                ++sample;
+            }
+        }
+        state.time += dt;
+        state.angle = wrap(state.angle + state.omega * dt, cycle);
+    }
+    std::array<double, 6> power{};
+    for (std::size_t o = 0; o < std::size(orders); ++o) power[o] = re[o] * re[o] + im[o] * im[o];
+    const double firing = power[1] + power[3] + power[5];
+    const double half = power[0] + power[2] + power[4];
+    return half / std::max(firing, 1e-30);
+}
+
 void inline6Engine(const std::filesystem::path& file) {
     const auto cfg = loadConfig(file);
     Engine engine(cfg);
     engine.setThreadCount(2);
-    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2);
+    Acoustics mixer(48000, 1.65, 0, cfg.intakeBranches() == 2, inlineEvenFireLayout(cfg));
     const auto initial = engine.inventory();
     double peakAudio = 0.0, peakLeft = 0.0, peakRight = 0.0;
     double peakFlow0 = 0.0, peakFlow1 = 0.0;
@@ -583,6 +627,12 @@ void inline6Engine(const std::filesystem::path& file) {
           "inline-six stereo audio is present and bounded");
     check(engine.profile().firstOrder * 200 < engine.profile().steps && engine.profile().retries == 0,
           "inline-six short run has no numerical fallback");
+    const double defaultHalf = inline6HalfOrderRatio(cfg, false);
+    const double inlineHalf = inline6HalfOrderRatio(cfg, true);
+    metric("inline-six half-order ratio V8-profile", defaultHalf);
+    metric("inline-six half-order ratio inline-profile", inlineHalf);
+    check(inlineHalf < 0.05 && inlineHalf < 0.25 * defaultHalf,
+          "inline-six acoustic groups merge into the 3rd-order firing tone");
 }
 
 void thermalEngine(EngineConfig cfg,bool cuda) {

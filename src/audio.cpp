@@ -291,12 +291,22 @@ float PartitionedConvolver::process(float input) {
     return static_cast<float>(output);
 }
 
-Acoustics::Acoustics(int sampleRate, double listenerDistance, double listenerOffset, bool twinIntake)
+Acoustics::Acoustics(int sampleRate, double listenerDistance, double listenerOffset, bool twinIntake,
+                     bool inlineEvenFire)
     : sampleRate_(sampleRate), oversampleRate_(2 * sampleRate), twinIntake_(twinIntake) {
     if (sampleRate != 48000 && sampleRate != 96000) throw std::invalid_argument("audio supports 48 or 96 kHz");
     if (!(listenerDistance > 0.3 && listenerDistance < 5.2 && std::abs(listenerOffset) < 2))
         throw std::invalid_argument("listener outside supported position");
-    const std::array sourceX{-0.42, 0.42, twinIntake ? -0.29 : 0.0, 0.29, 0.0};
+    if (inlineEvenFire) {
+        // A V8-style asymmetric bank delay/gain turns interleaved inline-six
+        // exhaust pulses into a 3-cylinder half-order warble. Keep both groups
+        // equal and close together so they merge into a smooth 3rd-order hum.
+        bankDelaySeconds_ = {0.0, 0.0};
+        bankGain_ = {1.0, 1.0};
+    }
+    const std::array sourceX = inlineEvenFire
+        ? std::array{-0.22, 0.22, twinIntake ? -0.29 : 0.0, 0.29, 0.0}
+        : std::array{-0.42, 0.42, twinIntake ? -0.29 : 0.0, 0.29, 0.0};
     const std::array sourceHeight{0.29, 0.29, 0.63, 0.63, 0.44};
     for (int ear = 0; ear < 2; ++ear) {
         const double earX = listenerOffset + (ear == 0 ? -0.0875 : 0.0875);
