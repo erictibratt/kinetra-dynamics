@@ -1,6 +1,7 @@
 #include "kinetra/config.hpp"
 #include "kinetra/drive_session.hpp"
 #include "kinetra/dyno_curve.hpp"
+#include "kinetra/gauge.hpp"
 #include "kinetra/presets.hpp"
 #include "kinetra/replay.hpp"
 #include "win_audio.hpp"
@@ -845,6 +846,54 @@ void addDisc(Builder& b, float cx, float cy, float radius, Color c, int segments
     }
 }
 
+// Annular sector in HUD screen space (degrees: 0 right, 90 down, 270 up).
+void addArcBand(Builder& b, float cx, float cy, float rInner, float rOuter, float startDeg, float endDeg,
+                Color c, int segments) {
+    if (!(rOuter > rInner) || segments < 1) return;
+    const V3 n{0, 0, 1};
+    const float a0 = startDeg * 0.017453292519943295f;
+    const float a1 = endDeg * 0.017453292519943295f;
+    for (int i = 0; i < segments; ++i) {
+        const float t0 = a0 + (a1 - a0) * static_cast<float>(i) / static_cast<float>(segments);
+        const float t1 = a0 + (a1 - a0) * static_cast<float>(i + 1) / static_cast<float>(segments);
+        const float c0 = std::cos(t0), s0 = std::sin(t0);
+        const float c1 = std::cos(t1), s1 = std::sin(t1);
+        const float ix0 = cx + c0 * rInner, iy0 = cy + s0 * rInner;
+        const float ox0 = cx + c0 * rOuter, oy0 = cy + s0 * rOuter;
+        const float ix1 = cx + c1 * rInner, iy1 = cy + s1 * rInner;
+        const float ox1 = cx + c1 * rOuter, oy1 = cy + s1 * rOuter;
+        b.vertex({ix0, iy0, 0}, n, c);
+        b.vertex({ox0, oy0, 0}, n, c);
+        b.vertex({ox1, oy1, 0}, n, c);
+        b.vertex({ix0, iy0, 0}, n, c);
+        b.vertex({ox1, oy1, 0}, n, c);
+        b.vertex({ix1, iy1, 0}, n, c);
+    }
+}
+
+void addGaugeNeedle(Builder& b, float cx, float cy, float angleDeg, float tail, float length,
+                    float halfWidth, Color c) {
+    constexpr float toRad = 0.017453292519943295f;
+    const float a = angleDeg * toRad;
+    const float dx = std::cos(a), dy = std::sin(a);
+    const float nx = -dy, ny = dx;
+    const V3 n{0, 0, 1};
+    auto v = [&](float x, float y) { b.vertex({x, y, 0}, n, c); };
+    const float tipX = cx + dx * length, tipY = cy + dy * length;
+    const float tailX = cx - dx * tail, tailY = cy - dy * tail;
+    // Tapered blade from a compact hub base to the tip.
+    v(tipX, tipY);
+    v(cx + nx * halfWidth, cy + ny * halfWidth);
+    v(cx - nx * halfWidth, cy - ny * halfWidth);
+    // Short counterweight tail behind the pivot.
+    v(cx - nx * halfWidth, cy - ny * halfWidth);
+    v(cx + nx * halfWidth, cy + ny * halfWidth);
+    v(tailX + nx * halfWidth * 0.72f, tailY + ny * halfWidth * 0.72f);
+    v(cx - nx * halfWidth, cy - ny * halfWidth);
+    v(tailX + nx * halfWidth * 0.72f, tailY + ny * halfWidth * 0.72f);
+    v(tailX - nx * halfWidth * 0.72f, tailY - ny * halfWidth * 0.72f);
+}
+
 void addDiamond(Builder& b, float cx, float cy, float radius, Color c) {
     const V3 n{0, 0, 1};
     const V3 top{cx, cy - radius, 0}, right{cx + radius, cy, 0};
@@ -950,6 +999,7 @@ DynoCurveStat dynoStatsFromPoints(const std::vector<DynoCurvePoint>& points) {
 struct VisualEngineInfo {
     bool valid{};
     int count{};
+    double idleRpm{850.0}, limitRpm{8250.0};
     double stroke{}, rod{}, bankAngle{}, bore{0.0845}, finalDrive{3.73};
     DriveLayout layout{DriveLayout::allWheelDrive};
     int intakeBranches{1}, intakePlenums{1};
@@ -982,6 +1032,10 @@ constexpr float dynoButtonX = 18.0f;
 constexpr float dynoButtonY = 192.0f;
 constexpr float dynoButtonWidth = 282.0f;
 constexpr float dynoButtonHeight = 46.0f;
+constexpr float gaugeButtonX = 18.0f;
+constexpr float gaugeButtonY = 248.0f;
+constexpr float gaugeButtonWidth = 282.0f;
+constexpr float gaugeButtonHeight = 46.0f;
 
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
@@ -991,6 +1045,7 @@ struct Options {
     bool autopilot{};
     bool cuda{};
     bool hideDyno{};
+    bool hideGauges{};
     unsigned dynoThreads{}; // 0 = automatic background worker count
     GearboxType gearbox{GearboxType::dct};
     bool gearboxExplicit{};
@@ -1107,6 +1162,8 @@ private:
             visual.finalDrive=session.driveline().config().finalDrive;
             visual.layout=session.driveline().config().layout;
             const auto& engineConfig=session.engine().config();
+            visual.idleRpm=engineConfig.idleRpm;
+            visual.limitRpm=engineConfig.limitRpm;
             visual.intakeBranches=engineConfig.intakeBranches();
             visual.intakePlenums=engineConfig.intakePlenums();
             visual.intakeDiameter=engineConfig.intakeDiameter;
@@ -1406,6 +1463,7 @@ public:
     void setEngineChoiceLabel(std::string label) { engineChoiceLabel_ = std::move(label); }
     void setDynoView(const DynoView& view) { dynoView_ = view; }
     void setDynoVisible(bool visible) { dynoVisible_ = visible; }
+    void setGaugesVisible(bool visible) { gaugesVisible_ = visible; }
     void setGearboxChoice(GearboxType type) {
         gearboxType_ = type;
         gearboxChoiceLabel_ = std::string(gearboxLabel(type));
@@ -3073,12 +3131,246 @@ private:
         }
     }
 
+    void drawGaugeCluster(const FrameState& frame, Builder& b) {
+        const float width = static_cast<float>(width_);
+        const float height = static_cast<float>(height_);
+        const float sidebar = 342.0f;
+        const float sx = width - sidebar;
+        const float leftBound = 316.0f;
+        const float availW = sx - 14.0f - leftBound;
+        if (availW < 240.0f) return;
+        constexpr float virtualW = 600.0f, virtualH = 210.0f;
+        const float scale = std::min(1.25f, availW / virtualW);
+        const float panelW = virtualW * scale;
+        const float panelH = virtualH * scale;
+        const float x0 = leftBound + (availW - panelW) * 0.5f;
+        const float y0 = 10.0f;
+        if (y0 + panelH > height - 8.0f) return;
+
+        const Color panel{0.028f, 0.040f, 0.054f, 0.92f};
+        const Color edge = rgba(0.22f, 0.31f, 0.38f, 0.9f);
+        const Color white{0.91f, 0.95f, 0.98f, 1.0f};
+        const Color muted{0.58f, 0.66f, 0.73f, 1.0f};
+        const Color accent{0.34f, 0.88f, 0.80f, 1.0f};
+        const Color amber{0.97f, 0.67f, 0.36f, 1.0f};
+        const Color blue{0.43f, 0.67f, 0.96f, 1.0f};
+        const Color speedColor{0.28f, 0.84f, 1.0f, 1.0f};
+        const Color speedBright{0.68f, 0.95f, 1.0f, 1.0f};
+        const Color rpmColor{1.0f, 0.63f, 0.22f, 1.0f};
+        const Color redColor{1.0f, 0.26f, 0.20f, 1.0f};
+        const Color barBack{0.11f, 0.16f, 0.21f, 1.0f};
+        const Color stripBack = rgba(0.008f, 0.013f, 0.020f, 0.88f);
+
+        auto px = [&](float lx) { return x0 + lx * scale; };
+        auto py = [&](float ly) { return y0 + ly * scale; };
+        auto rect = [&](float lx, float ly, float lw, float lh, Color c) {
+            addRect(b, px(lx), py(ly), lw * scale, lh * scale, c);
+        };
+        auto text = [&](float lx, float ly, float size, const std::string& str, Color c, int align) {
+            const float pixelSize = size * scale;
+            const float w = textWidth(fontInfo_, str, pixelSize);
+            float x = px(lx);
+            if (align == 1) x -= w * 0.5f;
+            else if (align == 2) x -= w;
+            addText(b, fontInfo_, x, py(ly), pixelSize, str, c);
+        };
+        auto textAt = [&](float lx, float ly, float size, const std::string& str, Color c) {
+            const float pixelSize = size * scale;
+            const float w = textWidth(fontInfo_, str, pixelSize);
+            const float h = pixelSize * 11.0f;
+            addText(b, fontInfo_, px(lx) - w * 0.5f, py(ly) - h * 0.5f, pixelSize, str, c);
+        };
+        auto dialPoint = [](float lcx, float lcy, double fraction, float radius, float& ox, float& oy) {
+            const float a = static_cast<float>(gaugeSweepStartDeg
+                + std::clamp(fraction, 0.0, 1.0) * gaugeSweepDeg) * 0.017453292519943295f;
+            ox = lcx + std::cos(a) * radius;
+            oy = lcy + std::sin(a) * radius;
+        };
+        auto drawTick = [&](float lcx, float lcy, double fraction, float rInner, float rOuter,
+                            float thickness, Color c) {
+            const float a = static_cast<float>(gaugeSweepStartDeg + std::clamp(fraction, 0.0, 1.0) * gaugeSweepDeg)
+                * 0.017453292519943295f;
+            const float ca = std::cos(a), sa = std::sin(a);
+            const float cx = px(lcx), cy = py(lcy);
+            addLine(b, cx + ca * rInner * scale, cy + sa * rInner * scale,
+                    cx + ca * rOuter * scale, cy + sa * rOuter * scale, std::max(1.0f, thickness * scale), c);
+        };
+
+        // Panel housing with accent corner rules.
+        rect(0.0f, 0.0f, virtualW, virtualH, panel);
+        rect(0.0f, 0.0f, virtualW, 1.0f, edge);
+        rect(0.0f, virtualH - 1.0f, virtualW, 1.0f, rgba(0.14f, 0.20f, 0.26f, 0.85f));
+        rect(0.0f, 0.0f, 34.0f, 2.0f, withAlpha(speedColor, 0.55f));
+        rect(virtualW - 34.0f, 0.0f, 34.0f, 2.0f, withAlpha(redColor, 0.55f));
+
+        const double limitRpm = frame.visual.limitRpm > 100.0 ? frame.visual.limitRpm : 8250.0;
+        const double idleRpm = frame.visual.idleRpm > 0.0 ? frame.visual.idleRpm : 850.0;
+        const double rpm = frame.telemetry.rpm;
+        const double speedKmh = frame.telemetry.speedKmh;
+        const double fullScaleRpm = tachometerFullScaleRpm(limitRpm);
+        const bool warning = tachometerWarningActive(rpm, limitRpm);
+        const bool limiterActive = frame.engine.limiter || rpm >= limitRpm;
+        const double phase = std::fmod(std::max(0.0, frame.engine.time), 0.20);
+        const bool blinkOn = phase < 0.10;
+
+        // Integrated 26-segment shift-light strip driven by the configured limiter.
+        constexpr int ledCount = 26;
+        const float stripX = 22.0f, stripY = 9.0f, stripW = 556.0f, stripH = 9.0f, gap = 2.6f;
+        const float ledW = (stripW - gap * (ledCount - 1)) / ledCount;
+        rect(stripX - 5.0f, stripY - 3.0f, stripW + 10.0f, stripH + 6.0f, stripBack);
+        const float lit = static_cast<float>(gaugeFraction(rpm, limitRpm)) * static_cast<float>(ledCount);
+        for (int i = 0; i < ledCount; ++i) {
+            const float lx = stripX + i * (ledW + gap);
+            rect(lx, stripY, ledW, stripH, barBack);
+            if (static_cast<float>(i) + 0.5f <= lit) {
+                Color c = i < 15 ? Color{0.22f, 0.86f, 0.92f, 1.0f} : (i < 21 ? amber : redColor);
+                if (warning && i >= 15 && !blinkOn) c = withAlpha(c, 0.38f);
+                rect(lx, stripY, ledW, stripH, c);
+            }
+        }
+
+        const float speedCx = 100.0f, speedCy = 118.0f;
+        const float rpmCx = 500.0f, rpmCy = 118.0f;
+        auto drawDialBase = [&](float lcx, float lcy) {
+            const float cx = px(lcx), cy = py(lcy);
+            const float r = 84.0f * scale;
+            const float face = 78.0f * scale;
+            addDisc(b, cx, cy, r + 1.5f * scale, rgba(0.0f, 0.0f, 0.0f, 0.35f), 48);
+            addDisc(b, cx, cy, r, rgba(0.14f, 0.19f, 0.24f, 0.98f), 48);
+            addArcBand(b, cx, cy, 79.5f * scale, 83.4f * scale, 202.0f, 338.0f,
+                       rgba(0.46f, 0.57f, 0.65f, 0.34f), 22);
+            addDisc(b, cx, cy, face, rgba(0.009f, 0.015f, 0.022f, 0.98f), 48);
+            addDisc(b, cx, cy, face * 0.74f, rgba(0.024f, 0.037f, 0.050f, 0.34f), 40);
+            addArcBand(b, cx, cy, 70.8f * scale, 77.0f * scale,
+                       static_cast<float>(gaugeSweepStartDeg),
+                       static_cast<float>(gaugeSweepStartDeg + gaugeSweepDeg),
+                       rgba(0.18f, 0.26f, 0.32f, 0.70f), 46);
+        };
+        auto drawProgressArc = [&](float lcx, float lcy, double fraction, Color c, float rIn, float rOut) {
+            if (!(fraction > 0.0)) return;
+            const float clamped = static_cast<float>(std::clamp(fraction, 0.0, 1.0));
+            const float end = static_cast<float>(gaugeSweepStartDeg) + clamped * static_cast<float>(gaugeSweepDeg);
+            const int segments = std::max(2, static_cast<int>(std::ceil(clamped * 46.0f)));
+            addArcBand(b, px(lcx), py(lcy), rIn * scale, rOut * scale,
+                       static_cast<float>(gaugeSweepStartDeg), end, c, segments);
+        };
+        auto drawNeedle = [&](float lcx, float lcy, double angleDeg, Color color) {
+            const float cx = px(lcx), cy = py(lcy);
+            const float a = static_cast<float>(angleDeg);
+            addGaugeNeedle(b, cx + 0.8f * scale, cy + 1.0f * scale, a, 12.0f * scale, 60.0f * scale,
+                           3.0f * scale, rgba(0.0f, 0.0f, 0.0f, 0.48f));
+            addGaugeNeedle(b, cx, cy, a, 12.0f * scale, 60.0f * scale, 2.15f * scale, color);
+            addDisc(b, cx, cy, 7.0f * scale, rgba(0.020f, 0.030f, 0.040f, 0.98f), 20);
+            addDisc(b, cx, cy, 4.4f * scale, withAlpha(color, 0.95f), 16);
+            addDisc(b, cx, cy, 1.9f * scale, rgba(0.020f, 0.030f, 0.040f, 0.92f), 12);
+        };
+
+        // Speedometer: cyan/white motorsport dial with 0-320 km/h sweep.
+        drawDialBase(speedCx, speedCy);
+        drawProgressArc(speedCx, speedCy, speedometerFraction(speedKmh), speedColor, 71.6f, 76.2f);
+        for (int kmh = 0; kmh <= 320; kmh += 20) {
+            const double fraction = static_cast<double>(kmh) / speedometerFullScaleKmh;
+            if (kmh % 40 == 0)
+                drawTick(speedCx, speedCy, fraction, 58.5f, 68.5f, 1.9f, rgba(0.72f, 0.94f, 1.0f, 0.95f));
+            else
+                drawTick(speedCx, speedCy, fraction, 63.5f, 68.5f, 1.15f, rgba(0.46f, 0.62f, 0.72f, 0.62f));
+        }
+        for (int kmh = 0; kmh <= 320; kmh += 80) {
+            float lx, ly;
+            dialPoint(speedCx, speedCy, kmh / speedometerFullScaleKmh, 48.5f, lx, ly);
+            textAt(lx, ly, 1.02f, std::to_string(kmh), rgba(0.82f, 0.93f, 0.98f, 0.95f));
+        }
+        text(speedCx, 43.0f, 0.82f, "SPEED", rgba(0.55f, 0.75f, 0.84f, 0.9f), 1);
+        text(speedCx, speedCy + 23.0f, 2.25f, fixed(speedKmh, 0), speedBright, 1);
+        text(speedCx, speedCy + 49.0f, 0.98f, "KM/H", speedColor, 1);
+        text(speedCx, speedCy + 61.5f, 0.84f, "MPH " + fixed(kmhToMph(speedKmh), 0), muted, 1);
+        drawNeedle(speedCx, speedCy, speedometerAngleDeg(speedKmh), speedBright);
+
+        // Tachometer: orange/red dial with redline band derived from engine limit.
+        drawDialBase(rpmCx, rpmCy);
+        const double limitFraction = tachometerLimitFraction(limitRpm);
+        const float redStart = static_cast<float>(gaugeSweepStartDeg + limitFraction * gaugeSweepDeg);
+        const float redEnd = static_cast<float>(gaugeSweepStartDeg + gaugeSweepDeg);
+        const int redSegments = std::max(4, static_cast<int>(std::ceil((1.0 - limitFraction) * 46.0)));
+        addArcBand(b, px(rpmCx), py(rpmCy), 70.8f * scale, 77.0f * scale, redStart, redEnd,
+                   rgba(1.0f, 0.24f, 0.18f, 0.90f), redSegments);
+        drawProgressArc(rpmCx, rpmCy, tachometerFraction(rpm, limitRpm),
+                        warning ? (limiterActive ? redColor : amber) : rpmColor, 72.6f, 75.2f);
+        const int fullK = static_cast<int>(std::lround(fullScaleRpm / 1000.0));
+        const int fullScaleInt = static_cast<int>(std::lround(fullScaleRpm));
+        for (int rpmTick = 0; rpmTick <= fullScaleInt; rpmTick += 250) {
+            const double fraction = gaugeFraction(static_cast<double>(rpmTick), fullScaleRpm);
+            if (rpmTick % 1000 == 0)
+                drawTick(rpmCx, rpmCy, fraction, 58.5f, 68.5f, 1.9f, rgba(0.90f, 0.94f, 0.98f, 0.95f));
+            else
+                drawTick(rpmCx, rpmCy, fraction, 63.5f, 68.5f, 1.1f, rgba(0.52f, 0.63f, 0.72f, 0.58f));
+        }
+        drawTick(rpmCx, rpmCy, limitFraction, 56.5f, 69.5f, 2.3f, redColor);
+        drawTick(rpmCx, rpmCy, gaugeFraction(idleRpm, fullScaleRpm), 66.5f, 70.5f, 1.6f, blue);
+        for (int k = 0; k <= fullK; ++k) {
+            float lx, ly;
+            dialPoint(rpmCx, rpmCy, (k * 1000.0) / fullScaleRpm, 48.5f, lx, ly);
+            textAt(lx, ly, 1.0f, std::to_string(k), rgba(0.86f, 0.93f, 0.97f, 0.95f));
+        }
+        text(rpmCx, 43.0f, 0.82f, "x1000", rgba(0.70f, 0.76f, 0.82f, 0.86f), 1);
+        const Color digitalRpmColor = limiterActive ? redColor : (warning ? amber : white);
+        text(rpmCx, rpmCy + 23.0f, 2.05f, fixed(rpm, 0), digitalRpmColor, 1);
+        text(rpmCx, rpmCy + 48.0f, 0.98f, "RPM", warning ? amber : muted, 1);
+        text(rpmCx, rpmCy + 61.5f, 0.84f, "LIMIT " + fixed(limitRpm), warning ? amber : muted, 1);
+        drawNeedle(rpmCx, rpmCy, tachometerAngleDeg(rpm, limitRpm), rpmColor);
+
+        // Central gear, transmission mode, limiter warning and idle/redline info.
+        const float consoleX = 194.0f, consoleW = 212.0f, consoleY = 34.0f, consoleH = 168.0f;
+        const float consoleCx = consoleX + consoleW * 0.5f;
+        rect(consoleX, consoleY, consoleW, consoleH, rgba(0.016f, 0.025f, 0.035f, 0.90f));
+        rect(consoleX, consoleY, consoleW, 1.0f, rgba(0.20f, 0.29f, 0.36f, 0.75f));
+        rect(consoleX, consoleY + consoleH - 1.0f, consoleW, 1.0f, rgba(0.20f, 0.29f, 0.36f, 0.75f));
+        rect(consoleX, consoleY, 1.0f, consoleH, rgba(0.16f, 0.23f, 0.29f, 0.55f));
+        rect(consoleX + consoleW - 1.0f, consoleY, 1.0f, consoleH, rgba(0.16f, 0.23f, 0.29f, 0.55f));
+        const std::string gearLabel = frame.gear > 0 ? std::to_string(frame.gear)
+            : frame.gear == 0 ? std::string("N") : std::string("R");
+        const Color gearColor = frame.gear > 0 ? accent : (frame.gear == 0 ? white : amber);
+        text(consoleCx, 40.5f, 0.90f, "GEAR", muted, 1);
+        if (ghostAvailable_)
+            text(consoleX + consoleW - 9.0f, 41.0f, 0.88f, "GHOST", blue, 2);
+        text(consoleCx, 51.0f, 5.2f, gearLabel, gearColor, 1);
+        rect(consoleCx - 21.0f, 113.5f, 42.0f, 1.8f, withAlpha(gearColor, 0.78f));
+        const std::string modeLabel = gearboxChoiceLabel_.empty()
+            ? std::string(gearboxLabel(gearboxType_)) : gearboxChoiceLabel_;
+        text(consoleCx, 120.0f, 1.12f, modeLabel, rgba(0.80f, 0.87f, 0.93f, 0.95f), 1);
+        rect(consoleX + 18.0f, 138.0f, consoleW - 36.0f, 1.0f, rgba(0.20f, 0.29f, 0.36f, 0.62f));
+        const float pillX = consoleCx - 86.0f, pillY = 144.0f, pillW = 172.0f, pillH = 27.0f;
+        if (warning) {
+            const Color pill = limiterActive ? redColor : amber;
+            const std::string label = limiterWarningLabel(frame.gear, rpm, limitRpm);
+            if (blinkOn) {
+                rect(pillX, pillY, pillW, pillH, withAlpha(pill, 0.95f));
+                text(consoleCx, pillY + 6.5f, 1.30f, label, rgba(0.025f, 0.030f, 0.040f, 1.0f), 1);
+            } else {
+                rect(pillX, pillY, pillW, pillH, rgba(0.050f, 0.035f, 0.030f, 0.92f));
+                rect(pillX, pillY, pillW, 1.2f, withAlpha(pill, 0.85f));
+                rect(pillX, pillY + pillH - 1.2f, pillW, 1.2f, withAlpha(pill, 0.85f));
+                rect(pillX, pillY, 1.2f, pillH, withAlpha(pill, 0.85f));
+                rect(pillX + pillW - 1.2f, pillY, 1.2f, pillH, withAlpha(pill, 0.85f));
+                text(consoleCx, pillY + 6.5f, 1.30f, label, pill, 1);
+            }
+        } else {
+            rect(pillX, pillY, pillW, pillH, rgba(0.034f, 0.048f, 0.061f, 0.88f));
+            rect(pillX, pillY, pillW, 1.0f, rgba(0.20f, 0.29f, 0.36f, 0.55f));
+            text(consoleCx, pillY + 7.0f, 1.22f, "LIMIT " + fixed(limitRpm) + " RPM", muted, 1);
+        }
+        text(consoleCx, 179.0f, 0.86f, "IDLE " + fixed(idleRpm) + "  REDLINE " + fixed(limitRpm), muted, 1);
+    }
+
     void drawHud(const FrameState& frame, const CameraSettings& camera, Builder& b) {
         const float width = static_cast<float>(width_);
         const float height = static_cast<float>(height_);
         const float sidebar = 342.0f;
         const float sx = width - sidebar;
-        const float s = 1.90f; // HUD font scale
+        // Scale sidebar content vertically for shorter windows so the controls
+        // guide (anchored above the fixed status block) never overlaps it.
+        const float layoutK = std::clamp((height - 208.0f) / 684.0f, 0.60f, 1.0f);
+        const float s = 1.90f * layoutK; // HUD font scale
         const float hudSmall = 1.50f;
         const Color panel{0.035f, 0.048f, 0.062f, 0.88f};
         const Color white{0.91f, 0.95f, 0.98f, 1.0f};
@@ -3114,44 +3406,17 @@ private:
         const std::string dynoHint = "CLICK / G";
         addText(b, fontInfo_, dynoButtonX + dynoButtonWidth - 10.0f - textWidth(fontInfo_, dynoHint, 1.25f),
                 dynoButtonY + 25.0f, 1.25f, dynoHint, muted);
+        // Clickable gauge cluster visibility toggle beneath the dyno chart selector.
+        addRect(b, gaugeButtonX, gaugeButtonY, gaugeButtonWidth, gaugeButtonHeight, panel);
+        addRect(b, gaugeButtonX, gaugeButtonY, gaugeButtonWidth, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+        addText(b, fontInfo_, gaugeButtonX + 12.0f, gaugeButtonY + 7.0f, 1.25f, "GAUGES", muted);
+        addText(b, fontInfo_, gaugeButtonX + 12.0f, gaugeButtonY + 23.0f, 1.75f,
+                gaugesVisible_ ? "ON" : "OFF", gaugesVisible_ ? accent : amber);
+        const std::string gaugeHint = "CLICK / H";
+        addText(b, fontInfo_, gaugeButtonX + gaugeButtonWidth - 10.0f - textWidth(fontInfo_, gaugeHint, 1.25f),
+                gaugeButtonY + 25.0f, 1.25f, gaugeHint, muted);
         if (dynoVisible_) drawDynoChart(frame, b);
-        // Tachometer / shift-light strip over the main viewport.
-        if (sx > 560.0f) {
-            const float stripW = 420.0f;
-            const float stripX = (sx - stripW) * 0.5f;
-            const float stripY = 16.0f;
-            addRect(b, stripX - 12.0f, stripY - 8.0f, stripW + 24.0f, 54.0f, panel);
-            addRect(b, stripX - 12.0f, stripY - 8.0f, stripW + 24.0f, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
-            constexpr int ledCount = 22;
-            const float gap = 3.0f;
-            const float ledW = (stripW - (ledCount - 1) * gap) / ledCount;
-            const float fraction = std::clamp(static_cast<float>(frame.telemetry.rpm / 8250.0), 0.0f, 1.0f);
-            const float lit = fraction * ledCount;
-            for (int i = 0; i < ledCount; ++i) {
-                const float lx = stripX + i * (ledW + gap);
-                addRect(b, lx, stripY, ledW, 13.0f, barBack);
-                if (i + 0.5f <= lit) {
-                    const Color color = i < 13 ? accent : (i < 18 ? amber : rgba(1.0f, 0.26f, 0.20f, 1.0f));
-                    addRect(b, lx, stripY, ledW, 13.0f, color);
-                }
-            }
-            const double blink = std::fmod(frame.engine.time, 0.24) < 0.12 ? 1.0 : 0.35;
-            if (frame.telemetry.rpm > 7000.0 && frame.gear > 0)
-                addRect(b, stripX - 10.0f, stripY, 5.0f, 13.0f,
-                        rgba(1.0f, 0.26f, 0.20f, static_cast<float>(blink)));
-            const std::string gearLabel = frame.gear > 0 ? std::to_string(frame.gear)
-                : frame.gear == 0 ? std::string("N") : std::string("R");
-            const std::string rpmLabel = "RPM " + fixed(frame.telemetry.rpm)
-                + (frame.telemetry.rpm > 7000.0 && frame.gear > 0 ? "  SHIFT UP" : "");
-            const float gearW = textWidth(fontInfo_, gearLabel, 2.0f);
-            addText(b, fontInfo_, stripX + 4.0f, stripY + 20.0f, 2.0f, gearLabel,
-                    frame.telemetry.rpm > 7000.0 && frame.gear > 0 ? amber : accent);
-            addText(b, fontInfo_, stripX + 12.0f + gearW, stripY + 22.0f, 1.45f, rpmLabel,
-                    frame.telemetry.rpm > 7000.0 && frame.gear > 0 ? amber : muted);
-            if (ghostAvailable_)
-                addText(b, fontInfo_, stripX + stripW - textWidth(fontInfo_, "GHOST", 1.45f), stripY + 22.0f, 1.45f,
-                        "GHOST", blue);
-        }
+        if (gaugesVisible_) drawGaugeCluster(frame, b);
         // Compact track map in the lower-left corner of the main viewport.
         if (sx > 230.0f && height > 190.0f && !minimap_.empty()) {
             const float mapW = 196.0f, mapH = 146.0f;
@@ -3185,35 +3450,40 @@ private:
         auto line = [&](const std::string& label, const std::string& value, Color valueColor) {
             addText(b, fontInfo_, sx + 18, y, s, label, muted);
             if (!value.empty()) addText(b, fontInfo_, sx + sidebar - 18 - textWidth(fontInfo_, value, s), y, s, value, valueColor);
-            y += 23.0f;
+            y += 23.0f * layoutK;
         };
         auto heading = [&](const std::string& text, Color color) {
-            addText(b, fontInfo_, sx + 18, y, 2.25f, text, color);
-            y += 28.0f;
+            addText(b, fontInfo_, sx + 18, y, 2.25f * layoutK, text, color);
+            y += 28.0f * layoutK;
         };
-        addText(b, fontInfo_, sx + 18, y, 2.8f, "KINETRA DRIVE", white);
-        y += 34.0f;
+        addText(b, fontInfo_, sx + 18, y, 2.8f * layoutK, "KINETRA DRIVE", white);
+        y += 34.0f * layoutK;
         const std::string engineLabel = engineLabelFor(frame.visual);
         const bool compactLabel = engineLabel == "INLINE-6" || engineLabel == "BOXER-6" || engineLabel == "INLINE-4";
-        addText(b, fontInfo_, sx + 18, y, compactLabel ? 1.52f : 1.75f,
+        addText(b, fontInfo_, sx + 18, y, (compactLabel ? 1.52f : 1.75f) * layoutK,
                 "DRIVELINE VIEW  /  14-DOF AWD " + engineLabel, accent);
-        y += 34.0f;
+        y += 34.0f * layoutK;
         // Speed and gear.
-        addText(b, fontInfo_, sx + 18, y - 4, 4.8f, fixed(frame.telemetry.speedKmh, 1), white);
-        addText(b, fontInfo_, sx + sidebar - 74, y + 18, 1.75f, "KM/H", muted);
-        y += 50.0f;
+        addText(b, fontInfo_, sx + 18, y - 4.0f * layoutK, 4.8f * layoutK, fixed(frame.telemetry.speedKmh, 1), white);
+        addText(b, fontInfo_, sx + sidebar - 74, y + 18.0f * layoutK, 1.75f * layoutK, "KM/H", muted);
+        y += 50.0f * layoutK;
         line("GEAR", frame.gear > 0 ? std::to_string(frame.gear)
              : frame.gear == 0 ? std::string("N") : std::string("R"), accent);
         line("RPM", fixed(frame.telemetry.rpm), white);
-        addRect(b, sx + 18, y, sidebar - 36, 8, barBack);
-        addRect(b, sx + 18, y, (sidebar - 36) * std::clamp(static_cast<float>(frame.telemetry.rpm / 8500.0), 0.0f, 1.0f), 8,
-                frame.telemetry.rpm > 7200 ? amber : accent);
-        y += 22.0f;
+        const double sidebarLimitRpm = frame.visual.limitRpm > 100.0 ? frame.visual.limitRpm : 8250.0;
+        const bool sidebarWarning = tachometerWarningActive(frame.telemetry.rpm, sidebarLimitRpm);
+        const float rpmBarH = std::max(5.0f, 8.0f * layoutK);
+        addRect(b, sx + 18, y, sidebar - 36, rpmBarH, barBack);
+        addRect(b, sx + 18, y, (sidebar - 36) * static_cast<float>(gaugeFraction(frame.telemetry.rpm, sidebarLimitRpm)), rpmBarH,
+                sidebarWarning ? amber : accent);
+        y += 22.0f * layoutK;
+        const float barOffset = 5.0f * layoutK;
+        const float barH = std::max(6.0f, 9.0f * layoutK);
         auto bar = [&](const std::string& label, double value, Color color) {
             addText(b, fontInfo_, sx + 18, y, s, label, muted);
-            addRect(b, sx + 108, y + 5, sidebar - 126, 9, barBack);
-            addRect(b, sx + 108, y + 5, (sidebar - 126) * std::clamp(static_cast<float>(value), 0.0f, 1.0f), 9, color);
-            y += 23.0f;
+            addRect(b, sx + 108, y + barOffset, sidebar - 126, barH, barBack);
+            addRect(b, sx + 108, y + barOffset, (sidebar - 126) * std::clamp(static_cast<float>(value), 0.0f, 1.0f), barH, color);
+            y += 23.0f * layoutK;
         };
         bar("THR", frame.telemetry.throttle, accent);
         bar("BRK", frame.telemetry.brake, amber);
@@ -3221,30 +3491,30 @@ private:
         // Steer centered bar.
         addText(b, fontInfo_, sx + 18, y, s, "STEER", muted);
         const float center = sx + 108 + (sidebar - 126) * 0.5f;
-        addRect(b, sx + 108, y + 5, sidebar - 126, 9, barBack);
+        addRect(b, sx + 108, y + barOffset, sidebar - 126, barH, barBack);
         const float steerW = -(sidebar - 126) * 0.5f * std::clamp(static_cast<float>(frame.telemetry.steer), -1.0f, 1.0f);
-        addRect(b, std::min(center, center + steerW), y + 5, std::abs(steerW) + 2.0f, 9, blue);
-        y += 34.0f;
+        addRect(b, std::min(center, center + steerW), y + barOffset, std::abs(steerW) + 2.0f, barH, blue);
+        y += 34.0f * layoutK;
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
-        y += 10.0f;
+        y += 10.0f * layoutK;
         line("LAP", std::to_string(frame.telemetry.laps), white);
         line("CURRENT", fixed(frame.telemetry.lapTime, 2) + " S", white);
         line("BEST", frame.telemetry.bestLapTime > 0 ? fixed(frame.telemetry.bestLapTime, 2) + " S" : "--", accent);
         line("LAST", frame.telemetry.lastLapTime > 0 ? fixed(frame.telemetry.lastLapTime, 2) + " S" : "--", white);
-        y += 2.0f;
+        y += 2.0f * layoutK;
         addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
-        y += 10.0f;
+        y += 10.0f * layoutK;
         addText(b, fontInfo_, sx + 18, y, s, frame.telemetry.offTrack ? "OFF TRACK - LOW GRIP" : "TRACK LIMITS OK",
                 frame.telemetry.offTrack ? amber : accent);
-        y += 23.0f;
-        if (frame.telemetry.wrongWay) { addText(b, fontInfo_, sx + 18, y, s, "WRONG WAY", amber); y += 23.0f; }
-        if (frame.telemetry.stalled) { addText(b, fontInfo_, sx + 18, y, s, "STALLED - PRESS R", amber); y += 23.0f; }
-        else if (!frame.telemetry.engineRunning) { addText(b, fontInfo_, sx + 18, y, s, "STARTING ENGINE", muted); y += 23.0f; }
-        else { addText(b, fontInfo_, sx + 18, y, s, "ENGINE RUNNING", accent); y += 23.0f; }
+        y += 23.0f * layoutK;
+        if (frame.telemetry.wrongWay) { addText(b, fontInfo_, sx + 18, y, s, "WRONG WAY", amber); y += 23.0f * layoutK; }
+        if (frame.telemetry.stalled) { addText(b, fontInfo_, sx + 18, y, s, "STALLED - PRESS R", amber); y += 23.0f * layoutK; }
+        else if (!frame.telemetry.engineRunning) { addText(b, fontInfo_, sx + 18, y, s, "STARTING ENGINE", muted); y += 23.0f * layoutK; }
+        else { addText(b, fontInfo_, sx + 18, y, s, "ENGINE RUNNING", accent); y += 23.0f * layoutK; }
         // Driver-aid status line.
-        if (frame.telemetry.autoHolding) { addText(b, fontInfo_, sx + 18, y, s, "AUTO HOLD", accent); y += 23.0f; }
-        else if (frame.telemetry.stabilityActive) { addText(b, fontInfo_, sx + 18, y, s, "STABILITY ASSIST ACTIVE", blue); y += 23.0f; }
-        else if (frame.telemetry.barrierContact) { addText(b, fontInfo_, sx + 18, y, s, "BARRIER CONTACT", amber); y += 23.0f; }
+        if (frame.telemetry.autoHolding) { addText(b, fontInfo_, sx + 18, y, s, "AUTO HOLD", accent); y += 23.0f * layoutK; }
+        else if (frame.telemetry.stabilityActive) { addText(b, fontInfo_, sx + 18, y, s, "STABILITY ASSIST ACTIVE", blue); y += 23.0f * layoutK; }
+        else if (frame.telemetry.barrierContact) { addText(b, fontInfo_, sx + 18, y, s, "BARRIER CONTACT", amber); y += 23.0f * layoutK; }
         // Physics debug panel: body attitude and per-wheel loads/suspension.
         heading("PHYSICS", muted);
         line("ROLL/PITCH", fixed(frame.vehicle.roll / degrees, 1) + " / " + fixed(frame.vehicle.pitch / degrees, 1) + " DEG", white);
@@ -3263,19 +3533,20 @@ private:
         line("DRIVE F/R", fixed(frontDrive, 0) + " / " + fixed(rearDrive, 0) + " NM", white);
         static const char* cameras[] = {"CHASE", "FRONT", "ORBIT", "ENGINE"};
         line("CAMERA", cameras[std::clamp(camera.mode, 0, 3)], white);
-        // Controls guide, anchored above the fixed bottom status block.
-        y = std::min(std::max(y + 2.0f, height - 236.0f), height - 182.0f);
-        addRect(b, sx + 18, y, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
-        y += 10.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "W/S GAS/BRAKE  A/D STEER  1-4 CAM", muted); y += 19.0f;
+        // Controls guide, anchored above the fixed bottom status block so it
+        // never collides with the status text or the scaled content above.
+        const float guideY = height - 182.0f;
+        addRect(b, sx + 18, guideY, sidebar - 36, 1, rgba(0.20f, 0.28f, 0.34f, 1.0f));
+        float guideLine = guideY + 10.0f;
+        addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "W/S GAS/BRAKE  A/D STEER  1-4 CAM", muted); guideLine += 19.0f;
         const char* shiftGuide = "E/Q SHIFT UP/DOWN  AUTO SHIFT";
         if (gearboxType_ == GearboxType::manual) shiftGuide = "E/Q SHIFT UP/DOWN  SHIFT CLUTCH";
         else if (gearboxType_ == GearboxType::sequential) shiftGuide = "E/Q SHIFT UP/DOWN  NO CLUTCH";
         else if (gearboxType_ == GearboxType::dct) shiftGuide = "E/Q OVERRIDE  AUTO SHIFT";
         else if (gearboxType_ == GearboxType::automatic) shiftGuide = "AUTO SHIFT";
-        addText(b, fontInfo_, sx + 18, y, hudSmall, shiftGuide, muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "SPACE HANDBRAKE  R REV  BKSP RESET", muted); y += 19.0f;
-        addText(b, fontInfo_, sx + 18, y, hudSmall, "G DYNO  F1 ENGINE  F2 GEARBOX", muted);
+        addText(b, fontInfo_, sx + 18, guideLine, hudSmall, shiftGuide, muted); guideLine += 19.0f;
+        addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "SPACE HANDBRAKE  R REV  BKSP RESET", muted); guideLine += 19.0f;
+        addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "G DYNO  H GAUGES  F1/F2 SELECT", muted);
         // Bottom status.
         const float bottom = height - 88.0f;
         addText(b, fontInfo_, sx + 18, bottom, hudSmall,
@@ -3330,6 +3601,7 @@ private:
     std::string gearboxChoiceLabel_{"DCT"};
     DynoView dynoView_;
     bool dynoVisible_{true};
+    bool gaugesVisible_{true};
     bool vsync_{};
     std::array<double, 4> visualWheelAngle_{};
     bool cameraInitialized_{};
@@ -3404,6 +3676,7 @@ public:
 
     int run(HINSTANCE instance, int show) {
         dynoVisible_ = !options_.hideDyno;
+        gaugesVisible_ = !options_.hideGauges;
         windowClass_.cbSize = sizeof(windowClass_);
         windowClass_.hInstance = instance;
         windowClass_.lpfnWndProc = windowProc;
@@ -3546,6 +3819,7 @@ public:
             engineButtonPressed_ = false;
             gearboxButtonPressed_ = false;
             dynoButtonPressed_ = false;
+            gaugeButtonPressed_ = false;
             syncInput();
             return 0;
         case WM_LBUTTONDOWN: {
@@ -3567,8 +3841,13 @@ public:
                     dynoButtonPressed_ = true;
                     return 0;
                 }
+                if (mx >= static_cast<int>(gaugeButtonX) && mx <= static_cast<int>(gaugeButtonX + gaugeButtonWidth)
+                    && my >= static_cast<int>(gaugeButtonY) && my <= static_cast<int>(gaugeButtonY + gaugeButtonHeight)) {
+                    gaugeButtonPressed_ = true;
+                    return 0;
+                }
             }
-            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = false;
+            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = false;
             dragging_ = true;
             lastMouseX_ = mx;
             lastMouseY_ = my;
@@ -3576,11 +3855,12 @@ public:
             return 0;
         }
         case WM_LBUTTONUP: {
-            if (engineButtonPressed_ || gearboxButtonPressed_ || dynoButtonPressed_) {
+            if (engineButtonPressed_ || gearboxButtonPressed_ || dynoButtonPressed_ || gaugeButtonPressed_) {
                 const bool enginePressed = engineButtonPressed_;
                 const bool gearboxPressed = gearboxButtonPressed_;
                 const bool dynoPressed = dynoButtonPressed_;
-                engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = false;
+                const bool gaugePressed = gaugeButtonPressed_;
+                engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = false;
                 const int mx = static_cast<int>(GET_X_LPARAM(lp));
                 const int my = static_cast<int>(GET_Y_LPARAM(lp));
                 if (enginePressed
@@ -3595,6 +3875,10 @@ public:
                     && mx >= static_cast<int>(dynoButtonX) && mx <= static_cast<int>(dynoButtonX + dynoButtonWidth)
                     && my >= static_cast<int>(dynoButtonY) && my <= static_cast<int>(dynoButtonY + dynoButtonHeight))
                     toggleDyno();
+                else if (gaugePressed
+                    && mx >= static_cast<int>(gaugeButtonX) && mx <= static_cast<int>(gaugeButtonX + gaugeButtonWidth)
+                    && my >= static_cast<int>(gaugeButtonY) && my <= static_cast<int>(gaugeButtonY + gaugeButtonHeight))
+                    toggleGauges();
                 return 0;
             }
             dragging_ = false;
@@ -3652,6 +3936,7 @@ private:
                 renderer_->setEngineChoiceLabel(engineChoiceName_);
                 renderer_->setGearboxChoice(options_.gearbox);
                 renderer_->setDynoVisible(dynoVisible_);
+                renderer_->setGaugesVisible(gaugesVisible_);
                 renderer_->setDynoView(dynoView_);
                 renderer_->resize(width_, height_);
             } catch (const std::exception& cause) {
@@ -3870,6 +4155,12 @@ private:
         }
     }
 
+    void toggleGauges() {
+        if (finished_) return;
+        gaugesVisible_ = !gaugesVisible_;
+        if (renderer_) renderer_->setGaugesVisible(gaugesVisible_);
+    }
+
     void chooseEngine(int index) {
         if (!options_.capture.empty() || finished_) return;
         if (index < 0 || index >= static_cast<int>(enginePresets.size())) return;
@@ -3969,6 +4260,11 @@ private:
         if (first && key == 'G') {
             keys_[static_cast<std::size_t>(key)] = false;
             toggleDyno();
+            return;
+        }
+        if (first && key == 'H') {
+            keys_[static_cast<std::size_t>(key)] = false;
+            toggleGauges();
             return;
         }
         if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) {
@@ -4143,6 +4439,7 @@ private:
         pollDyno();
         if (renderer_) {
             renderer_->setDynoVisible(dynoVisible_);
+            renderer_->setGaugesVisible(gaugesVisible_);
             renderer_->setDynoView(dynoView_);
         }
         renderFrame(realDt);
@@ -4215,6 +4512,11 @@ private:
         std::ofstream out(options_.log);
         if (!out) return;
         const DynoCurveStat dynoStats = dynoStatsFromPoints(dynoView_.points);
+        const double gaugeLimitRpm = frame_.visual.limitRpm > 100.0 ? frame_.visual.limitRpm : 8250.0;
+        const double gaugeIdleRpm = frame_.visual.idleRpm > 0.0 ? frame_.visual.idleRpm : 850.0;
+        const double gaugeWarningRpm = tachometerWarningRpm(gaugeLimitRpm);
+        const bool gaugeWarning = tachometerWarningActive(frame_.telemetry.rpm, gaugeLimitRpm);
+        const bool gaugeLimiterActive = frame_.engine.limiter || frame_.telemetry.rpm >= gaugeLimitRpm;
         out << std::setprecision(9)
             << "scenario=drive3d autopilot=" << (options_.autopilot ? 1 : 0)
             << "\nengine_preset=" << engineChoiceId_
@@ -4276,6 +4578,20 @@ private:
             << "\nstability_active=" << (frame_.telemetry.stabilityActive ? 1 : 0)
             << "\nbarrier_contact=" << (frame_.telemetry.barrierContact ? 1 : 0)
             << "\ncamera=" << camera_.mode
+            << "\ngauges_visible=" << (gaugesVisible_ ? 1 : 0)
+            << "\ngauge_speed_kmh=" << frame_.telemetry.speedKmh
+            << "\ngauge_speed_mph=" << kmhToMph(frame_.telemetry.speedKmh)
+            << "\ngauge_speed_full_scale_kmh=" << speedometerFullScaleKmh
+            << "\ngauge_rpm=" << frame_.telemetry.rpm
+            << "\ngauge_gear=" << frame_.gear
+            << "\ngauge_idle_rpm=" << gaugeIdleRpm
+            << "\ngauge_rpm_limit=" << gaugeLimitRpm
+            << "\ngauge_rpm_full_scale=" << tachometerFullScaleRpm(gaugeLimitRpm)
+            << "\ngauge_redline_fraction=" << tachometerLimitFraction(gaugeLimitRpm)
+            << "\ngauge_warning_rpm=" << gaugeWarningRpm
+            << "\ngauge_warning=" << (gaugeWarning ? 1 : 0)
+            << "\ngauge_warning_label=" << limiterWarningLabel(frame_.gear, frame_.telemetry.rpm, gaugeLimitRpm)
+            << "\ngauge_limiter_active=" << (gaugeLimiterActive ? 1 : 0)
             << "\ndyno_visible=" << (dynoVisible_ ? 1 : 0)
             << "\ndyno_source=" << (!dynoView_.key.empty()
                 ? (dynoFromCache_ ? "cache" : (dynoView_.complete ? "computed" : "partial")) : "none")
@@ -4356,7 +4672,9 @@ private:
     bool engineButtonPressed_{};
     bool gearboxButtonPressed_{};
     bool dynoButtonPressed_{};
+    bool gaugeButtonPressed_{};
     bool dynoVisible_{true};
+    bool gaugesVisible_{true};
     std::mutex dynoMutex_;
     DynoSharedState dynoShared_;
     DynoView dynoView_;
@@ -4392,6 +4710,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--sequential") { options.gearbox = GearboxType::sequential; options.gearboxExplicit = true; continue; }
             if (option == L"--automatic") { options.gearbox = GearboxType::automatic; options.gearboxExplicit = true; continue; }
             if (option == L"--hide-dyno" || option == L"--no-dyno") { options.hideDyno = true; continue; }
+            if (option == L"--hide-gauges" || option == L"--no-gauges") { options.hideGauges = true; continue; }
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
