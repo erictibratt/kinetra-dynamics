@@ -351,15 +351,25 @@ Engine::Engine(EngineConfig cfg) : config_(std::move(cfg)) {
         }
         tail.setGeometry(tailFaces, config_.exhaustFriction, config_.exhaustHeatTransfer, config_.wallTemperature, losses);
         resonators_[bank] = addPipe(PipeRole::resonator, bank, config_.resonatorLength, config_.resonatorDiameter, exhaustInitial);
+        auto& resonator = pipes_[resonators_[bank]];
+        const std::vector<double> resonatorFaces(resonator.size() + 1, area(config_.resonatorDiameter));
+        resonator.setGeometry(resonatorFaces, config_.exhaustFriction, config_.exhaustHeatTransfer, config_.wallTemperature);
     }
     if(config_.crossover==1) {
         crossover_[0]=addPipe(PipeRole::crossover,0,config_.crossoverLength,config_.crossoverDiameter,exhaustInitial);
+        auto& duct = pipes_[crossover_[0]];
+        const std::vector<double> ductFaces(duct.size()+1, area(config_.crossoverDiameter));
+        duct.setGeometry(ductFaces, config_.exhaustFriction, config_.exhaustHeatTransfer, config_.wallTemperature);
     } else if(config_.crossover==2) {
         const double half=0.5*config_.crossoverLength;
         const double volume=area(config_.crossoverDiameter)*0.065;
         merge_={conservative(exhaustInitial,variable)*volume,volume};
-        for(int bank=0;bank<2;++bank)
+        for(int bank=0;bank<2;++bank) {
             crossover_[bank]=addPipe(PipeRole::crossover,bank,half,config_.crossoverDiameter,exhaustInitial);
+            auto& duct = pipes_[crossover_[bank]];
+            const std::vector<double> ductFaces(duct.size()+1, area(config_.crossoverDiameter));
+            duct.setGeometry(ductFaces, config_.exhaustFriction, config_.exhaustHeatTransfer, config_.wallTemperature);
+        }
     }
 }
 

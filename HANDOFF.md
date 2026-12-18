@@ -319,4 +319,9 @@ python scripts/record_scenarios.py --exe out/kinetra_cli.exe --threads 4 --outpu
 python scripts/mesh_study.py --exe out/kinetra_cli.exe --threads 4
 ```
 
+## Intermittent idle exhaust tone after driving (2026-12-18)
+
+- Fixed V8/DCT stationary idle tonal bursts: `Engine` allocated resonator/crossover pipes without calling `setGeometry()`, so cells kept default `drag=0`, `heat=0`, `wallTemperature=293.15 K`. Hot stagnant gas in those dead-end ducts cooled slowly through collector exchange after driving; the temperature-dependent speed of sound swept their acoustic resonance through idle firing harmonics, creating intermittent 500-1500 Hz energy in `exhaustRunnerPressure` that the 1007/1400 Hz procedural-IR resonances made audible as a separate tone. Configured resonator and crossover pipes with the existing exhaust friction, heat-transfer coefficient and wall temperature in `src/engine.cpp` (not a filter mask).
+- Deterministic drive-then-idle reproduction and analysis live in `scripts/idle_after_drive_replay.py` and `scripts/idle_audio_analysis.py`; regression check in `tests/validation.cpp` verifies resonator/crossover thermal/friction geometry for crossover 0/1/2. Before/after exhaust-only PCM: 900-1100 Hz ratio max/min 4.07 -> 1.38, median 0.0664 -> 0.0373; 1300-1500 Hz median 0.0585 -> 0.0105. CPU build `-Test` 2/2 pass; details in `AUDIO_QUALITY.md` and `VALIDATION.md`. CUDA tests not rerun in this checkpoint.
+
 Persistent docs to update when continuing: `PROGRESS.md`, `NEXT_STEPS.md`, `ARCHITECTURE.md`, `BENCHMARKS.md`, `VALIDATION.md`, `AUDIO_QUALITY.md`, this file. Commit stable checkpoints; keep `build/`, `out/`, `captures/` out of git.

@@ -378,6 +378,29 @@ void mechanics(const std::filesystem::path& file) {
     metric("boxer-six displacement m3", boxer.displacement());
 }
 
+void exhaustPipeThermalGeometry(const EngineConfig& base) {
+    for (int crossover : {0, 1, 2}) {
+        EngineConfig cfg = base;
+        cfg.crossover = crossover;
+        Engine engine(cfg);
+        int resonators = 0, ducts = 0;
+        for (std::size_t p = 0; p < engine.pipes().size(); ++p) {
+            const auto role = engine.locations()[p].role;
+            if (role != PipeRole::resonator && role != PipeRole::crossover) continue;
+            if (role == PipeRole::resonator) ++resonators; else ++ducts;
+            const auto& pipe = engine.pipes()[p];
+            for (const auto& cell : pipe.cells()) {
+                check(cell.heat > 0 && cell.drag > 0,
+                      "resonator/crossover pipe lacks exhaust wall heat transfer and friction");
+                check(std::abs(cell.wallTemperature - cfg.wallTemperature) < 1e-12,
+                      "resonator/crossover wall temperature left at unconfigured default");
+            }
+        }
+        check(resonators == 2 && ducts == (crossover == 0 ? 0 : (crossover == 1 ? 1 : 2)),
+              "resonator/crossover pipe count");
+    }
+}
+
 Primitive exactSod(double x) {
     const double xi = (x - 0.5) / 0.2;
     constexpr double p = 0.3031301781, u = 0.9274526200, g = gammaGas;
@@ -2388,6 +2411,7 @@ int main(int argc, char** argv) {
             engineOperations(loadConfig(argv[1]),option=="--cuda");
         } else {
             mechanics(argv[1]);
+            exhaustPipeThermalGeometry(loadConfig(argv[1]));
             dynoHold();
             dynoCurve(argv[1]);
             playbackLatencyProbe();
