@@ -70,7 +70,7 @@
       "task": "Selectable AWD/RWD/FWD driveline via HUD selector/F4 and CLI --driveline",
       "branch": "agent10/driveline-selector",
       "worktree": "driveline-selector",
-      "status": "active"
+      "status": "done"
     },
     {
       "id": 11,

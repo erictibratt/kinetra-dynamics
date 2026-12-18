@@ -1,10 +1,10 @@
 # Agentstatus
 
-Uppdaterad: 2026-12-18 21:15
+Uppdaterad: 2026-12-18 21:17
 
-Master: `f415be5` Integrate data-driven sport shift calibration
+Master: `d864b4e` Integrate selectable AWD/RWD/FWD driveline layout
 
-12 agenter: 11 klara/integrerade, 1 aktiva, 0 ovriga
+12 agenter: 12 klara/integrerade, 0 aktiva, 0 ovriga
 
 | # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
 |---:|---|---|---|---|---|---|---|
@@ -17,7 +17,7 @@ Master: `f415be5` Integrate data-driven sport shift calibration
 | 7 | Keyboard driving UX | Research keyboard driving in other games; input-only steering/pedal/shift ergonomics without new assistance | Klar - integrerad | agent7/driver-experience | 0c8d97b Add keyboard driving research and input-only ergonomics | driver-experience |  |
 | 8 | Limiter-aware upshift schedule | Cap automatic/DCT upshifts below each engine limiter; fix inline4 never upshifting | Klar - integrerad | agent8/shift-schedule | 572db8b Relax upshift limiter margin to preserve sport shift points | shift-schedule |  |
 | 9 | Sport shift calibration | Data-driven realistic automatic/DCT sport shift points and downshift behavior per engine | Klar - integrerad | agent9/sport-shift-calibration | 8cc7b1b Calibrate sport shift schedule per engine from dyno curves and shift time | sport-shift-calibration |  |
-| 10 | Driveline selector AWD/RWD/FWD | Selectable AWD/RWD/FWD driveline via HUD selector/F4 and CLI --driveline | Aktiv - ej integrerad | agent10/driveline-selector | 371ede5 Integrate HDR post-processing, cascaded shadows and PBR material polish | driveline-selector | 14 andrade filer |
+| 10 | Driveline selector AWD/RWD/FWD | Selectable AWD/RWD/FWD driveline via HUD selector/F4 and CLI --driveline | Klar - integrerad | agent10/driveline-selector | df2cb13 Add selectable AWD/RWD/FWD driveline layout selector | driveline-selector |  |
 | 11 | Optimization audit | Read-only audit of performance, architecture, tests and documentation optimization opportunities | Klar - read-only | - | - | - | Report: OPTIMIZATION_AUDIT.md |
 | 12 | Acoustic realism proposals | Read-only road map for physically grounded engine/exhaust/vehicle audio realism improvements | Klar - read-only | - | - | - | Report: AUDIO_REALISM_PROPOSALS.md |
 
