@@ -62,7 +62,7 @@
       "task": "Data-driven realistic automatic/DCT sport shift points and downshift behavior per engine",
       "branch": "agent9/sport-shift-calibration",
       "worktree": "sport-shift-calibration",
-      "status": "active"
+      "status": "done"
     },
     {
       "id": 10,
