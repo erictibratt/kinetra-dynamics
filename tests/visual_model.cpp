@@ -121,8 +121,19 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
         "engine_drive_belt", "engine_accessory_bracket", "engine_flywheel_ring",
         "engine_mount_left", "engine_mount_right",
         "transaxle_mount_left", "transaxle_mount_right",
-        "bellhousing_bolt_circle", "exhaust_flange_0", "exhaust_clamp_0",
+        "bellhousing_bolt_circle", "bellhousing_ribs", "bellhousing_clutch_slave",
+        "exhaust_flange_0", "exhaust_clamp_0",
         "exhaust_muffler_clamp_0", "exhaust_tail_clamp_0",
+        "exhaust_primary_collar_0", "exhaust_primary_wrap_0",
+        "exhaust_collector_flange_0", "exhaust_collector_hanger_0",
+        "exhaust_collector_wrap_0", "exhaust_o2_bung_0", "exhaust_o2_cable_0",
+        "exhaust_resonator_0", "exhaust_resonator_clamp_0",
+        "exhaust_muffler_hanger_0", "exhaust_tip_rolled_0",
+        "exhaust_tail_valve_0_0", "exhaust_tail_valve_0_1",
+        "transaxle_case_seam_bolts", "transaxle_case_end_cover",
+        "transaxle_cover_bolts", "transaxle_fill_plug", "transaxle_drain_plug",
+        "transaxle_oil_filter", "transaxle_oil_cooler_line",
+        "transaxle_lower_brace",
         "wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr",
         "tire_fl", "tire_fr", "tire_rl", "tire_rr",
         "rotor_fl", "rotor_fr", "rotor_rl", "rotor_rr",
@@ -167,8 +178,12 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
             "steering_tie_rod_end_", "steering_tie_rod_adjuster_",
             "anti_roll_drop_link_", "brake_line_", "brake_hose_",
             "caliper_pads_", "caliper_bolts_", "caliper_bleed_",
+            "caliper_retainer_pins_",
             "rotor_hat_", "rotor_retaining_screws_",
+            "rotor_vented_disc_", "rotor_drilled_",
             "wheel_hub_", "wheel_lug_nuts_", "wheel_center_cap_",
+            "wheel_rim_lip_", "wheel_spoke_", "wheel_spoke_bolts_",
+            "wheel_studs_", "wheel_valve_",
             "steering_link_",
         };
         for (std::string_view prefix : cornerPrefixes) {
@@ -189,6 +204,35 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
     requireParent("caliper_pads_fl", "caliper_fl");
     requireParent("brake_hose_fl", "caliper_fl");
     requireParent("wheel_lug_nuts_fl", "wheel_fl");
+    requireParent("wheel_rim_lip_fl", "wheel_fl");
+    requireParent("wheel_spoke_fl", "wheel_fl");
+    requireParent("wheel_valve_fl", "wheel_fl");
+    requireParent("rotor_vented_disc_fl", "rotor_fl");
+    requireParent("rotor_drilled_fl", "rotor_fl");
+    requireParent("caliper_retainer_pins_fl", "caliper_fl");
+    requireParent("bellhousing_ribs", "transaxle_case");
+    requireParent("bellhousing_clutch_slave", "transaxle_case");
+    requireParent("transaxle_case_seam_bolts", "transaxle_case");
+    requireParent("transaxle_case_end_cover", "transaxle_case");
+    requireParent("transaxle_cover_bolts", "transaxle_case_end_cover");
+    requireParent("transaxle_fill_plug", "transaxle_case_end_cover");
+    requireParent("transaxle_drain_plug", "transaxle_case");
+    requireParent("transaxle_oil_filter", "transaxle_case");
+    requireParent("transaxle_oil_cooler_line", "transaxle_oil_filter");
+    requireParent("transaxle_lower_brace", "transaxle_case");
+    requireParent("exhaust_primary_collar_0", "exhaust_header_0");
+    requireParent("exhaust_primary_wrap_0", "exhaust_header_0");
+    requireParent("exhaust_collector_flange_0", "exhaust_collector_0");
+    requireParent("exhaust_collector_hanger_0", "exhaust_collector_0");
+    requireParent("exhaust_collector_wrap_0", "exhaust_collector_0");
+    requireParent("exhaust_o2_bung_0", "exhaust_collector_0");
+    requireParent("exhaust_o2_cable_0", "exhaust_o2_bung_0");
+    requireParent("exhaust_resonator_0", "exhaust_collector_0");
+    requireParent("exhaust_resonator_clamp_0", "exhaust_resonator_0");
+    requireParent("exhaust_muffler_hanger_0", "exhaust_muffler_0");
+    requireParent("exhaust_tip_rolled_0", "exhaust_tailpipe_0");
+    requireParent("exhaust_tail_valve_0_0", "exhaust_tailpipe_0");
+    requireParent("exhaust_tail_valve_0_1", "exhaust_tailpipe_0");
     requireParent("steering_wheel", "steering_column_shaft");
     requireParent("steering_rack_boot_fr", "steering_rack");
 
@@ -212,6 +256,9 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
             label + ": injector descriptor count does not equal cylinder count");
     require(countPrefix(parts, "exhaust_flange_") == count,
             label + ": exhaust flange descriptor count does not equal cylinder count");
+    require(countPrefix(parts, "exhaust_primary_collar_") == count &&
+            countPrefix(parts, "exhaust_primary_wrap_") == count,
+            label + ": exhaust primary collar/wrap descriptor counts do not scale with cylinders");
     require(countPrefix(parts, "intake_runner_") == count,
             label + ": intake runner descriptor count does not equal cylinder count");
     require(countPrefix(parts, "exhaust_header_") == count,
@@ -242,6 +289,20 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
             label + ": muffler clamp descriptor count does not match active banks");
     require(countPrefix(parts, "exhaust_tail_clamp_") == activeBankCount,
             label + ": tail clamp descriptor count does not match active banks");
+    require(countPrefix(parts, "exhaust_collector_flange_") == activeBankCount &&
+            countPrefix(parts, "exhaust_collector_hanger_") == activeBankCount &&
+            countPrefix(parts, "exhaust_collector_wrap_") == activeBankCount,
+            label + ": exhaust collector flange/hanger/wrap descriptors do not match active banks");
+    require(countPrefix(parts, "exhaust_o2_bung_") == activeBankCount &&
+            countPrefix(parts, "exhaust_o2_cable_") == activeBankCount,
+            label + ": O2 bung/cable descriptor count does not match active banks");
+    require(countPrefix(parts, "exhaust_resonator_clamp_") == activeBankCount,
+            label + ": resonator clamp descriptor count does not match active banks");
+    require(countPrefix(parts, "exhaust_muffler_hanger_") == activeBankCount,
+            label + ": muffler hanger descriptor count does not match active banks");
+    require(countPrefix(parts, "exhaust_tip_rolled_") == activeBankCount &&
+            countPrefix(parts, "exhaust_tail_valve_") == 2 * activeBankCount,
+            label + ": rolled tip/tail valve descriptor count does not match active banks");
 
     const auto requireAnimatedRotation = [&](std::string_view id) {
         const auto it = std::find_if(parts.begin(), parts.end(),
@@ -258,16 +319,32 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
     requireAnimatedRotation("engine_pulley_water_pump");
     requireAnimatedRotation("engine_throttle_plate_0");
     requireAnimatedRotation("engine_flywheel_ring");
+    requireAnimatedRotation("exhaust_tail_valve_0_0");
+    requireAnimatedRotation("exhaust_tail_valve_0_1");
     for (std::string_view c : corners) {
         const std::string corner(c);
         requireAnimatedRotation("wishbone_pivot_upper_" + corner);
         requireAnimatedRotation("wishbone_pivot_lower_" + corner);
         requireAnimatedRotation("rotor_hat_" + corner);
         requireAnimatedRotation("rotor_retaining_screws_" + corner);
+        requireAnimatedRotation("rotor_vented_disc_" + corner);
+        requireAnimatedRotation("rotor_drilled_" + corner);
         requireAnimatedRotation("wheel_hub_" + corner);
         requireAnimatedRotation("wheel_lug_nuts_" + corner);
         requireAnimatedRotation("wheel_center_cap_" + corner);
+        requireAnimatedRotation("wheel_rim_lip_" + corner);
+        requireAnimatedRotation("wheel_spoke_" + corner);
+        requireAnimatedRotation("wheel_spoke_bolts_" + corner);
+        requireAnimatedRotation("wheel_studs_" + corner);
+        requireAnimatedRotation("wheel_valve_" + corner);
         requireAnimatedRotation("anti_roll_drop_link_" + corner);
+    }
+    // Caliper retainer pins and other non-rotating caliper hardware stay static.
+    for (std::string_view id : {"caliper_retainer_pins_fl", "caliper_retainer_pins_rr"}) {
+        const auto it = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == id; });
+        require(it != parts.end() && !it->animated,
+                label + ": caliper retainer pins must be static: " + std::string(id));
     }
     for (std::string_view id : {"frame_main", "frame_front_cradle", "frame_rear_cradle"}) {
         const auto it = std::find_if(parts.begin(), parts.end(),
@@ -279,10 +356,76 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
     const bool hasPropshaft = hasPart(parts, "propshaft");
     require(layout == DriveLayout::rearWheelDrive ? !hasPropshaft : hasPropshaft,
             label + ": propshaft presence does not match drive layout");
+    const std::size_t propshaftParts = countPrefix(parts, "propshaft_");
+    require(propshaftParts == (layout == DriveLayout::rearWheelDrive ? 0u : 6u),
+            label + ": propshaft hardware descriptor count does not match drive layout");
+    for (std::string_view id : {"propshaft_flange_rear", "propshaft_flange_front",
+                                "propshaft_ujoint_rear", "propshaft_ujoint_front",
+                                "propshaft_center_bearing", "propshaft_slip_joint"}) {
+        require(hasPart(parts, id) == (layout != DriveLayout::rearWheelDrive),
+                label + ": propshaft hardware presence mismatch for " + std::string(id));
+    }
+    if (layout != DriveLayout::rearWheelDrive) {
+        requireParent("propshaft_flange_rear", "propshaft");
+        requireParent("propshaft_flange_front", "propshaft");
+        requireParent("propshaft_ujoint_rear", "propshaft");
+        requireParent("propshaft_ujoint_front", "propshaft");
+        requireParent("propshaft_center_bearing", "propshaft");
+        requireParent("propshaft_slip_joint", "propshaft");
+        requireAnimatedRotation("propshaft_flange_rear");
+        requireAnimatedRotation("propshaft_center_bearing");
+    }
+    // Differential covers follow driven axles.
+    require(hasPart(parts, "front_differential_cover") ==
+                (layout != DriveLayout::rearWheelDrive),
+            label + ": front differential cover mismatch for layout");
+    require(hasPart(parts, "rear_differential_cover") ==
+                (layout != DriveLayout::frontWheelDrive),
+            label + ": rear differential cover mismatch for layout");
+    require(hasPart(parts, "front_differential_cover_bolts") ==
+                (layout != DriveLayout::rearWheelDrive) &&
+            hasPart(parts, "front_differential_fill_plug") ==
+                (layout != DriveLayout::rearWheelDrive),
+            label + ": front differential cover fastener mismatch for layout");
+    require(hasPart(parts, "rear_differential_cover_bolts") ==
+                (layout != DriveLayout::frontWheelDrive) &&
+            hasPart(parts, "rear_differential_drain_plug") ==
+                (layout != DriveLayout::frontWheelDrive),
+            label + ": rear differential cover fastener mismatch for layout");
+    if (layout != DriveLayout::rearWheelDrive)
+        requireParent("front_differential_cover_bolts", "front_differential_cover");
+    if (layout != DriveLayout::frontWheelDrive) {
+        requireParent("rear_differential_cover", "rear_differential");
+        requireParent("rear_differential_cover_bolts", "rear_differential_cover");
+        requireParent("rear_differential_drain_plug", "rear_differential_cover");
+    }
     const std::size_t halfshafts = countPrefix(parts, "halfshaft_");
     const std::size_t expectedHalfshafts = layout == DriveLayout::allWheelDrive ? 4u : 2u;
     require(halfshafts == expectedHalfshafts,
             label + ": halfshaft descriptor count does not match drive layout");
+    require(countPrefix(parts, "cv_") == 8 * expectedHalfshafts,
+            label + ": CV joint/boot/nut descriptor count does not match driven halfshafts");
+    const auto requireDrivenCorner = [&](std::string_view corner, bool driven) {
+        const std::string c(corner);
+        require(hasPart(parts, "halfshaft_" + c) == driven,
+                label + ": halfshaft presence mismatch for " + c);
+        for (std::string_view prefix : {"cv_joint_inner_", "cv_joint_outer_",
+                                        "cv_boot_inner_", "cv_boot_outer_",
+                                        "cv_boot_clamp_inner_", "cv_boot_clamp_outer_",
+                                        "cv_spline_", "cv_axle_nut_"}) {
+            const std::string id = std::string(prefix) + c;
+            require(hasPart(parts, id) == driven,
+                    label + ": CV hardware presence mismatch for " + id);
+            if (driven) {
+                requireParent(id, "halfshaft_" + c);
+                requireAnimatedRotation(id);
+            }
+        }
+    };
+    requireDrivenCorner("fl", layout != DriveLayout::rearWheelDrive);
+    requireDrivenCorner("fr", layout != DriveLayout::rearWheelDrive);
+    requireDrivenCorner("rl", layout != DriveLayout::frontWheelDrive);
+    requireDrivenCorner("rr", layout != DriveLayout::frontWheelDrive);
     if (layout == DriveLayout::rearWheelDrive) {
         require(!hasPart(parts, "halfshaft_fl") && !hasPart(parts, "halfshaft_fr") &&
                 hasPart(parts, "halfshaft_rl") && hasPart(parts, "halfshaft_rr"),
@@ -365,6 +508,9 @@ VehicleVisualMetrics checkDynamicBuild(const VehicleConfig& vehicleConfig,
             (*dynamicCounts)[lodIndex + 1] = count;
             previous = count;
         }
+        require((*dynamicCounts)[0] > (*dynamicCounts)[1] &&
+                (*dynamicCounts)[1] > (*dynamicCounts)[2],
+                label + ": dynamic LOD vertex counts do not strictly reduce");
     }
 
     angles = {0.5, 0.6, 0.7, 0.8};
@@ -552,7 +698,11 @@ int main(int argc, char** argv) {
             const auto& preset = presets[presetIndex];
             const EngineConfig engineConfig = loadConfig(configsDir / (std::string(preset.name) + ".json"));
             const std::size_t expectedCylinders = geometry(engineConfig).size();
-            for (DriveLayout layout : layouts) {
+            std::array<std::size_t, 3> layoutPartCounts{};
+            std::array<std::size_t, 3> layoutStaticCounts{};
+            std::array<std::size_t, 3> layoutDynamicCounts{};
+            for (std::size_t layoutIndex = 0; layoutIndex < layouts.size(); ++layoutIndex) {
+                const DriveLayout layout = layouts[layoutIndex];
                 DrivePreset layoutPreset = loadedPreset;
                 applyDriveLayout(layoutPreset, layout);
                 layoutPreset.validate();
@@ -671,10 +821,15 @@ int main(int argc, char** argv) {
                         label + ": static LOD vertex counts do not strictly reduce");
                 require(wheelCounts[0] > wheelCounts[1] && wheelCounts[1] > wheelCounts[2],
                         label + ": wheel LOD vertex counts do not strictly reduce");
+                require(caliperCounts[0] > caliperCounts[1] && caliperCounts[1] > caliperCounts[2],
+                        label + ": caliper LOD vertex counts do not strictly reduce");
 
                 std::array<std::size_t, 3> dynamicCounts{};
                 const VehicleVisualMetrics dynamic = checkDynamicBuild(
                     layoutPreset.vehicle, info, label, &dynamicCounts);
+                layoutPartCounts[layoutIndex] = parts.size();
+                layoutStaticCounts[layoutIndex] = staticCounts[0];
+                layoutDynamicCounts[layoutIndex] = dynamicCounts[0];
                 if (layout == DriveLayout::allWheelDrive) {
                     awdPartCounts[presetIndex] = parts.size();
                     awdStaticCounts[presetIndex] = staticCounts[0];
@@ -709,6 +864,22 @@ int main(int argc, char** argv) {
                           << " camber_error=" << dynamic.wheelCamberError
                           << '\n';
             }
+            // Layout consistency: driven hardware follows driven axles and the
+            // propshaft hardware is omitted for RWD. Layout order is AWD/RWD/FWD.
+            require(layoutPartCounts[0] - layoutPartCounts[2] == 21,
+                    std::string(preset.name) +
+                    ": AWD/FWD part count difference does not match driven rear axle and diff cover");
+            require(layoutPartCounts[0] - layoutPartCounts[1] == 28,
+                    std::string(preset.name) +
+                    ": AWD/RWD part count difference does not match driven front axle, propshaft and diff cover");
+            require(layoutStaticCounts[0] > layoutStaticCounts[2] &&
+                    layoutStaticCounts[2] > layoutStaticCounts[1],
+                    std::string(preset.name) +
+                    ": static vertex counts do not follow AWD > FWD > RWD layout hardware");
+            require(layoutDynamicCounts[0] > layoutDynamicCounts[2] &&
+                    layoutDynamicCounts[2] > layoutDynamicCounts[1],
+                    std::string(preset.name) +
+                    ": dynamic vertex counts do not follow AWD > FWD > RWD driven shafts");
         }
         // New engine-bay details must scale with cylinder count and engine type
         // (presets: v8, v8-single-intake, boxer6, inline4, inline6).

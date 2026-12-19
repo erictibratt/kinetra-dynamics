@@ -140,3 +140,27 @@ unique IDs, resolved parents, palette materials, finite pivots/axes and
 animated flags/axes where appropriate. All detail follows
 `VehicleVisualLod`; header geometry/metrics and all physics/audio/engine/tire/
 track behavior are unchanged.
+
+## Driveline, wheel/brake hardware and exhaust visual overhaul (Phase 4, 2026-12-19)
+
+`src/vehicle_visual_model.cpp` now builds enriched exposed driveline/gearbox
+and differential casing detail (bellhousing ribs/clutch slave hardware,
+split-case seam bolts, tail end cover with boss/bolts/ribs/fill and drain
+plugs, side oil filter/cooler canister and clamped lines, lower transaxle
+torque brace, layout-following differential covers/fasteners, propshaft
+U-joints/slip joint/centre bearing, driven-corner CV joint collars, ribbed
+boots/clamps, splined stub collars and hub retaining nuts), upgraded shared
+wheel/rotor/caliper meshes (LOD-scaled rim barrel/lip profiles, spoke ribs and
+button bolts, wheel studs, center-cap rings, valve stems, cross-drilled rotor
+dimples, caliper pad retaining pins/clips) and enriched exhaust secondary
+hardware (collector inlet flange ears/bolts, primary-entry collars and
+heat-wrap sleeves, tail hanger with isolator bushing, O2 bung/plug/cable,
+resonator fittings/clamps, two-face flange bolts, muffler hanger bushings,
+rolled hollow tip lips and throttle-driven visual tail valve flaps). Layout
+part/vertex ordering follows AWD > FWD > RWD driven hardware; header primary
+paths, collector dimensions, existing part IDs and all physics/tire/track/
+engine/ECU/audio paths are unchanged. New descriptors cover every added part
+with unique IDs, resolved parents, palette materials, finite pivots/axes and
+animated flags/axes where appropriate; detail and segment counts reduce
+through `VehicleVisualLod`. Measurements and reproduce commands are in
+`VEHICLE_VISUALS.md` and `VALIDATION.md`.

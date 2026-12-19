@@ -879,3 +879,72 @@ unchanged.
   static visual parts; full LOD adds ~125k static and ~79k dynamic vertices for
   V8 AWD (still 60 FPS pacing on this host; lower quality uses reduced/minimal
   LOD). `out/` was not changed or installed.
+
+## Driveline, wheel/brake hardware and exhaust visual overhaul (Phase 4, 2026-12-19)
+
+`src/vehicle_visual_model.cpp` now adds Phase 4 exposed driveline/transmission,
+wheel/brake and exhaust hardware detail: bellhousing ribs/clutch slave
+hardware, split-case seam bolt rows, gearbox tail end cover/boss/bolts/ribs/
+fill and drain plugs, side oil filter/cooler canister and clamped lines, lower
+transaxle torque brace, layout-following front/rear differential covers and
+fasteners, propshaft U-joint spiders/caps, splined slip joint and insulated
+centre bearing bracket, driven-corner CV joint collars, ribbed boots/clamps,
+splined stub collar and hub retaining nut; shared wheel/rotor/caliper mesh
+updates (LOD-scaled rim barrel and face lip profiles, spoke ribs and root
+bolts, wheel studs, cap rings, valve stems, cross-drilled rotor dimples, pad
+retainer pins/clips); and secondary exhaust details (collector inlet flange
+ears/bolts, primary-entry weld/heat-wrap collars, tail hanger bushing, O2
+bung/plug/cable, resonator fittings/clamp, two-face flange bolts, muffler
+hanger bushings, rolled tip lips, throttle-driven visual tail valve flaps).
+No new library helper was needed; header primary paths/collector geometry/
+metrics, existing part IDs/presence rules, tire mesh (`23184`) and all physics/
+tire/track/engine/ECU/audio code are unchanged, and `out/` was not installed
+or committed.
+
+- **CTest:** `tests/visual_model.cpp` now also requires the new part IDs,
+  selected parent chains, animated rotation axes for propshaft/CV/wheel/rotor/
+  tail-valve parts, static caliper retainer pins, layout-specific front/rear
+  differential covers, propshaft hardware and driven-corner CV hardware,
+  per-active-bank exhaust counts, per-cylinder primary collar/wrap counts,
+  layout part-count differences (AWD-FWD 21, AWD-RWD 28), strict
+  static/wheel/caliper/dynamic LOD reductions and AWD > FWD > RWD static/
+  dynamic vertex ordering, while retaining deterministic builds, wheel-center
+  error `< 1e-5` (actual `1.49e-8 m`), steer/camber `< 0.001 rad` (actual `0`)
+  and exact Phase 0 header metrics at every LOD. CPU
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 199.88 s, `vehicle_physics` 1.43 s,
+  `visual_model` 6.35 s, `engine_operations` 7.09 s; total 214.76 s).
+- **Zero-load parity:** V8 `start` 2.4 s trace `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Geometry captures:** five three-second engine-camera captures in ignored
+  `captures/phase4-driveline/` pass `scripts/validate_vehicle_geometry.py` at
+  `60.33-60.36 FPS`, physics `0.99984-1.000x`, zero audio starvation, empty
+  errors; header metrics unchanged (`9.00/53.35`, `9.00/53.35`, `4.35/55.21`,
+  `11.53/46.34`, `11.43/46.08` mm gap/bend; primaries/collectors
+  `8/2, 8/2, 6/2, 4/1, 6/2`). Full-LOD static vertices
+  V8/V8-single/boxer6/inline4/inline6: `557964/550884/496908/408732/489324`
+  (wheel `30468`, tire `23184`, caliper `4488`; AWD parts
+  `471/468/441/390/441`; materials `14`; V8 layout parts AWD/RWD/FWD
+  `471/443/450`). LOD static counts (full/reduced/minimal): V8
+  `557964/283224/184854`; V8 single `550884/279948/183042`; boxer6
+  `496908/248340/160830`; inline4 `408732/198480/126576`; inline6
+  `489324/243756/157446`; wheel `30468/17934/11904`; caliper
+  `4488/2640/2004`; tire unchanged `23184/23184/23184`; dynamic V8 AWD
+  `149556/83580/62940` (RWD `141012/77844/58572`, FWD `141048/77880/58608`).
+  Four-second V8 orbit/chase captures in ignored
+  `captures/phase4-driveline-views/` logged `60.04/60.09 FPS`, physics
+  `0.99550/0.99486x`, zero starvation, empty errors, `visual_lod=full`,
+  wheel-center error `1.4e-6 m`. Engine/header visibility was visually
+  inspected in engine/orbit crops: engine bay, headers/collectors and firewall
+  remain unobstructed with visible transaxle/filter, rolled tips, O2 cable and
+  detailed wheels.
+- **Caveats:** Phase 4 detail is schematic visual packaging without a global
+  collision solver; propshaft/gearbox internals remain visual, tail valve
+  flaps follow `engine.throttle` for display only and do not modify physics/CFD/
+  acoustics; the tire mesh is unchanged. Full LOD adds ~50.7k static and
+  ~12.3k dynamic vertices for V8 AWD (wheel +6.96k, caliper +0.34k) while
+  holding 60 FPS pacing on this host; reduced/minimal LOD handles slower GPUs.
+  An initial parallel zero-load + capture run overlapped an unrelated leftover
+  `out/kinetra_drive.exe` process and logged degraded pacing; clean sequential
+  reruns reported above pass all gates. `out/` was not changed or installed.

@@ -699,3 +699,180 @@ parts tied to the steering rack descriptor, not a new steering input model.
 Full-LOD geometry increased (~+125k static vertices and ~+79k dynamic vertices
 for V8 AWD), while capture performance remained at the 60 FPS pacing target on
 this host; slower GPUs should rely on reduced/minimal LOD or lower quality.
+
+## Driveline, wheel/brake hardware and exhaust visual overhaul (Phase 4, 2026-12-19)
+
+Phase 4 enriches the exposed driveline/transmission, wheel/brake hardware and
+exhaust system consistently across all five engine presets and AWD/RWD/FWD.
+All geometry remains deterministic, code-generated, SI/chassis-local and
+renderer-independent in `src/vehicle_visual_model.cpp`; it reuses the Phase 1
+material palette and LOD/detail helpers (no new library helper was required).
+Existing driveline kinematics/torque visuals and layout-specific part presence
+rules are unchanged; header primary curves, collector dimensions and exact
+header metrics are unchanged. No physics, tire, track, engine/ECU or audio code
+changed, no third-party assets or textures were added, and the tire mesh is
+unchanged (`23184` vertices). No `out/` binaries were installed or committed.
+
+### Geometry additions
+
+- **Driveline/transmission:** bellhousing radial cast ribs, bottom clutch
+  inspection plate with bolts, clutch release lever/pivot bracket, clutch slave
+  cylinder/pushrod and clamped hydraulic hose; split-case gearbox seam bolt
+  rows along the casing top, sides and bottom; tail end cover with gasket seam,
+  raised boss, bolt circle, radial cast ribs, fill plug and casing bottom drain
+  plug; side-mounted oil filter/cooler canister with mounting band/bracket and
+  two clamped cooler lines to casing fittings; lower transaxle torque reaction
+  brace with rubber bushings/bolts; front/rear differential housing cast ribs,
+  output seal rings/stub collars, bearing-cap blocks with bolt pairs, and
+  layout-following front/rear differential covers, cover gasket/boss/bolt
+  circles/ribs/fill or drain plugs (front cover only when front driven, rear
+  cover only when rear driven); propshaft U-joint cross spiders with bearing
+  caps/two-face flange bolts, splined slip-joint sleeve and rubber-insulated
+  centre support bearing with bracket ears/bolts, omitted entirely for RWD;
+  driven halfshafts get metal CV joint collars, LOD-scaled ribbed boots with
+  large crimp clamps and small steel band clamps, splined outer stub collar and
+  hub retaining nut, only on driven corners (AWD four, RWD/FWD two).
+- **Wheels/tires/brakes:** the shared wheel mesh now has LOD-scaled rim barrel
+  and face lip profiles with bead-seat steps, raised tapered ribs on each split
+  spoke, spoke-root button bolts, protruding wheel studs behind the lug nuts,
+  centre-cap trim rings and a rubber/chrome valve stem on both faces. The
+  shared vented rotor adds LOD-scaled cross-drilled friction-face dimples to
+  the existing hat rings, hat bolt circles, slots/retaining screws and internal
+  vanes. The nonrotating caliper adds pad retainer pins, anti-rattle clip tabs
+  and pad-edge backing tabs to the existing bridge/pads/bolts/bleed nipple/
+  banjo/hose stub. The tire mesh is unchanged; wheel, tire and caliper remain
+  separate cached buffers with unchanged rotation/steering/camber posing.
+- **Exhaust:** header primary centrelines and `headerCollector()` geometry are
+  untouched. Each primary gets collector-entry weld and heat-wrap sleeve
+  collars on its straight lane; each active collector gets a six-ear inlet
+  flange with bolts, a tail hanger arm with rubber isolator bushing/bolt, heat
+  wrap on the tail, an outer-side lambda/O2 bung with hex nut/plug, clipped
+  rubber cable/connector, resonator branch with LOD-scaled sides, root weld
+  collar, crimp clamp, end fitting ring/bolt, two-face bolts on collector and
+  muffler flange joints, muffler strap LOD segment scaling, and isolator
+  bushings/bolts at both muffler hanger frame ends. Each outlet tip gets a
+  rolled chrome lip ring; dynamic geometry adds a throttle-driven visual valve
+  flap plate and shaft inside each outlet of each active bank (no flow/physics
+  state modified).
+
+### Part descriptors
+
+All existing IDs and parents remain valid. New stable IDs include:
+
+- Driveline: `bellhousing_ribs`, `bellhousing_clutch_slave`,
+  `transaxle_case_seam_bolts`, `transaxle_case_end_cover`,
+  `transaxle_cover_bolts`, `transaxle_fill_plug`, `transaxle_drain_plug`,
+  `transaxle_oil_filter`, `transaxle_oil_cooler_line`,
+  `transaxle_lower_brace`; layout-following `front_differential_cover`,
+  `front_differential_cover_bolts`, `front_differential_fill_plug` (AWD/FWD)
+  and `rear_differential_cover`, `rear_differential_cover_bolts`,
+  `rear_differential_drain_plug` (AWD/RWD); AWD/FWD-only
+  `propshaft_flange_rear/front`, `propshaft_ujoint_rear/front`,
+  `propshaft_center_bearing`, `propshaft_slip_joint` (animated); per driven
+  corner `cv_joint_inner/outer_<c>`, `cv_boot_inner/outer_<c>`,
+  `cv_boot_clamp_inner/outer_<c>`, `cv_spline_<c>`, `cv_axle_nut_<c>`
+  (`<c>` = `fl/fr/rl/rr`, all parented to `halfshaft_<c>` and animated).
+- Wheels/brakes (all four corners): `wheel_rim_lip_<c>`, `wheel_spoke_<c>`,
+  `wheel_spoke_bolts_<c>`, `wheel_studs_<c>`, `wheel_valve_<c>`,
+  `rotor_vented_disc_<c>`, `rotor_drilled_<c>` (animated) and
+  `caliper_retainer_pins_<c>` (static, parented to `caliper_<c>`).
+- Exhaust: per cylinder `exhaust_primary_collar_<i>`,
+  `exhaust_primary_wrap_<i>`; per active bank `exhaust_collector_flange_<b>`,
+  `exhaust_collector_hanger_<b>`, `exhaust_collector_wrap_<b>`,
+  `exhaust_o2_bung_<b>`, `exhaust_o2_cable_<b>`, `exhaust_resonator_<b>`,
+  `exhaust_resonator_clamp_<b>`, `exhaust_muffler_hanger_<b>`,
+  `exhaust_tip_rolled_<b>` and animated `exhaust_tail_valve_<b>_0/_1`
+  (rotation axis Z).
+
+AWD part counts V8/V8-single-intake/boxer6/inline4/inline6 are
+**471/468/441/390/441**; materials **14**. Layout counts for V8 are AWD/RWD/FWD
+**471/443/450** (AWD-FWD always 21 for rear driven corners plus rear diff
+cover group; AWD-RWD always 28 for front driven corners, propshaft hardware
+and front diff cover group).
+
+### LOD and vertex counts
+
+Full-LOD static vertices (opaque+transparent) V8/V8-single/boxer6/inline4/
+inline6: **557964/550884/496908/408732/489324**. Shared wheel **30468**, tire
+**23184** (unchanged), caliper **4488**. Static LOD (full/reduced/minimal): V8
+`557964/283224/184854`; V8 single `550884/279948/183042`; boxer6
+`496908/248340/160830`; inline4 `408732/198480/126576`; inline6
+`489324/243756/157446`. Wheel LOD `30468/17934/11904`; caliper
+`4488/2640/2004`; tire unchanged `23184/23184/23184`; dynamic V8 AWD
+`149556/83580/62940` (RWD `141012/77844/58572`, FWD `141048/77880/58608`).
+V8 static full layout counts are AWD/FWD/RWD `557964/548700/536340`. New
+fasteners, washers, bolt rows/circles, clamps, ribs, drilled holes, boot ribs,
+spoke/rim/rotor/valve/yoke segment counts all reduce through `VehicleVisualLod`;
+small fasteners/clamps are omitted at minimal LOD.
+
+### Validation and measurements
+
+- **CTest `visual_model`** (`tests/visual_model.cpp`) now also requires the new
+  driveline/exhaust/wheel/rotor/caliper part IDs, selected parent chains,
+  animated rotation axes for propshaft/CV/wheel/rotor/tail-valve parts, static
+  flags for caliper retainer pins, layout-specific presence of front/rear diff
+  covers, propshaft hardware and driven-corner CV hardware, per-active-bank
+  exhaust counts, per-cylinder primary collar/wrap counts, layout part-count
+  differences (AWD-FWD 21, AWD-RWD 28), strict static/wheel/caliper/dynamic LOD
+  reductions, and layout static/dynamic vertex ordering (AWD > FWD > RWD). It
+  retains all strict Phase 0-3 checks: deterministic byte-identical builds,
+  wheel-center error `< 1e-5` (actual `1.49e-8 m`), steer/camber error
+  `< 0.001 rad` (actual `0`), and exact Phase 0 header metrics at every LOD
+  (`9.00/53.35`, `9.00/53.35`, `4.35/55.21`, `11.53/46.34`, `11.43/46.08` mm
+  gap/bend).
+- **CPU build/tests:**
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 199.88 s, `vehicle_physics` 1.43 s,
+  `visual_model` 6.35 s, `engine_operations` 7.09 s; total 214.76 s).
+- **Zero-load parity:** `build/release/kinetra_cli.exe --config configs/v8.json
+  --scenario start --seconds 2.4 --threads 4 --trace captures/phase4-zero-load.csv`
+  produced `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Five-preset engine captures** (3 s, 10 threads, autopilot, engine camera,
+  `--hide-dyno --hide-gauges`) in ignored `captures/phase4-driveline/` all pass
+  `python scripts/validate_vehicle_geometry.py captures/phase4-driveline`:
+  `60.33-60.36 FPS`, physics `0.99984-1.000x`, zero audio starvation, empty
+  errors; exact Phase 0/1 header gaps/bends and primaries/collectors
+  (`8/2, 8/2, 6/2, 4/1, 6/2`). Engine/header/tail visibility was inspected in
+  the engine and orbit crops: the firewall cutaway, engine bay and exhaust
+  collectors remain unobstructed, with visible transaxle end cover, oil
+  filter, rolled tips, O2 cable and detailed wheels.
+- **V8 views:** 4 s orbit/chase captures in ignored
+  `captures/phase4-driveline-views/` logged `60.04/60.09 FPS`, physics
+  `0.99550/0.99486x`, zero audio starvation, empty errors, `visual_lod=full`,
+  wheel-center error `1.4/1.4e-6 m`.
+- **Host-contention note:** an initial parallel zero-load + capture run
+  overlapped an unrelated leftover `out/kinetra_drive.exe` process and logged
+  reduced FPS/physics pacing; clean sequential reruns reported above all meet
+  the >=55 FPS, physics ~1, zero-starvation gates.
+
+### Reproduce
+
+    ./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release
+    build/release/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase4-zero-load.csv
+    Get-FileHash captures/phase4-zero-load.csv -Algorithm SHA256
+    $dir = (New-Item -ItemType Directory -Force captures/phase4-driveline).FullName
+    $exe = (Resolve-Path 'build/release/kinetra_drive.exe').Path
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $dir "$preset.bmp"),(Join-Path $dir "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $preset" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase4-driveline
+
+### Caveats
+
+Phase 4 geometry is schematic reduced-order visual packaging with no global
+solid-intersection/collision certificate; bellhousing, gearbox covers, oil
+filter/cooler lines, differential covers, propshaft joints/centre bearing,
+CV boots/clamps, rim/spoke/rotor details and exhaust hangers/bungs/valves are
+engineering approximations rather than factory CAD. Propshaft/gearbox internals
+remain visual; the new tail flap plates animate only from `engine.throttle` for
+presentation and do not alter engine, CFD, acoustic or driveline physics. Full
+LOD adds ~50.7k static and ~12.3k dynamic vertices for V8 AWD (wheel +6.96k,
+caliper +0.34k) and still held the 60 FPS pacing target on this host; slower
+GPUs should use reduced/minimal LOD or lower quality. The tire mesh was left
+unchanged to preserve its existing continuous tread/sidewall profile and
+budget.
