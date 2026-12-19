@@ -84,3 +84,111 @@ The initial front reference unexpectedly reported a 1 × 1 client area, so it ha
 The ten-second turn capture reached 4.118 degrees steering, 9.9 m/s² lateral acceleration and 60.01 FPS. Across the seven valid release cases, maximum wheel-center error was 2.33 micrometers, maximum steer error 4.88e-7 degrees and maximum camber error 1.12e-7 degrees. The inline-six held 60.00 FPS at 0.990× physics with 14 starved audio blocks; the boxer-six held 60.00 FPS at 1.000× with zero starved blocks. The V8 and boxer-six runs recorded zero software audio underruns. Two CPU CTest suites passed on the completed visual branch, including the 14-DOF vehicle, engine, torque coupling and stability validations. The final window-only refinement was rebuilt and verified in all seven real rendering cases.
 
 Before screenshots and logs are in captures/visual-before. Final engine, front, orbit, chase, turn, inline-six and boxer-six screenshots and logs are in captures/visual-delivery. The original source PNGs were reviewed visually. The final geometry preserves the physical wheelbase of 2.650 m and the same per-wheel simulation state, fixed vehicle preset and mechanical/thermal solver. Genuine gearbox internals and finer cast forms require further geometry measurements. Frame timing under heavier concurrent workloads remains variable.
+
+## Phase 1 geometry refinement (2026-12-19)
+
+This checkpoint revises the exposed vehicle packaging after close-up review of the
+inconsistent cabin frame and tightly intersecting boxer headers. The work is based
+on f0bb096 in the independent branch codex/vehicle-geometry-phase1. It is a visual
+model in chassis-local SI units. The simulated pipe lengths and gas network remain
+the calibrated physics representation.
+
+### Geometry
+
+- The cabin now has a single sill on each side, matching front/rear roof nodes,
+  a continuous roof perimeter, connected floor cross-members and short corner
+  braces. Front and rear cradle longitudinals connect exactly at the lower
+  suspension nodes and bumper crossbars. The static model uses the existing
+  suspension's 0.20 m and 0.16 m inboard longitudinal pickup offsets and its
+  -0.235 m, -0.04 m and 0.115 m lower, upper and damper elevations. Clevis ears,
+  bolts and tower braces are visible.
+- Header ports reference the cylinder's bank-local head direction, with boxer
+  exhaust ports facing down, V8 ports facing out/down and inline ports facing
+  laterally. Each active exhaust bank gets distinct cubic primary routes with
+  parallel rearward runs, separated by the actual visual tube diameter plus
+  12 mm between lane centrelines beyond the bend. The primary OD uses the
+  configured gas diameter plus 3 mm to approximate an exposed tube wall.
+  The common collector has a perforated stadium-shaped inlet and a tapered
+  chamber ending in the configured tail diameter. The collector length is
+  selected using the configured volume and approximate average cross-sectional
+  area, clamped to 0.12–0.23 m as a packaging assumption. Inline4 now has only
+  the active bank's collector/tail. Mufflers extend rearwards from their
+  upstream connections and have separate tapered end transitions. V-engine
+  primary lanes descend inside the rear tower. A custom muffler is limited to
+  available visual packaging space, and zero length draws an uninterrupted tail.
+- Cast longitudinal engine/head rails, connected intake ports, crankcase
+  windows, port flanges and bolts preserve inspection of the moving assembly.
+  The transaxle has distinct case sections, a bellhousing flange, ribs and bolts.
+  Three radiator frames retain their mounts on connected cradle sections.
+  Hoses connect the centre and side cores to visible junctions and supported
+  supply/return paths. Mounts are relocated onto the cradle as visual brackets.
+
+### Reproduce
+
+From the phase-1 checkout, using the existing portable toolchain:
+
+    ./scripts/build.ps1 -ToolchainRoot 'C:/Users/Eric Tibratt/Documents/ChatGPT/Fluid Sim 3D/.tools' -BuildDirectory build/phase1 -Test
+    $dir = (New-Item -ItemType Directory -Force captures/phase1-release).FullName
+    $exe = (Resolve-Path build/phase1/kinetra_drive.exe).Path
+    foreach ($preset in @('boxer6','v8','inline4','inline6','v8-single-intake')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 6 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $dir "$preset.bmp"),(Join-Path $dir "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $preset" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase1-release
+
+The checker validates captures at 1434 x 869, at least 55 FPS, the expected
+primary and collector counts, a minimum of 2 mm between primary surfaces and
+a bend radius of at least 1.5 visual tube radii. Clearance uses the closest
+distance between the sampled centreline segments within each exhaust group,
+minus the primary diameter. Bend radius is calculated from cubic derivatives
+at 65 parameter samples per bend. These are engineering-visualization
+regression tolerances, not OEM manufacturing requirements or a global
+collision certificate. Wheel pose tolerances are 10 micrometres, 0.001 degrees
+steer and 0.001 degrees camber.
+
+### Final six-second CPU renderer captures
+
+| Preset | Primaries / collectors | Minimum gap mm | Minimum bend radius mm | FPS | Physics factor | Starved blocks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| V8 | 8 / 2 | 9.00 | 53.35 | 60.00 | 0.999 | 5 |
+| V8 single intake | 8 / 2 | 9.00 | 53.35 | 59.99 | 0.979 | 30 |
+| Boxer6 | 6 / 2 | 4.35 | 55.21 | 58.70 | 1.000 | 0 |
+| Inline4 | 4 / 1 | 11.53 | 46.34 | 59.99 | 1.000 | 0 |
+| Inline6 | 6 / 2 | 11.43 | 46.08 | 60.00 | 1.000 | 0 |
+
+All five pass the geometry checker. Maximum wheel centre error was 2.34
+micrometres. A separate three-second, four-worker intermediate set at
+captures/phase1-views includes front, chase and orbit views. The intermediate
+views and final engine captures were inspected for cabin cross-member
+continuity, chassis mounts and radiator packaging. The first four-worker
+baseline (captures/phase1-before) experienced variable CPU load including
+starved audio. The first release run had a V8 frame-time spike and two
+1 x 1 client areas. The three invalid performance/capture cases were rerun
+successfully (captures/phase1-release-retry). The final results show average
+58.7�60 FPS and P99 frame time 19.8�40.9 ms. The V8 and V8 single-intake
+reported 5 and 30 starved audio blocks respectively during concurrent host
+work. The previous intermediate six-second V8 capture reported zero
+starvation. A controlled isolated performance comparison remains outstanding.
+No audio code is part of this checkpoint.
+
+CPU CTest on the identical core revision: engine_operations passed in
+8.83 s. The initial validation run exceeded a 180 s timeout while producing
+normal metrics; the repeat with a 720 s timeout passed in 242.55 s.
+The final renderer rebuilt successfully. CUDA was not built or tested for
+this renderer-only checkpoint.
+
+### Remaining limitations
+
+No full solid-intersection solver or factory CAD is available. The frame
+does not represent a validated crash structure, the exhaust package is
+schematic rather than measured and the visual manifold grouping on the
+inline-six uses opposite sides for the model's two logical groups. The
+clearance measurement checks primary pairs within a group, not the
+primary-to-chassis, cooling, or suspension envelopes. Custom engine layouts
+with larger bores, tube diameters or different cylinder counts require a fresh
+visual clearance review. The visual tube geometry is deliberately independent
+of the CFD and acoustics model; calibrated routing and equal-length targets
+would need measured dimensions. The cooling routing, cast engine/transmission
+forms, and joints are reduced-detail representations.
