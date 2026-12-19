@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="sv"><head><meta charset="utf-8"><title>Kinetra ljud-A/B ? fas 1</title>
+<style>
+body{font-family:Segoe UI,sans-serif;margin:24px;background:#0d1117;color:#e6edf3;max-width:1100px}
+h1{margin-bottom:4px} p{color:#9da7b3;line-height:1.45} table{border-collapse:collapse;width:100%;margin-top:18px}
+th,td{padding:10px;border-bottom:1px solid #26303d;text-align:left;vertical-align:middle} audio{width:280px}
+.gain{font-size:12px;color:#9da7b3} code{background:#161b22;padding:2px 5px;border-radius:4px}
+</style></head><body>
+<h1>Kinetra Dynamics ? ljud-A/B, fas 1</h1>
+<p><strong>Legacy</strong> = nuvarande standardljud (of?r?ndrat). <strong>Kandidat</strong> = opt-in <code>--audio-candidate</code> (fast gain, state-gate, path/topology, state flow noise, outlet-radiation, dry IR, directivity). Filerna i varje rad ?r RMS-niv?matchade s? att du kan j?mf?ra karakt?r snarare ?n volym. Anv?nd g?rna h?rlurar och j?mf?r start/idle f?rst, d?refter varvtals-h?ll, limiter och shutdown. Inget kandidatl?ge ?r standard f?rr?n du har lyssnat och godk?nt.</p>
+<table>
+<thead><tr><th>Scenario</th><th>Legacy (nuvarande standard)</th><th>Kandidat (opt-in)</th></tr></thead>
+<tbody>
+    <tr>
+      <td><strong>v8-warm-idle</strong><br><span class="gain">RMS-match: +46.2 dB</span></td>
+      <td><audio controls preload="none" src="v8-warm-idle-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-warm-idle-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-cold-idle</strong><br><span class="gain">RMS-match: +46.2 dB</span></td>
+      <td><audio controls preload="none" src="v8-cold-idle-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-cold-idle-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-start</strong><br><span class="gain">RMS-match: +43.7 dB</span></td>
+      <td><audio controls preload="none" src="v8-start-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-start-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-shutdown</strong><br><span class="gain">RMS-match: +44.1 dB</span></td>
+      <td><audio controls preload="none" src="v8-shutdown-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-shutdown-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-hold2500</strong><br><span class="gain">RMS-match: +32.1 dB</span></td>
+      <td><audio controls preload="none" src="v8-hold2500-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-hold2500-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-hold4000</strong><br><span class="gain">RMS-match: +22.7 dB</span></td>
+      <td><audio controls preload="none" src="v8-hold4000-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-hold4000-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-hold7800</strong><br><span class="gain">RMS-match: +11.3 dB</span></td>
+      <td><audio controls preload="none" src="v8-hold7800-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-hold7800-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-rapid-rev</strong><br><span class="gain">RMS-match: +19.9 dB</span></td>
+      <td><audio controls preload="none" src="v8-rapid-rev-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-rapid-rev-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-limiter</strong><br><span class="gain">RMS-match: +10.4 dB</span></td>
+      <td><audio controls preload="none" src="v8-limiter-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-limiter-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>v8-full-load</strong><br><span class="gain">RMS-match: +12.4 dB</span></td>
+      <td><audio controls preload="none" src="v8-full-load-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="v8-full-load-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>boxer6-hold4000</strong><br><span class="gain">RMS-match: +18.9 dB</span></td>
+      <td><audio controls preload="none" src="boxer6-hold4000-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="boxer6-hold4000-candidate.wav"></audio></td>
+    </tr>
+    <tr>
+      <td><strong>inline4-hold4000</strong><br><span class="gain">RMS-match: +25.2 dB</span></td>
+      <td><audio controls preload="none" src="inline4-hold4000-legacy.wav"></audio></td>
+      <td><audio controls preload="none" src="inline4-hold4000-candidate.wav"></audio></td>
+    </tr>
+</tbody></table>
+<p>Objektiva m?tt och full rapport: <code>ab-report.json</code>. Teknisk dokumentation: <code>AUDIO_REALISM_PHASE1.md</code>.</p>
+</body></html>
