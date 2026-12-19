@@ -100,3 +100,13 @@ Sequential CPU release build, 4 threads, V8 dyno-hold 4000 RPM 3.5 s (`--wav` ou
 - **Reduced-order models**: outlet radiation is a compact monopole with density/temperature scaling, not full CFD far-field radiation; directivity is a low-order analytical law without frequency/ka dependence or measured multi-angle validation; dry IR removes modal coloration but changes absolute level (needs explicit gain/level calibration); fixed-gain mastering has large idle-to-limiter dynamic range (no slow state-driven gain implemented).
 - **Not implemented (explicitly out of scope or later phases)**: P1-4 listener/binaural/Doppler, P1-5 road/wind/tire noise or squeal retune, P2-1 Phase B physics/ECU per-cylinder event strategies, P2-2 junction/crossover network, P2-3 body/cabin/tunnel transfer, P3-1 measured Audi R8 campaign/psychoacoustic panel. Per-cylinder flags are exposed read-only and not yet used for per-cylinder audio gating.
 - **Alias metric caveat**: `compare_alias` uses a simple 40-tap decimation and includes interpolation/stochastic differences; dedicated sweep/bandwidth and loopback measurements on target hardware remain.
+
+## Coordinator integration verification (2026-12-19)
+
+- Merged Agent 13 (`bf1e170`) into `master`; the test binary staged in the agent branch was discarded so `out/kinetra_drive.exe` was rebuilt from the combined release sources.
+- CPU `scripts/build.ps1 -Test`: **2/2 passed** (`validation` 158.59 s, `engine_operations` 7.03 s).
+- CUDA `scripts/build.ps1 -Cuda -Test -Install`: **4/4 passed** (`validation` 158.16 s, `engine_operations` 7.00 s, `cuda_parity` 0.26 s, `cuda_engine_conservation` 10.62 s) and installed the combined `out/` release binaries.
+- V8 zero-load `start` trace (2.4 s, 4 threads): `3,963,205` bytes, SHA-256 `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F` ? unchanged.
+- Four-camera desktop smoke (`scripts/drive3d_smoke.ps1 -Exe out/kinetra_drive.exe -Config configs/v8.json -Seconds 5 -Threads 10`): chase/front/orbit/engine all `exit=0 ok=True`, `59.87-60.01 FPS`, physics `0.99986-1.00000x`, `0` underrun blocks, no error.
+- Installed CLI candidate sanity (`--engine v8 --scenario warm-idle --seconds 1 --threads 4 --audio --audio-candidate --audio-diagnostics --wav`): `audio_frames=48000`, `clipped_frames=0`, `audio_s=0.0267`, diagnostics report `mastering=fixed gate_mode=state propagation=path noise=state source=outlet-radiation exhaust_ir=dry notches=hf directivity=1`.
+- Listening pairs and report copied to `captures/audio-ab/` in the main repository (ignored); legacy remains the default audio path until human listening/coordinator decision.
