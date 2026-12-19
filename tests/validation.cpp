@@ -739,6 +739,213 @@ void acousticBandwidth() {
     }
 }
 
+void acousticWaveguide(const EngineConfig& cfg) {
+    constexpr int rate = 96000;
+    constexpr double temperature = 573.15;
+    const double c = std::sqrt(gammaGas * gasR * temperature);
+    constexpr double diameter = 0.045;
+    const double z = AcousticNetwork::impedance(diameter, temperature);
+    // Measure both gain and phase of lossless propagation between matched
+    // terminations, with different physical lengths and sampling delays.
+    for (double length : {0.34, 1.24}) {
+        for (double frequency : {300.0, 1200.0, 2400.0, 4000.0}) {
+            AcousticNetwork network(rate);
+            const int source = network.junction(), end = network.junction();
+            network.tube(source, end, length, diameter, temperature, false);
+            network.setSource(end, 0, 1 / z);
+            network.validate();
+            std::complex<double> measured{};
+            const double flow = 1e-5, omega = 2 * pi * frequency;
+            for (int i = 0; i < rate / 10; ++i) {
+                const double phase = omega * i / rate;
+                network.setSource(source, flow * std::cos(phase), 1 / z);
+                network.step();
+                if (i >= rate / 20) measured += network.pressure(end) * std::exp(std::complex<double>{0, -phase});
+            }
+            measured *= 2.0 / (rate / 20);
+            const auto target = 0.5 * z * flow * std::exp(std::complex<double>{0, -omega * length / c});
+            const auto relative = measured / target;
+            const double lossDb = 20 * std::log10(std::abs(relative)), phaseDegrees = std::arg(relative) / degrees;
+            std::cout << "matched tube L=" << length << " f=" << frequency
+                      << " amplitude error dB=" << lossDb << " phase error deg=" << phaseDegrees << '\n';
+            check(std::abs(lossDb) < 0.05 && std::abs(phaseDegrees) < 1,
+                  "lossless waveguide transfer");
+        }
+    }
+
+    // Thin viscothermal boundary-layer attenuation/phase reference. The
+    // shelf design is anchored at 2 kHz; validate the neighboring band too.
+    for (double length : {0.34, 1.24}) {
+        for (double frequency : {300.0, 1200.0, 2000.0, 4000.0}) {
+            AcousticNetwork network(rate);
+            const int source = network.junction(), end = network.junction();
+            network.tube(source, end, length, diameter, temperature, true);
+            network.setSource(end, 0, 1 / z);
+            network.validate();
+            const double rho = atmosphere / (gasR * temperature);
+            const double viscosity = 1.81e-5 * std::pow(temperature / 293.15, 0.7);
+            const double alpha = std::sqrt(pi * frequency * viscosity / rho) *
+                (1 + (gammaGas - 1) / std::sqrt(0.71)) / (diameter * 0.5 * c);
+            const double flow = 1e-5, omega = 2 * pi * frequency;
+            std::complex<double> measured{};
+            for (int i = 0; i < rate / 10; ++i) {
+                const double phase = omega * i / rate;
+                network.setSource(source, flow * std::cos(phase), 1 / z);
+                network.step();
+                if (i >= rate / 20) measured += network.pressure(end) * std::exp(std::complex<double>{0, -phase});
+            }
+            measured *= 2.0 / (rate / 20);
+            const auto target = 0.5 * z * flow *
+                std::exp(std::complex<double>{-alpha * length, -(omega / c + alpha) * length});
+            const auto relative = measured / target;
+            const double errorDb = 20 * std::log10(std::abs(relative)), phaseDegrees = std::arg(relative) / degrees;
+            std::cout << "viscothermal L=" << length << " f=" << frequency
+                      << " amplitude error dB=" << errorDb << " phase error deg=" << phaseDegrees << '\n';
+            check(std::abs(errorDb) < 1 && std::abs(phaseDegrees) < 10, "viscothermal loss approximation");
+            if (frequency == 2000)
+                check(std::abs(errorDb) < 0.01 && std::abs(phaseDegrees) < 0.1, "viscothermal anchor");
+        }
+    }
+
+    {
+        AcousticNetwork network(rate);
+        const int source = network.junction(), resistance = network.resistance(), end = network.junction();
+        network.tube(source, resistance, 0.34, diameter, temperature, false);
+        network.tube(resistance, end, 0.34, diameter, temperature, false);
+        network.setResistance(resistance, z);
+        network.setSource(end, 0, 1 / z);
+        network.validate();
+        double emitted{}, received{}, reflected{};
+        for (int i = 0; i < rate / 20; ++i) {
+            const double p = i < 32 ? std::sin(pi * i / 32.0) : 0;
+            network.setSource(source, 2 * p / z, 1 / z);
+            network.step();
+            emitted += p * p / z;
+            received += std::pow(network.pressure(end), 2) / z;
+            reflected += std::pow(network.pressure(source) - p, 2) / z;
+        }
+        metric("waveguide series loss energy fraction", 1 - (received + reflected) / emitted);
+        check(std::abs(received / emitted - 4.0 / 9) < 1e-5 &&
+              std::abs(reflected / emitted - 1.0 / 9) < 1e-5, "passive series resistance balance");
+    }
+
+    // Parallel area junction: match all three ducts and compare the outgoing
+    // energy fractions to analytical pressure-wave scattering coefficients.
+    {
+        AcousticNetwork network(rate);
+        const int source = network.junction(), junction = network.junction();
+        const int end1 = network.junction(), end2 = network.junction();
+        const double z2 = AcousticNetwork::impedance(0.06, temperature);
+        const double z3 = AcousticNetwork::impedance(0.035, temperature);
+        network.tube(source, junction, 0.34, diameter, temperature, false);
+        network.tube(junction, end1, 0.24, 0.06, temperature, false);
+        network.tube(junction, end2, 0.28, 0.035, temperature, false);
+        network.setSource(end1, 0, 1 / z2);
+        network.setSource(end2, 0, 1 / z3);
+        network.validate();
+        double emitted{}, received1{}, received2{}, reflected{};
+        for (int i = 0; i < rate / 20; ++i) {
+            const double p = i < 32 ? std::sin(pi * i / 32.0) : 0;
+            network.setSource(source, 2 * p / z, 1 / z);
+            network.step();
+            emitted += p * p / z;
+            const double backward = network.pressure(source) - p;
+            reflected += backward * backward / z;
+            received1 += std::pow(network.pressure(end1), 2) / z2;
+            received2 += std::pow(network.pressure(end2), 2) / z3;
+        }
+        const double residual = std::abs((reflected + received1 + received2) / emitted - 1);
+        const double transmit = 2 / z / (1 / z + 1 / z2 + 1 / z3);
+        metric("waveguide area-junction energy residual", residual);
+        check(residual < 1e-5 && std::abs(received1 / emitted - transmit * transmit * z / z2) < 1e-5 &&
+              std::abs(received2 / emitted - transmit * transmit * z / z3) < 1e-5,
+              "lossless area scattering and energy balance");
+    }
+
+    // Collector compliance: use a matched duct so the analytical node
+    // impedance is 1/(Y+j*w*C), with no returning wave.
+    {
+        AcousticNetwork network(rate);
+        const double volume = 0.0011, compliance = volume / (gammaGas * atmosphere);
+        const int collector = network.junction(volume), end = network.junction();
+        network.tube(collector, end, 0.34, diameter, temperature, false);
+        network.setSource(end, 0, 1 / z);
+        network.validate();
+        constexpr double frequency = 500, flow = 0.00001;
+        std::complex<double> measured{};
+        for (int i = 0; i < rate / 5; ++i) {
+            const double phase = 2 * pi * frequency * i / rate;
+            network.setSource(collector, flow * std::cos(phase));
+            network.step();
+            if (i >= rate / 10) measured += network.pressure(collector) * std::exp(std::complex<double>{0, -phase});
+        }
+        measured *= 2.0 / (rate / 10);
+        const auto target = flow / std::complex<double>{1 / z, 2 * pi * frequency * compliance};
+        metric("waveguide collector relative complex error", std::abs(measured / target - 1.0));
+        check(std::abs(measured / target - 1.0) < 0.001, "collector compliance response");
+    }
+
+    // Quarter-wave resonance shifts with physical tube length and temperature.
+    // Impulse response is measured with the causal radiation load.
+    for (double length : {1.0, 1.2}) {
+        for (double gasTemperature : {293.15, 586.3}) {
+            AcousticNetwork network(rate);
+            const double speed = std::sqrt(gammaGas * gasR * gasTemperature);
+            constexpr double radius = 0.0355;
+            const int source = network.junction(), end = network.radiation(radius, speed);
+            network.tube(source, end, length, 2 * radius, gasTemperature, false);
+            network.validate();
+            std::vector<double> impulse(rate * 2);
+            for (int i = 0; i < static_cast<int>(impulse.size()); ++i) {
+                network.setSource(source, i == 0 ? 1e-5 : 0);
+                network.step();
+                impulse[i] = network.outletFlow(end);
+            }
+            const double target = speed / (4 * (length + 0.6133 * radius));
+            double bestFrequency{}, bestMagnitude{};
+            for (double f = target * 0.94; f < target * 1.06; f += 0.25) {
+                std::complex<double> response{};
+                const auto rotation = std::exp(std::complex<double>{0, -2 * pi * f / rate});
+                std::complex<double> phasor{1, 0};
+                for (const double value : impulse) {
+                    response += value * phasor;
+                    phasor *= rotation;
+                }
+                if (std::abs(response) > bestMagnitude) {
+                    bestMagnitude = std::abs(response);
+                    bestFrequency = f;
+                }
+            }
+            std::cout << "waveguide quarter-wave L=" << length << " T=" << gasTemperature
+                      << " predicted=" << target << " measured=" << bestFrequency << '\n';
+            check(std::abs(bestFrequency / target - 1) < 0.02, "waveguide resonance scaling");
+        }
+    }
+
+    // Full topology, zero excitation and finite response to real-valued valve
+    // pulses. The production engine can have one or two banks.
+    ExhaustWaveguide guide(cfg, rate, 700, 500);
+    std::array<double, EngineState::maxAcousticCylinders> mass{}, lift{};
+    std::array<double, 2> outlet{};
+    for (int i = 0; i < 1000; ++i) {
+        const auto value = guide.process(mass, lift, outlet);
+        check(value[0] == 0 && value[1] == 0, "silent waveguide without excitation");
+    }
+    double peak{};
+    for (int i = 0; i < rate; ++i) {
+        mass[0] = i < 100 ? 0.01 * std::sin(pi * i / 100) : 0;
+        lift[0] = i < 100 ? 0.004 : 0;
+        const auto value = guide.process(mass, lift, outlet);
+        check(std::isfinite(value[0]) && std::isfinite(value[1]), "finite waveguide impulse response");
+        peak = std::max({peak, std::abs(value[0]), std::abs(value[1])});
+        if (cfg.banks.back() == 0 && std::find(cfg.banks.begin(), cfg.banks.end(), 1) == cfg.banks.end())
+            check(value[1] == 0, "inactive bank is silent");
+        if (i < rate / 10000) check(value[0] == 0 && value[1] == 0, "causal waveguide impulse response");
+    }
+    check(peak > 1e-8, "waveguide transmits valve flow");
+    std::cout << "Validation passed\n";
+}
+
 void geometryFlow() {
     const double forward = orifice(air, {air.rho * 0.4, 0, air.p * 0.4, 1}, 0.001);
     const double harder = orifice(air, {air.rho * 0.2, 0, air.p * 0.2, 1}, 0.001);
@@ -6244,6 +6451,10 @@ int main(int argc, char** argv) {
         if (argc<2||argc>3) throw std::runtime_error("expected path to V8 configuration and optional test mode");
         if(argc==3) {
             const std::string option=argv[2];
+            if(option=="--waveguide") {
+                acousticWaveguide(loadConfig(argv[1]));
+                return 0;
+            }
             if(option=="--acoustic-bandwidth") {
                 acousticBandwidth();
                 return 0;

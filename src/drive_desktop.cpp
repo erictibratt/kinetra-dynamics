@@ -4744,7 +4744,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else throw std::invalid_argument("expected chase, front, orbit or engine camera");
             } else if (option == L"--source") {
                 if (!parseExhaustSource(narrowArg(argv[++i]), options.audio.exhaustSource))
-                    throw std::invalid_argument("expected runner, tailpipe, outlet-radiation or volume-monopole exhaust source");
+                    throw std::invalid_argument("expected runner, tailpipe, outlet-radiation, volume-monopole or waveguide exhaust source");
             } else if (option == L"--mastering") {
                 if (!parseMasteringMode(narrowArg(argv[++i]), options.audio.mastering))
                     throw std::invalid_argument("expected mastering legacy, fixed or raw");
@@ -4769,6 +4769,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else throw std::invalid_argument("expected notches all, none, half or first");
             } else if (option == L"--exhaust-gain") options.audio.exhaustStaticGain = std::stod(argv[++i]);
             else if (option == L"--exhaust-input-hz") options.audio.exhaustInputCutoffHz = std::stod(argv[++i]);
+            else if (option == L"--waveguide-hot-k") options.audio.waveguideHotTemperature = std::stod(argv[++i]);
+            else if (option == L"--waveguide-outlet-k") options.audio.waveguideOutletTemperature = std::stod(argv[++i]);
             else if (option == L"--outlet-gain") options.audio.outletRadiationGain = std::stod(argv[++i]);
             else if (option == L"--jet-gain") options.audio.exhaustJetNoiseGain = std::stod(argv[++i]);
             else if (option == L"--intake-gain") options.audio.intakeNoiseGain = std::stod(argv[++i]);

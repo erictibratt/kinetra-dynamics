@@ -354,6 +354,12 @@ void validateAudioOptions(const AudioOptions& options) {
           && options.exhaustInputCutoffHz <= 10000.0))
         throw std::invalid_argument("invalid audio option: exhaustInputCutoffHz");
     finitePositive(options.exhaustJetNoiseGain, "exhaustJetNoiseGain");
+    for (double temperature : {options.waveguideHotTemperature, options.waveguideOutletTemperature}) {
+        if (!(std::isfinite(temperature) && temperature >= 250 && temperature <= 1800))
+            throw std::invalid_argument("waveguide temperature must be between 250 and 1800 K");
+    }
+    if (options.exhaustSource == ExhaustSource::waveguide && options.exhaustIr != ExhaustIrMode::dry)
+        throw std::invalid_argument("waveguide source requires --exhaust-ir dry");
     finitePositive(options.intakeNoiseGain, "intakeNoiseGain");
     if (!(std::isfinite(options.agcCorrectionWeight)
           && options.agcCorrectionWeight >= 0.0 && options.agcCorrectionWeight <= 1.0))
@@ -487,6 +493,7 @@ bool parseExhaustSource(std::string_view text, ExhaustSource& source) {
     if (text == "runner") { source = ExhaustSource::runner; return true; }
     if (text == "tailpipe") { source = ExhaustSource::tailpipe; return true; }
     if (text == "volume-monopole") { source = ExhaustSource::volumeMonopole; return true; }
+    if (text == "waveguide") { source = ExhaustSource::waveguide; return true; }
     if (text == "outlet-radiation" || text == "outlet" || text == "radiation") {
         source = ExhaustSource::outletRadiation; return true;
     }
@@ -520,6 +527,7 @@ std::string_view audioModeName(ExhaustSource source) {
         case ExhaustSource::tailpipe: return "tailpipe";
         case ExhaustSource::outletRadiation: return "outlet-radiation";
         case ExhaustSource::volumeMonopole: return "volume-monopole";
+        case ExhaustSource::waveguide: return "waveguide";
     }
     return "runner";
 }
@@ -552,6 +560,7 @@ Acoustics::Acoustics(int sampleRate, double listenerDistance, double listenerOff
 
 Acoustics::Acoustics(const EngineConfig& config, int sampleRate, double listenerDistance,
                      double listenerOffset, const AudioOptions& options) {
+    acousticConfig_ = config;
     const auto topology = acousticTopology(config);
     initialize(sampleRate, listenerDistance, listenerOffset, topology.twinIntake,
                topology.inlineEvenFire, topology.boxerSix, options, &topology);
@@ -577,6 +586,12 @@ void Acoustics::initialize(int sampleRate, double listenerDistance, double liste
     validateAudioOptions(options);
     options_ = options;
     exhaustSource_ = options_.exhaustSource;
+    waveguide_.reset();
+    if (exhaustSource_ == ExhaustSource::waveguide) {
+        if (!acousticConfig_) throw std::invalid_argument("waveguide requires engine geometry");
+        waveguide_ = std::make_unique<ExhaustWaveguide>(*acousticConfig_, oversampleRate_,
+            options_.waveguideHotTemperature, options_.waveguideOutletTemperature);
+    }
     if (topology) {
         topology_ = *topology;
     } else {
@@ -696,7 +711,9 @@ void Acoustics::initialize(int sampleRate, double listenerDistance, double liste
     exhaust_[0].seed = 0x1f123bb5u;
     exhaust_[1].seed = 0x6a09e667u;
     for (auto& channel : exhaust_) {
-        channel.inputLowpass.setCutoff(options_.exhaustInputCutoffHz, sampleRate_);
+        const double sourceCutoff = waveguide_ ? std::min(options_.exhaustInputCutoffHz,
+            0.85 * waveguide_->planarLimitHz()) : options_.exhaustInputCutoffHz;
+        channel.inputLowpass.setCutoff(sourceCutoff, sampleRate_);
         channel.jitterNoiseFilter.setCutoff(jitterCutoff, sampleRate_);
         channel.airNoiseFilter.setCutoff(airNoiseCutoff, sampleRate_);
     }
@@ -744,6 +761,14 @@ void Acoustics::configure(const AudioOptions& options) {
                options, configTopologyValid_ ? &configTopology_ : nullptr);
 }
 
+void Acoustics::setExhaustSource(ExhaustSource source) {
+    if (source != exhaustSource_ &&
+        (source == ExhaustSource::waveguide || exhaustSource_ == ExhaustSource::waveguide))
+        throw std::logic_error("waveguide source must be selected when constructing Acoustics");
+    options_.exhaustSource = source;
+    exhaustSource_ = source;
+}
+
 AudioDiagnostics Acoustics::diagnostics() const {
     AudioDiagnostics result;
     result.rawExhaustPeak = diagRawPeak_;
@@ -770,6 +795,9 @@ AudioDiagnostics Acoustics::diagnostics() const {
     result.attackRms = diagFrames_ > 0 ? std::sqrt(diagAttackSquares_ / diagFrames_) : 0.0;
     result.attackEvents = diagAttackEvents_;
     result.effectiveAgcWeight = effectiveAgcWeight_;
+    result.waveguidePlanarLimitHz = waveguide_ ? waveguide_->planarLimitHz() : 0;
+    result.effectiveExhaustInputHz = waveguide_ ? std::min(options_.exhaustInputCutoffHz,
+        0.85 * result.waveguidePlanarLimitHz) : options_.exhaustInputCutoffHz;
     return result;
 }
 
@@ -1258,7 +1286,7 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
                 channel.previousInput = bankRaw_[bank];
             }
         }
-    } else { // outletRadiation: monopole strength rho_exit/rho_air * dQ/dt
+    } else if (exhaustSource_ == ExhaustSource::outletRadiation) { // monopole strength rho_exit/rho_air * dQ/dt
         const bool firstState = previousTime_ == 0.0;
         for (int bank = 0; bank < 2; ++bank) {
             const double derivative = firstState ? 0.0
@@ -1266,7 +1294,8 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
             bankRaw_[bank] = options_.outletRadiationGain * bankDensityRatio_[bank] * derivative;
         }
     }
-    const bool volumeMonopole = exhaustSource_ == ExhaustSource::volumeMonopole;
+    const bool waveguideMode = exhaustSource_ == ExhaustSource::waveguide;
+    const bool volumeMonopole = exhaustSource_ == ExhaustSource::volumeMonopole || waveguideMode;
     for (int bank = 0; bank < 2; ++bank) {
         double physicalDelay = 0.0;
         if (exhaustSource_ == ExhaustSource::runner) {
@@ -1352,8 +1381,20 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
         input[4] = std::lerp(previousSignal_[4], signals[4], t);
         const double tickTime = static_cast<double>(tick_) / oversampleRate_;
         fir_[writeFir_] = sample(input, velocities, layers, tickTime);
+        if (waveguideMode) {
+            std::array<double, EngineState::maxAcousticCylinders> mass{}, lift{};
+            std::array<double, 2> outletMass{};
+            for (int cylinder = 0; cylinder < cylinderCount; ++cylinder) {
+                mass[cylinder] = std::lerp(previousValveMassFlow_[cylinder], state.exhaustValveMassFlow[cylinder], t);
+                lift[cylinder] = std::lerp(previousValveLift_[cylinder], state.exhaustValveLift[cylinder], t);
+            }
+            for (int bank = 0; bank < 2; ++bank)
+                outletMass[bank] = std::lerp(previousBankMassFlow_[bank], state.exhaustMassFlow[bank], t);
+            bankRaw_ = waveguide_->process(mass, lift, outletMass);
+        }
         for (int bank = 0; bank < 2; ++bank)
-            exhaust_[bank].fir[writeFir_] = static_cast<float>(std::lerp(previousBankRaw_[bank], bankRaw_[bank], t));
+            exhaust_[bank].fir[writeFir_] = static_cast<float>(waveguideMode ? bankRaw_[bank] :
+                std::lerp(previousBankRaw_[bank], bankRaw_[bank], t));
         if (tick_ % 2 == 0) {
             double left = 0, right = 0;
             int position = writeFir_;
@@ -1605,8 +1646,8 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
             if (stems) {
                 const int index = result.count;
                 stems->rawSource[static_cast<std::size_t>(index)] = {
-                    static_cast<float>(std::lerp(previousBankRaw_[0], bankRaw_[0], t)),
-                    static_cast<float>(std::lerp(previousBankRaw_[1], bankRaw_[1], t))};
+                    static_cast<float>(waveguideMode ? bankRaw_[0] : std::lerp(previousBankRaw_[0], bankRaw_[0], t)),
+                    static_cast<float>(waveguideMode ? bankRaw_[1] : std::lerp(previousBankRaw_[1], bankRaw_[1], t))};
                 stems->inputFiltered[index] = {inputFiltered[0], inputFiltered[1]};
                 stems->outletVolumeFlow[index] = {
                     static_cast<float>(std::lerp(previousBankFlow_[0], state.exhaustFlow[0], t)),
@@ -1632,6 +1673,10 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
     previousSignal_ = signals;
     previousSpeed_ = speeds;
     previousBankRaw_ = bankRaw_;
+    if (waveguideMode) {
+        previousValveMassFlow_ = state.exhaustValveMassFlow;
+        previousValveLift_ = state.exhaustValveLift;
+    }
     for (int bank = 0; bank < 2; ++bank) {
         previousBankFlow_[bank] = state.exhaustFlow[bank];
         previousBankMassFlow_[bank] = state.exhaustMassFlow[bank];

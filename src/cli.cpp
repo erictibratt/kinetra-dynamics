@@ -211,12 +211,19 @@ void printAudioDiagnostics(const Acoustics& mixer, const AudioOptions& options) 
               << " gate_state=" << audioModeName(d.gateState)
               << " active_banks=" << d.activeBanks
               << " travel0_s=" << d.travelTimeSeconds[0]
-              << " travel1_s=" << d.travelTimeSeconds[1] << '\n';
+              << " travel1_s=" << d.travelTimeSeconds[1];
+    if (options.exhaustSource == ExhaustSource::waveguide)
+        std::cout << " waveguide_hot_k=" << options.waveguideHotTemperature
+                  << " waveguide_outlet_k=" << options.waveguideOutletTemperature
+                  << " waveguide_planar_hz=" << d.waveguidePlanarLimitHz
+                  << " effective_exhaust_input_hz=" << d.effectiveExhaustInputHz;
+    std::cout << '\n';
 }
 
 int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned threads, bool cuda, bool autopilot,
              bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
              std::filesystem::path irFile, AudioOptions audioOptions, AudioMix mix, int rate, double listener,
+             double listenerOffset,
              bool audioDiagnostics, bool profileEngine, bool wavFloat, std::filesystem::path recordReplay,
              std::filesystem::path playReplay, std::filesystem::path ghostFile, GearboxType gearbox,
              TrackId track, std::filesystem::path stemDir, DriveAssistSettings assists) {
@@ -253,7 +260,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
         AcousticsSetup setup;
         setup.rate = rate;
         setup.listenerDistance = listener;
-        setup.listenerOffset = 0.0;
+        setup.listenerOffset = listenerOffset;
         setup.impulseResponse = irFile;
         setup.options = audioOptions;
         mixer = makeAcoustics(session.engine().config(), setup);
@@ -384,7 +391,7 @@ int run(int argc, char** argv) {
     std::filesystem::path recordReplayFile, playReplayFile, ghostFile, stemDir, acousticTraceFile;
     std::string enginePreset;
     std::string_view name = "start";
-    double seconds = 2.4, fixed = 0, listener = 1.65;
+    double seconds = 2.4, fixed = 0, listener = 1.65, listenerOffset = 0.0;
     int rate = 48000;
     unsigned threads = 1;
     bool acoustics = false, cuda = false, drive = false, autopilot = false, profileEngine = false;
@@ -421,8 +428,9 @@ int run(int argc, char** argv) {
         const std::string_view key = argv[i];
         if (key == "--help") {
             std::cout << "kinetra_cli [--config FILE | --engine v8|v8-single-intake|inline4|inline6|boxer6] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
-                         "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
-                         "            [--ir FILE.wav] [--source runner|tailpipe|outlet-radiation|volume-monopole] [--exhaust-input-hz HZ]\n"
+                         "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--listener-offset M] [--layer NAME]\n"
+                         "            [--ir FILE.wav] [--source runner|tailpipe|outlet-radiation|volume-monopole|waveguide] [--exhaust-input-hz HZ]\n"
+                         "            [--waveguide-hot-k K] [--waveguide-outlet-k K] (waveguide requires dry IR)\n"
                          "            [--mastering legacy|fixed|raw] [--gate legacy|state] [--propagation legacy|path]\n"
                          "            [--noise legacy|state] [--exhaust-ir procedural|dry] [--notches all|none|half|first]\n"
                          "            [--directivity] [--rate-hardening]\n"
@@ -564,10 +572,11 @@ int run(int argc, char** argv) {
         else if (key == "--seconds") seconds = number(value);
         else if (key == "--fixed-dt") fixed = number(value);
         else if (key == "--listener-distance") listener = number(value);
+        else if (key == "--listener-offset") listenerOffset = number(value);
         else if (key == "--ir") irFile = value;
         else if (key == "--source") {
             if (!parseExhaustSource(value, audioOptions.exhaustSource))
-                throw std::invalid_argument("expected runner, tailpipe, outlet-radiation or volume-monopole exhaust source");
+                throw std::invalid_argument("expected runner, tailpipe, outlet-radiation, volume-monopole or waveguide exhaust source");
         }
         else if (key == "--mastering") {
             if (!parseMasteringMode(value, audioOptions.mastering))
@@ -598,6 +607,8 @@ int run(int argc, char** argv) {
             else throw std::invalid_argument("expected notches all, none, half or first");
         }
         else if (key == "--exhaust-input-hz") audioOptions.exhaustInputCutoffHz = number(value);
+        else if (key == "--waveguide-hot-k") audioOptions.waveguideHotTemperature = number(value);
+        else if (key == "--waveguide-outlet-k") audioOptions.waveguideOutletTemperature = number(value);
         else if (key == "--exhaust-gain") audioOptions.exhaustStaticGain = number(value);
         else if (key == "--outlet-gain") audioOptions.outletRadiationGain = number(value);
         else if (key == "--jet-gain") audioOptions.exhaustJetNoiseGain = number(value);
@@ -759,7 +770,7 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("acoustic-trace requires a stationary engine scenario");
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
-                        wavFile, traceFile, irFile, audioOptions, mix, rate, listener, audioDiagnostics,
+                        wavFile, traceFile, irFile, audioOptions, mix, rate, listener, listenerOffset, audioDiagnostics,
                         profileEngine, wavFloat, recordReplayFile, playReplayFile, ghostFile, gearbox,
                         trackExplicit ? trackChoice : (presetFile.empty() ? TrackId::oval : inferTrackId(presetFile)),
                         stemDir, assists);
@@ -786,7 +797,7 @@ int run(int argc, char** argv) {
         AcousticsSetup setup;
         setup.rate = rate;
         setup.listenerDistance = listener;
-        setup.listenerOffset = 0.0;
+        setup.listenerOffset = listenerOffset;
         setup.impulseResponse = irFile;
         setup.options = audioOptions;
         mixer = makeAcoustics(cfg, setup);

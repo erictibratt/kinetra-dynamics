@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kinetra/engine.hpp"
+#include "kinetra/acoustic_waveguide.hpp"
 
 #include <array>
 #include <atomic>
@@ -19,7 +20,7 @@ namespace kinetra {
 struct AudioFrame { float left{}, right{}; };
 struct AudioMix { bool exhaust{true}, intake{true}, mechanical{true}, turbulence{true}; };
 
-enum class ExhaustSource { runner, tailpipe, outletRadiation, volumeMonopole };
+enum class ExhaustSource { runner, tailpipe, outletRadiation, volumeMonopole, waveguide };
 enum class MasteringMode { legacy, fixedGain, raw };
 enum class StartupGateMode { legacy, stateMachine };
 enum class PropagationMode { legacy, pathResolved };
@@ -70,6 +71,9 @@ struct AudioOptions {
     double exhaustStaticGain{defaultExhaustStaticGain};
     double outletRadiationGain{defaultOutletRadiationGain};
     double exhaustInputCutoffHz{1900.0}; // independent pre-IR source bandwidth
+    // Frozen reference temperature profile of the independent acoustic network.
+    double waveguideHotTemperature{700.0};
+    double waveguideOutletTemperature{500.0};
     double exhaustJetNoiseGain{defaultExhaustJetNoiseGain};
     double intakeNoiseGain{defaultIntakeNoiseGain};
     // Dynamics experiment (legacy mastering only): scale the legacy AGC gain
@@ -177,6 +181,8 @@ struct AudioDiagnostics {
     double attackRms{};
     std::uint64_t attackEvents{};
     double effectiveAgcWeight{1.0};
+    double waveguidePlanarLimitHz{};
+    double effectiveExhaustInputHz{};
 };
 
 bool parseMasteringMode(std::string_view text, MasteringMode& mode);
@@ -262,7 +268,7 @@ struct AudioFrames {
 // are the stereo ear signals before/after the final soft limiter. inputFiltered
 // is bank-wise after the independent input lowpass; outlet flow stems use
 // m^3/s and kg/s, respectively. preMastering is the stereo ear signal before gain.
-// For volumeMonopole with dry IR, raw/inputFiltered are m^3/s, preIr is m^3/s^2,
+// For volumeMonopole and waveguide with dry IR, raw/inputFiltered are m^3/s, preIr is m^3/s^2,
 // and preMastering approximates Pa. Export these diagnostics as float WAV.
 struct AudioStemFrames {
     std::array<AudioFrame, 8> rawSource{}, preIr{}, postIr{};
@@ -307,7 +313,7 @@ public:
     AudioFrames update(const EngineState& state, AudioMix layers = {},
                        AudioStemFrames* stems = nullptr);
     [[nodiscard]] int rate() const { return sampleRate_; }
-    void setExhaustSource(ExhaustSource source) { options_.exhaustSource = source; exhaustSource_ = source; }
+    void setExhaustSource(ExhaustSource source);
     [[nodiscard]] ExhaustSource exhaustSource() const { return options_.exhaustSource; }
     // Options are applied before the first update; layout-affecting propagation
     // options must be supplied at construction.
@@ -404,6 +410,9 @@ private:
     bool inlineEvenFire_{}, boxerSix_{};
     bool configTopologyValid_{};
     AcousticTopology configTopology_{};
+    std::optional<EngineConfig> acousticConfig_;
+    std::unique_ptr<ExhaustWaveguide> waveguide_;
+    std::array<double, EngineState::maxAcousticCylinders> previousValveMassFlow_{}, previousValveLift_{};
     ExhaustSource exhaustSource_{ExhaustSource::runner};
     std::uint64_t tick_{};
     std::uint32_t noiseSeed_{0x4bad7159};
