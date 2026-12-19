@@ -1,10 +1,10 @@
 # Agentstatus
 
-Uppdaterad: 2026-12-18 23:34
+Uppdaterad: 2026-12-19 01:02
 
-Master: `4471514` Mark Agent 10 driveline selector integrated
+Master: `33f6450` Integrate opt-in audio realism phase 1, audio regression harness and 48/96 hardening
 
-13 agenter: 12 klara/integrerade, 1 aktiva, 0 ovriga
+13 agenter: 13 klara/integrerade, 0 aktiva, 0 ovriga
 
 | # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
 |---:|---|---|---|---|---|---|---|
@@ -20,6 +20,6 @@ Master: `4471514` Mark Agent 10 driveline selector integrated
 | 10 | Driveline selector AWD/RWD/FWD | Selectable AWD/RWD/FWD driveline via HUD selector/F4 and CLI --driveline | Klar - integrerad | agent10/driveline-selector | df2cb13 Add selectable AWD/RWD/FWD driveline layout selector | driveline-selector |  |
 | 11 | Optimization audit | Read-only audit of performance, architecture, tests and documentation optimization opportunities | Klar - read-only | - | - | - | Report: OPTIMIZATION_AUDIT.md |
 | 12 | Acoustic realism proposals | Read-only road map for physically grounded engine/exhaust/vehicle audio realism improvements | Klar - read-only | - | - | - | Report: AUDIO_REALISM_PROPOSALS.md |
-| 13 | Audio realism phase 1 | Deterministic audio baseline harness and opt-in candidate paths for fixed-gain mastering, start/stop gate, path/topology, outlet radiation/directivity, flow noise and 48/96 kHz checks | Aktiv - ej integrerad | agent13/audio-realism-phase1 | 4471514 Mark Agent 10 driveline selector integrated | audio-realism | 1 andrade filer |
+| 13 | Audio realism phase 1 | Deterministic audio baseline harness and opt-in candidate paths for fixed-gain mastering, start/stop gate, path/topology, outlet radiation/directivity, flow noise and 48/96 kHz checks | Klar - integrerad | agent13/audio-realism-phase1 | bf1e170 Add opt-in audio realism phase 1 chain, regression harness and 48/96 hardening | audio-realism |  |
 
 Genereras med `./scripts/agent_status.ps1 -WriteMarkdown`; manifestet finns i `agents-status.json`.

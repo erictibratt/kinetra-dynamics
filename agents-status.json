@@ -94,7 +94,7 @@
       "task": "Deterministic audio baseline harness and opt-in candidate paths for fixed-gain mastering, start/stop gate, path/topology, outlet radiation/directivity, flow noise and 48/96 kHz checks",
       "branch": "agent13/audio-realism-phase1",
       "worktree": "audio-realism",
-      "status": "active"
+      "status": "done"
     }
   ]
 }
