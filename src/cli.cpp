@@ -24,8 +24,9 @@ namespace {
 using namespace kinetra;
 using Clock = std::chrono::steady_clock;
 
-constexpr std::array scenarios{"start", "cold-idle", "warm-idle", "steady", "slow-sweep", "rapid-rev",
-                               "full-load", "partial-load", "release", "braking", "limiter", "shutdown", "dyno-hold"};
+constexpr std::array scenarios{"start", "cold-idle", "warm-idle", "steady", "slow-sweep", "sweep-8000",
+                               "rapid-rev", "full-load", "partial-load", "release", "braking", "limiter",
+                               "shutdown", "dyno-hold"};
 
 bool validScenario(std::string_view name) {
     return std::find(scenarios.begin(), scenarios.end(), name) != scenarios.end();
@@ -53,6 +54,7 @@ Control scenario(std::string_view name, const EngineState& state) {
     };
     if (name == "steady") govern(0.42, 3200, 140);
     else if (name == "slow-sweep") govern(0.64, 1300 + 5200 * ramp(6), 180);
+    else if (name == "sweep-8000") govern(0.64, 1000 + 7000 * ramp(30), 180);
     else if (name == "rapid-rev") input.throttle = settle < 0.75 ? 0.9 : 0;
     else if (name == "partial-load") govern(0.3, 3000, 115);
     else if (name == "release") input.throttle = settle < 1.25 ? 0.62 : 0;
@@ -131,6 +133,36 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
         << driveLayoutId(session.driveline().config().layout) << '\n';
 }
 
+struct AudioStemWriters {
+    bool active{};
+    std::array<std::unique_ptr<WavWriter>, audioStemCount> writers;
+
+    void open(const std::filesystem::path& directory, int rate, bool float32) {
+        if (directory.empty()) return;
+        std::filesystem::create_directories(directory);
+        for (std::size_t i = 0; i < audioStemCount; ++i)
+            writers[i] = std::make_unique<WavWriter>(
+                directory / (std::string(audioStemNames[i]) + ".wav"), rate, float32);
+        active = true;
+    }
+    void append(const AudioStemFrames& frames, int count) {
+        if (!active) return;
+        for (int f = 0; f < count; ++f) {
+            const auto index = static_cast<std::size_t>(f);
+            writers[0]->append(frames.rawSource[index]);
+            writers[1]->append(frames.preIr[index]);
+            writers[2]->append(frames.postIr[index]);
+            writers[3]->append(frames.postMastering[index]);
+            writers[4]->append(frames.baseMix[index]);
+            writers[5]->append(frames.finalMix[index]);
+        }
+    }
+    void finish() {
+        if (!active) return;
+        for (auto& writer : writers) writer->finish();
+    }
+};
+
 void printAudioDiagnostics(const Acoustics& mixer, const AudioOptions& options) {
     const auto d = mixer.diagnostics();
     std::cout << std::setprecision(10)
@@ -144,6 +176,17 @@ void printAudioDiagnostics(const Acoustics& mixer, const AudioOptions& options) 
               << " directivity=" << (options.exhaustDirectivity ? 1 : 0)
               << " rate_hardening=" << (options.rateHardening ? 1 : 0)
               << " load_mix=" << (options.loadDependentMix ? 1 : 0)
+              << " agc_weight=" << options.agcCorrectionWeight
+              << " agc_base=" << options.agcBaseGain
+              << " modal430_db=" << options.proceduralMode430GainDb
+              << " modal430_q=" << options.proceduralMode430QScale
+              << " mech_layer=" << options.mechanicalLayerGain
+              << " intake_layer=" << options.intakeLayerGain
+              << " turbulence_layer=" << options.turbulenceLayerGain
+              << " valve_seat=" << options.valveSeatGain
+              << " load_mix_intake=" << (options.loadDependentIntakeMix ? 1 : 0)
+              << " load_mix_mechanical=" << (options.loadDependentMechanicalMix ? 1 : 0)
+              << " shutdown_tail=" << (options.shutdownTail ? 1 : 0)
               << " raw_peak=" << d.rawExhaustPeak << " raw_rms=" << d.rawExhaustRms
               << " mastered_peak=" << d.masteredExhaustPeak
               << " mastered_rms=" << d.masteredExhaustRms
@@ -160,7 +203,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
              std::filesystem::path irFile, AudioOptions audioOptions, AudioMix mix, int rate, double listener,
              bool audioDiagnostics, bool profileEngine, bool wavFloat, std::filesystem::path recordReplay,
              std::filesystem::path playReplay, std::filesystem::path ghostFile, GearboxType gearbox,
-             TrackId track) {
+             TrackId track, std::filesystem::path stemDir) {
     Replay playback;
     const bool playing = !playReplay.empty();
     if (playing) playback = loadReplay(playReplay);
@@ -181,6 +224,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     std::unique_ptr<Acoustics> mixer;
     TireAudio tireAudio(rate);
     std::unique_ptr<WavWriter> wav;
+    AudioStemWriters stemWriters;
     std::ofstream trace;
     if (acoustics) {
         AcousticsSetup setup;
@@ -192,6 +236,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
         mixer = makeAcoustics(session.engine().config(), setup);
     }
     if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate, wavFloat);
+    stemWriters.open(stemDir, rate, wavFloat);
     if (!traceFile.empty()) {
         trace.open(traceFile);
         if (!trace) throw std::runtime_error("cannot open trace output");
@@ -211,8 +256,10 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
             const auto& vehicle = session.vehicleState();
             tireAudio.excite(tireSquealExcitation(vehicle.slipRatio, vehicle.slipAngle, vehicle.speed()),
                              vehicle.speed());
-            const auto frames = mixer->update(state, mix);
+            AudioStemFrames stems;
+            const auto frames = mixer->update(state, mix, stemWriters.active ? &stems : nullptr);
             audioSeconds += std::chrono::duration<double>(Clock::now() - begin).count();
+            stemWriters.append(stems, frames.count);
             for (int i = 0; i < frames.count; ++i) {
                 auto frame = frames.values[i];
                 if constexpr (tireSquealMixEnabled) {
@@ -250,6 +297,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
         if (!recordReplay.empty()) saveReplay(recorded, recordReplay);
     }
     if (wav) wav->finish();
+    stemWriters.finish();
     if (trace.is_open()) {
         trace.close();
         if (!trace) throw std::runtime_error("trace write failed");
@@ -303,7 +351,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
 
 int run(int argc, char** argv) {
     std::filesystem::path configFile, wavFile, traceFile, irFile, presetFile, writePresetFile, dynoCurveFile, dynoCacheFile;
-    std::filesystem::path recordReplayFile, playReplayFile, ghostFile;
+    std::filesystem::path recordReplayFile, playReplayFile, ghostFile, stemDir;
     std::string enginePreset;
     std::string_view name = "start";
     double seconds = 2.4, fixed = 0, listener = 1.65;
@@ -336,7 +384,12 @@ int run(int argc, char** argv) {
                          "            [--directivity] [--rate-hardening] [--audio-legacy|--audio-candidate|--audio-candidate-full]\n"
                          "            [--audio-diagnostics]\n"
                          "            [--exhaust-gain G] [--outlet-gain G] [--jet-gain G] [--intake-gain G]\n"
-                         "            [--load-mix on|off] [--wav-f32]\n"
+                         "            [--agc-correction W] [--agc-base-gain G]\n"
+                         "            [--modal-430-gain-db DB] [--modal-430-q-scale Q]\n"
+                         "            [--mechanical-gain G|--mechanical-db DB] [--intake-layer-gain G|--intake-layer-db DB]\n"
+                         "            [--turbulence-layer-gain G|--turbulence-layer-db DB] [--valve-seat-gain G|--valve-seat-db DB]\n"
+                         "            [--intake-load-mix on|off] [--mechanical-load-mix on|off] [--shutdown-tail]\n"
+                         "            [--load-mix on|off] [--stem-dir DIR] [--wav-f32]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--track oval|gp|drag]\n"
                          "            [--driveline awd|rwd|fwd] [--layout awd|rwd|fwd]\n"
@@ -361,6 +414,7 @@ int run(int argc, char** argv) {
         if (key == "--automatic") { gearbox = GearboxType::automatic; continue; }
         if (key == "--directivity") { audioOptions.exhaustDirectivity = true; continue; }
         if (key == "--rate-hardening") { audioOptions.rateHardening = true; continue; }
+        if (key == "--shutdown-tail") { audioOptions.shutdownTail = true; continue; }
         if (key == "--audio-legacy" || key == "--audio-candidate" || key == "--audio-candidate-full") { continue; }
         if (key == "--audio-diagnostics") { audioDiagnostics = true; continue; }
         if (key == "--wav-f32") { wavFloat = true; continue; }
@@ -434,11 +488,38 @@ int run(int argc, char** argv) {
         else if (key == "--outlet-gain") audioOptions.outletRadiationGain = number(value);
         else if (key == "--jet-gain") audioOptions.exhaustJetNoiseGain = number(value);
         else if (key == "--intake-gain") audioOptions.intakeNoiseGain = number(value);
+        else if (key == "--agc-correction") audioOptions.agcCorrectionWeight = number(value);
+        else if (key == "--agc-base-gain") audioOptions.agcBaseGain = number(value);
+        else if (key == "--modal-430-gain-db") audioOptions.proceduralMode430GainDb = number(value);
+        else if (key == "--modal-430-q-scale") audioOptions.proceduralMode430QScale = number(value);
+        else if (key == "--mechanical-gain") audioOptions.mechanicalLayerGain = number(value);
+        else if (key == "--mechanical-db")
+            audioOptions.mechanicalLayerGain = std::pow(10.0, number(value) / 20.0);
+        else if (key == "--intake-layer-gain") audioOptions.intakeLayerGain = number(value);
+        else if (key == "--intake-layer-db")
+            audioOptions.intakeLayerGain = std::pow(10.0, number(value) / 20.0);
+        else if (key == "--turbulence-layer-gain") audioOptions.turbulenceLayerGain = number(value);
+        else if (key == "--turbulence-layer-db")
+            audioOptions.turbulenceLayerGain = std::pow(10.0, number(value) / 20.0);
+        else if (key == "--valve-seat-gain") audioOptions.valveSeatGain = number(value);
+        else if (key == "--valve-seat-db")
+            audioOptions.valveSeatGain = std::pow(10.0, number(value) / 20.0);
         else if (key == "--load-mix") {
             if (std::string_view(value) == "on") audioOptions.loadDependentMix = true;
             else if (std::string_view(value) == "off") audioOptions.loadDependentMix = false;
             else throw std::invalid_argument("expected load-mix on or off");
         }
+        else if (key == "--intake-load-mix") {
+            if (std::string_view(value) == "on") audioOptions.loadDependentIntakeMix = true;
+            else if (std::string_view(value) == "off") audioOptions.loadDependentIntakeMix = false;
+            else throw std::invalid_argument("expected intake-load-mix on or off");
+        }
+        else if (key == "--mechanical-load-mix") {
+            if (std::string_view(value) == "on") audioOptions.loadDependentMechanicalMix = true;
+            else if (std::string_view(value) == "off") audioOptions.loadDependentMechanicalMix = false;
+            else throw std::invalid_argument("expected mechanical-load-mix on or off");
+        }
+        else if (key == "--stem-dir") { stemDir = value; acoustics = true; }
         else if (key == "--backend") {
             const std::string_view backend=value;
             if(backend!="cpu"&&backend!="cuda") throw std::invalid_argument("expected cpu or cuda backend");
@@ -556,7 +637,8 @@ int run(int argc, char** argv) {
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
                         wavFile, traceFile, irFile, audioOptions, mix, rate, listener, audioDiagnostics,
                         profileEngine, wavFloat, recordReplayFile, playReplayFile, ghostFile, gearbox,
-                        trackExplicit ? trackChoice : (presetFile.empty() ? TrackId::oval : inferTrackId(presetFile)));
+                        trackExplicit ? trackChoice : (presetFile.empty() ? TrackId::oval : inferTrackId(presetFile)),
+                        stemDir);
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
         if (!targetRpm || !pedal || *targetRpm <= cfg.idleRpm || *targetRpm >= cfg.limitRpm - 180 ||
@@ -574,6 +656,7 @@ int run(int argc, char** argv) {
     engine.enableProfiling(true);
     std::unique_ptr<Acoustics> mixer;
     std::unique_ptr<WavWriter> wav;
+    AudioStemWriters stemWriters;
     std::ofstream trace;
     if (acoustics) {
         AcousticsSetup setup;
@@ -585,6 +668,7 @@ int run(int argc, char** argv) {
         mixer = makeAcoustics(cfg, setup);
     }
     if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate, wavFloat);
+    stemWriters.open(stemDir, rate, wavFloat);
     if (!traceFile.empty()) {
         trace.open(traceFile);
         if (!trace) throw std::runtime_error("cannot open trace output");
@@ -606,8 +690,10 @@ int run(int argc, char** argv) {
         if (state.limiter) ++limiterSteps;
         if (mixer) {
             const auto begin = Clock::now();
-            const auto frames = mixer->update(state, mix);
+            AudioStemFrames stems;
+            const auto frames = mixer->update(state, mix, stemWriters.active ? &stems : nullptr);
             audioSeconds += std::chrono::duration<double>(Clock::now() - begin).count();
+            stemWriters.append(stems, frames.count);
             for (int i = 0; i < frames.count; ++i) {
                 const auto frame = frames.values[i];
                 const auto peak = std::max(std::abs(frame.left), std::abs(frame.right));
@@ -624,6 +710,7 @@ int run(int argc, char** argv) {
         }
     }
     if (wav) wav->finish();
+    stemWriters.finish();
     if (trace.is_open()) {
         trace.close();
         if (!trace) throw std::runtime_error("trace write failed");

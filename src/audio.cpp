@@ -30,6 +30,8 @@ constexpr double gateStopRpm = 450.0;
 constexpr double gateRunHoldSeconds = 0.18;
 constexpr double gateFadeInSeconds = 0.28;
 constexpr double gateFadeOutSeconds = 0.15;
+constexpr double shutdownTailStopRpm = 30.0;
+constexpr double shutdownTailFadeOutSeconds = 0.80;
 
 double ambientSoundSpeed() { return std::sqrt(gammaGas * gasR * roomTemperature); }
 double exhaustSoundSpeed(double temperature) {
@@ -343,10 +345,28 @@ void validateAudioOptions(const AudioOptions& options) {
         if (!(std::isfinite(value) && value > 0.0 && value <= 1e6))
             throw std::invalid_argument(std::string("invalid audio option: ") + label);
     };
+    const auto finiteNonnegative = [](double value, const char* label) {
+        if (!(std::isfinite(value) && value >= 0.0 && value <= 1e3))
+            throw std::invalid_argument(std::string("invalid audio option: ") + label);
+    };
     finitePositive(options.exhaustStaticGain, "exhaustStaticGain");
     finitePositive(options.outletRadiationGain, "outletRadiationGain");
     finitePositive(options.exhaustJetNoiseGain, "exhaustJetNoiseGain");
     finitePositive(options.intakeNoiseGain, "intakeNoiseGain");
+    if (!(std::isfinite(options.agcCorrectionWeight)
+          && options.agcCorrectionWeight >= 0.0 && options.agcCorrectionWeight <= 1.0))
+        throw std::invalid_argument("invalid audio option: agcCorrectionWeight");
+    finitePositive(options.agcBaseGain, "agcBaseGain");
+    if (!(std::isfinite(options.proceduralMode430GainDb)
+          && options.proceduralMode430GainDb >= -24.0 && options.proceduralMode430GainDb <= 12.0))
+        throw std::invalid_argument("invalid audio option: proceduralMode430GainDb");
+    if (!(std::isfinite(options.proceduralMode430QScale)
+          && options.proceduralMode430QScale > 0.1 && options.proceduralMode430QScale <= 4.0))
+        throw std::invalid_argument("invalid audio option: proceduralMode430QScale");
+    finiteNonnegative(options.mechanicalLayerGain, "mechanicalLayerGain");
+    finiteNonnegative(options.intakeLayerGain, "intakeLayerGain");
+    finiteNonnegative(options.turbulenceLayerGain, "turbulenceLayerGain");
+    finiteNonnegative(options.valveSeatGain, "valveSeatGain");
 }
 
 AudioOptions audioCandidateOptions() {
@@ -646,7 +666,8 @@ AudioDiagnostics Acoustics::diagnostics() const {
         result.outputRms = std::sqrt(diagOutputSquares_ / diagFrames_);
     }
     result.appliedGain = options_.mastering == MasteringMode::legacy
-        ? exhaustLevelGain_ : options_.exhaustStaticGain;
+        ? (options_.agcCorrectionWeight == 1.0 ? exhaustLevelGain_ : effectiveGain_)
+        : options_.exhaustStaticGain;
     result.minAppliedGain = diagMinGain_ > 0.0 ? diagMinGain_ : result.appliedGain;
     result.maxAppliedGain = diagMaxGain_ > 0.0 ? diagMaxGain_ : result.appliedGain;
     result.gateGain = options_.startupGate == StartupGateMode::legacy ? runGate_ : candidateGate_;
@@ -676,6 +697,7 @@ void Acoustics::resetStartupGate() {
     gateState_ = StartupGateState::off;
     gateTarget_ = 0.0;
     candidateGate_ = 0.0;
+    shutdownTailActive_ = false;
 }
 
 std::unique_ptr<Acoustics> makeAcoustics(const EngineConfig& config, const AcousticsSetup& setup) {
@@ -719,12 +741,17 @@ void Acoustics::buildProceduralImpulseResponse() {
     const std::size_t fade = std::min<std::size_t>(
         length, static_cast<std::size_t>(std::max(1, static_cast<int>(std::llround(0.01 * sampleRate_)))));
     double peak = 0;
+    const double mode430Gain = std::pow(10.0, options_.proceduralMode430GainDb / 20.0);
     for (std::size_t i = 0; i < length; ++i) {
         const double t = static_cast<double>(i) / sampleRate_;
         double value = 0;
-        for (const auto& mode : modes)
-            value += mode.amplitude * std::exp(-t / mode.decay)
+        for (const auto& mode : modes) {
+            const bool target = mode.frequency == 430.0;
+            const double amplitude = target ? mode.amplitude * mode430Gain : mode.amplitude;
+            const double decay = target ? mode.decay * options_.proceduralMode430QScale : mode.decay;
+            value += amplitude * std::exp(-t / decay)
                    * std::sin(pi2 * mode.frequency * t + mode.phase);
+        }
         value += 0.30 * std::exp(-t / 0.0009) * std::sin(pi2 * 1800.0 * t);
         value *= 1.0 - std::exp(-t / 0.00015);
         if (i >= length - fade) {
@@ -841,13 +868,16 @@ AudioFrame Acoustics::sample(const std::array<double, 5>& values, const std::arr
         const double weight = (pi2 * cutoff) / (oversampleRate_ + pi2 * cutoff);
         turbulence_[i] += (excitation - turbulence_[i]) * weight;
         const double strength = (stateNoise ? options_.intakeNoiseGain : 0.0025) * velocity * velocity;
-        delays_[i][writeDelay_] = static_cast<float>(values[i] * gain_[1] + gain_[3] * strength * turbulence_[i]);
+        delays_[i][writeDelay_] = static_cast<float>(
+            values[i] * gain_[1] * options_.intakeLayerGain
+            + gain_[3] * strength * turbulence_[i] * options_.turbulenceLayerGain);
     }
     double structural = 0;
     for (std::size_t i = 0; i < modes_.size(); ++i)
         structural += modes_[i].update(values[4] + seatImpulse_) * modeScale_[i];
     seatImpulse_ *= seatDecayFactor_;
-    delays_[4][writeDelay_] = static_cast<float>(structural * gain_[2]);
+    delays_[4][writeDelay_] = static_cast<float>(
+        structural * gain_[2] * options_.mechanicalLayerGain);
     auto arrival = [&](int source, Path path) {
         const auto index = static_cast<int>(path.delay);
         const auto weight = path.delay - index;
@@ -898,29 +928,36 @@ void Acoustics::updateStartupGate(const EngineState& state, double dt, double rp
         }
         return;
     }
+    const double stopRpm = options_.shutdownTail ? shutdownTailStopRpm : gateStopRpm;
     if (ignitionOff) {
-        if (gateState_ == StartupGateState::running && rpmNow >= gateStopRpm) {
+        if (gateState_ == StartupGateState::running && rpmNow >= stopRpm) {
             // Ignition cut while the engine is still turning: keep the pumping
             // exhaust audible through the run-down instead of muting at once.
             gateTarget_ = 1.0;
         } else {
+            if (gateState_ == StartupGateState::running && options_.shutdownTail)
+                shutdownTailActive_ = true;
             if (gateState_ != StartupGateState::off) gateState_ = StartupGateState::stopped;
             gateTarget_ = 0.0;
             runHold_ = 0.0;
             runLatched_ = false;
-            if (gateState_ == StartupGateState::stopped && candidateGate_ <= 1e-6)
+            if (gateState_ == StartupGateState::stopped && candidateGate_ <= 1e-6) {
                 gateState_ = StartupGateState::off;
+                shutdownTailActive_ = false;
+            }
         }
     } else if (gateState_ == StartupGateState::off) {
         if (starting) {
             gateState_ = StartupGateState::cranking;
             gateTarget_ = 0.0;
+            shutdownTailActive_ = false;
         } else if (rpmNow > gateCatchRpm && runningSignal) {
             runHold_ += dt;
             if (runHold_ >= gateRunHoldSeconds) {
                 gateState_ = StartupGateState::running;
                 runLatched_ = true;
                 gateTarget_ = 1.0;
+                shutdownTailActive_ = false;
             }
         } else {
             runHold_ = 0.0;
@@ -936,8 +973,9 @@ void Acoustics::updateStartupGate(const EngineState& state, double dt, double rp
                 gateState_ = StartupGateState::running;
                 runLatched_ = true;
                 gateTarget_ = 1.0;
+                shutdownTailActive_ = false;
             }
-        } else if (rpmNow < gateStopRpm) {
+        } else if (rpmNow < stopRpm) {
             gateState_ = StartupGateState::stopped;
             gateTarget_ = 0.0;
             runHold_ = 0.0;
@@ -945,7 +983,8 @@ void Acoustics::updateStartupGate(const EngineState& state, double dt, double rp
             gateTarget_ = 0.0;
         }
     } else if (gateState_ == StartupGateState::running) {
-        if (rpmNow < gateStopRpm || !runningSignal || starter) {
+        if (rpmNow < stopRpm || (!runningSignal && !options_.shutdownTail) || starter) {
+            if (options_.shutdownTail && !starter) shutdownTailActive_ = true;
             gateState_ = StartupGateState::stopped;
             gateTarget_ = 0.0;
             runLatched_ = false;
@@ -957,24 +996,27 @@ void Acoustics::updateStartupGate(const EngineState& state, double dt, double rp
             gateState_ = StartupGateState::cranking;
             gateTarget_ = 0.0;
             runHold_ = 0.0;
+            shutdownTailActive_ = false;
         } else if (rpmNow > gateCatchRpm && runningSignal && !ignitionOff) {
             runHold_ += dt;
             if (runHold_ >= gateRunHoldSeconds) {
                 gateState_ = StartupGateState::running;
                 runLatched_ = true;
                 gateTarget_ = 1.0;
+                shutdownTailActive_ = false;
             }
         } else {
             gateTarget_ = 0.0;
         }
         if (gateState_ == StartupGateState::stopped && candidateGate_ <= 1e-6
-            && (ignitionOff || rpmNow < gateStopRpm)) {
+            && (ignitionOff || rpmNow < stopRpm)) {
             gateState_ = StartupGateState::off;
+            shutdownTailActive_ = false;
         }
     }
 }
 
-AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
+AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioStemFrames* stems) {
     const double dt = state.time - previousTime_;
     if (!(dt > 0 && dt < 1.01 / 30000))
         throw std::invalid_argument("audio requires monotonic, CFL-resolution source timestamps");
@@ -1006,7 +1048,8 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
     signals[4] = 0.06 * (state.mechanicalForce - mechanicalDc_)
                + 0.000012 * (state.mechanicalForce - previousForce_) / dt;
     previousForce_ = state.mechanicalForce;
-    if (state.valveSeatVelocity > 0) seatImpulse_ += 8 * state.valveSeatVelocity;
+    if (state.valveSeatVelocity > 0)
+        seatImpulse_ += 8 * state.valveSeatVelocity * options_.valveSeatGain;
 
     // Do not let the exhaust leveler broadcast starter cranking / low-RPM
     // pumping chatter. Wait until the engine has caught, then fade the
@@ -1036,9 +1079,16 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
 
     // State-driven load mix: intake/mechanical layers follow pedal/throttle
     // demand in the candidate; turbulence/exhaust are flow-driven already.
-    if (stateNoise && options_.loadDependentMix) {
+    // The independent intake/mechanical flags expose the same curves for
+    // listening experiments with the conservative legacy-noise chain.
+    const bool coupledLoadMix = stateNoise && options_.loadDependentMix;
+    if (coupledLoadMix || options_.loadDependentIntakeMix || options_.loadDependentMechanicalMix) {
         const double load = std::clamp(std::max(state.pedal, state.throttle), 0.0, 1.0);
-        mixScale_ = {1.0, 0.35 + 0.65 * load, 0.75 + 0.25 * load, 1.0};
+        const double intakeScale = (coupledLoadMix || options_.loadDependentIntakeMix)
+            ? 0.35 + 0.65 * load : 1.0;
+        const double mechanicalScale = (coupledLoadMix || options_.loadDependentMechanicalMix)
+            ? 0.75 + 0.25 * load : 1.0;
+        mixScale_ = {1.0, intakeScale, mechanicalScale, 1.0};
     } else {
         mixScale_ = {1.0, 1.0, 1.0, 1.0};
     }
@@ -1153,6 +1203,7 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
                 bankFiltered[bank] = static_cast<float>(sum);
             }
             const double dcCoefficient = 1.0 / (1.0 + pi2 * 10.0 / sampleRate_);
+            std::array<float, 2> preIrBank{}, postIrBank{};
             for (int bank = 0; bank < 2; ++bank) {
                 auto& channel = exhaust_[bank];
                 const double smoothed = channel.inputLowpass.process(bankFiltered[bank]);
@@ -1205,6 +1256,8 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
                 const float conditioned = static_cast<float>(mixed * gain_[0]);
                 const float convolved = options_.exhaustIr == ExhaustIrMode::dry
                     ? conditioned : channel.convolver.process(conditioned);
+                preIrBank[static_cast<std::size_t>(bank)] = conditioned;
+                postIrBank[static_cast<std::size_t>(bank)] = convolved;
                 channel.spatialDelay[channel.spatialWrite] = convolved;
             }
             const double carrier1 = std::cos(angle), carrier1Sin = std::sin(angle);
@@ -1246,10 +1299,21 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
                     const double attack = rawGain < exhaustLevelGain_ ? 0.35 : 0.05;
                     exhaustLevelGain_ += (rawGain - exhaustLevelGain_) * attack;
                 }
-                appliedGain = exhaustLevelGain_;
+                if (options_.agcCorrectionWeight == 1.0) {
+                    appliedGain = exhaustLevelGain_;
+                } else if (options_.agcCorrectionWeight == 0.0) {
+                    appliedGain = options_.agcBaseGain;
+                } else if (!(exhaustLevelGain_ > 0.0)) {
+                    appliedGain = 0.0;
+                } else {
+                    appliedGain = options_.agcBaseGain
+                        * std::pow(exhaustLevelGain_ / options_.agcBaseGain,
+                                   options_.agcCorrectionWeight);
+                }
             } else {
                 appliedGain = options_.exhaustStaticGain;
             }
+            effectiveGain_ = appliedGain;
             if (appliedGain > 0.0) {
                 diagMinGain_ = diagMinGain_ > 0.0 ? std::min(diagMinGain_, appliedGain) : appliedGain;
                 diagMaxGain_ = std::max(diagMaxGain_, appliedGain);
@@ -1260,9 +1324,11 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
             diagMasteredPeak_ = std::max(diagMasteredPeak_, masteredPeak);
             diagMasteredSquares_ += 0.5 * (level[0] * level[0] + level[1] * level[1]);
             if (stateGate) {
+                const double fadeOutSeconds = shutdownTailActive_
+                    ? shutdownTailFadeOutSeconds : gateFadeOutSeconds;
                 const double rate = gateTarget_ > candidateGate_
                     ? 1.0 / (gateFadeInSeconds * sampleRate_)
-                    : 1.0 / (gateFadeOutSeconds * sampleRate_);
+                    : 1.0 / (fadeOutSeconds * sampleRate_);
                 const double delta = std::clamp(gateTarget_ - candidateGate_, -rate, rate);
                 candidateGate_ = std::clamp(candidateGate_ + delta, 0.0, 1.0);
             }
@@ -1270,12 +1336,15 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
             // The carriers use the interpolated crank angle, so the baseband
             // low-pass tracks engine speed without coefficient stepping.
             if (legacyMastering || !rawMastering) {
+                const double activeGate = stateGate
+                    ? (shutdownTailActive_ ? smoothGate(candidateGate_) : candidateGate_)
+                    : runGate_;
                 for (int ear = 0; ear < 2; ++ear) {
                     if (options_.notchHalfOrder)
                         level[ear] = exhaustNotch_[ear][0].process(level[ear], carrierHalf, carrierHalfSin);
                     if (options_.notchFirstOrder)
                         level[ear] = exhaustNotch_[ear][1].process(level[ear], carrier1, carrier1Sin);
-                    level[ear] *= stateGate ? candidateGate_ : runGate_;
+                    level[ear] *= activeGate;
                 }
             }
             const AudioFrame output{
@@ -1287,6 +1356,18 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
                                        + static_cast<double>(output.right) * output.right);
             ++diagFrames_;
             diagFinite_ = diagFinite_ && std::isfinite(output.left) && std::isfinite(output.right);
+            if (stems) {
+                const int index = result.count;
+                stems->rawSource[static_cast<std::size_t>(index)] = {
+                    static_cast<float>(std::lerp(previousBankRaw_[0], bankRaw_[0], t)),
+                    static_cast<float>(std::lerp(previousBankRaw_[1], bankRaw_[1], t))};
+                stems->preIr[static_cast<std::size_t>(index)] = {preIrBank[0], preIrBank[1]};
+                stems->postIr[static_cast<std::size_t>(index)] = {postIrBank[0], postIrBank[1]};
+                stems->postMastering[static_cast<std::size_t>(index)] = {
+                    static_cast<float>(level[0]), static_cast<float>(level[1])};
+                stems->baseMix[static_cast<std::size_t>(index)] = base;
+                stems->finalMix[static_cast<std::size_t>(index)] = output;
+            }
             result.values[result.count++] = output;
         }
         writeFir_ = (writeFir_ + 1) % firLength;

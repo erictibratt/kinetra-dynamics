@@ -5135,6 +5135,14 @@ private:
             << "\naudio_noise=" << audioModeName(options_.audio.flowNoise)
             << "\naudio_exhaust_ir=" << audioModeName(options_.audio.exhaustIr)
             << "\naudio_directivity=" << (options_.audio.exhaustDirectivity ? 1 : 0)
+            << "\naudio_agc_weight=" << options_.audio.agcCorrectionWeight
+            << "\naudio_modal430_db=" << options_.audio.proceduralMode430GainDb
+            << "\naudio_modal430_q=" << options_.audio.proceduralMode430QScale
+            << "\naudio_mechanical_layer=" << options_.audio.mechanicalLayerGain
+            << "\naudio_intake_layer=" << options_.audio.intakeLayerGain
+            << "\naudio_turbulence_layer=" << options_.audio.turbulenceLayerGain
+            << "\naudio_valve_seat=" << options_.audio.valveSeatGain
+            << "\naudio_shutdown_tail=" << (options_.audio.shutdownTail ? 1 : 0)
             << "\nframes=" << frameCounter_
             << "\nwindow_width=" << width_ << "\nwindow_height=" << height_
             << "\nrenderer=" << (renderer_ ? renderer_->driver() : std::string("unavailable"))
@@ -5249,6 +5257,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
             if (option == L"--directivity") { options.audio.exhaustDirectivity = true; continue; }
             if (option == L"--rate-hardening") { options.audio.rateHardening = true; continue; }
+            if (option == L"--shutdown-tail") { options.audio.shutdownTail = true; continue; }
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
             else if (option == L"--engine") {
@@ -5344,11 +5353,37 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             else if (option == L"--outlet-gain") options.audio.outletRadiationGain = std::stod(argv[++i]);
             else if (option == L"--jet-gain") options.audio.exhaustJetNoiseGain = std::stod(argv[++i]);
             else if (option == L"--intake-gain") options.audio.intakeNoiseGain = std::stod(argv[++i]);
+            else if (option == L"--agc-correction") options.audio.agcCorrectionWeight = std::stod(argv[++i]);
+            else if (option == L"--agc-base-gain") options.audio.agcBaseGain = std::stod(argv[++i]);
+            else if (option == L"--modal-430-gain-db") options.audio.proceduralMode430GainDb = std::stod(argv[++i]);
+            else if (option == L"--modal-430-q-scale") options.audio.proceduralMode430QScale = std::stod(argv[++i]);
+            else if (option == L"--mechanical-gain") options.audio.mechanicalLayerGain = std::stod(argv[++i]);
+            else if (option == L"--mechanical-db")
+                options.audio.mechanicalLayerGain = std::pow(10.0, std::stod(argv[++i]) / 20.0);
+            else if (option == L"--intake-layer-gain") options.audio.intakeLayerGain = std::stod(argv[++i]);
+            else if (option == L"--intake-layer-db")
+                options.audio.intakeLayerGain = std::pow(10.0, std::stod(argv[++i]) / 20.0);
+            else if (option == L"--turbulence-layer-gain") options.audio.turbulenceLayerGain = std::stod(argv[++i]);
+            else if (option == L"--turbulence-layer-db")
+                options.audio.turbulenceLayerGain = std::pow(10.0, std::stod(argv[++i]) / 20.0);
+            else if (option == L"--valve-seat-gain") options.audio.valveSeatGain = std::stod(argv[++i]);
+            else if (option == L"--valve-seat-db")
+                options.audio.valveSeatGain = std::pow(10.0, std::stod(argv[++i]) / 20.0);
             else if (option == L"--load-mix") {
                 const std::wstring mode = argv[++i];
                 if (mode == L"on") options.audio.loadDependentMix = true;
                 else if (mode == L"off") options.audio.loadDependentMix = false;
                 else throw std::invalid_argument("expected load-mix on or off");
+            } else if (option == L"--intake-load-mix") {
+                const std::wstring mode = argv[++i];
+                if (mode == L"on") options.audio.loadDependentIntakeMix = true;
+                else if (mode == L"off") options.audio.loadDependentIntakeMix = false;
+                else throw std::invalid_argument("expected intake-load-mix on or off");
+            } else if (option == L"--mechanical-load-mix") {
+                const std::wstring mode = argv[++i];
+                if (mode == L"on") options.audio.loadDependentMechanicalMix = true;
+                else if (mode == L"off") options.audio.loadDependentMechanicalMix = false;
+                else throw std::invalid_argument("expected mechanical-load-mix on or off");
             }
             else throw std::invalid_argument("unknown command-line option");
         }
