@@ -822,3 +822,60 @@ physics/audio/engine code changed.
   caused one V8 sample with physics `0.91x`/27 starved blocks, cleared by an
   isolated rerun (`60.36 FPS`, `1.000x`, zero starvation). `out/` was not
   changed or installed.
+
+## Chassis, suspension, steering and brake visual overhaul (Phase 3, 2026-12-19)
+
+`src/vehicle_visual_model.cpp` and `include/kinetra/vehicle_visual_library.hpp`
+/ `src/vehicle_visual_library.cpp` now include the Phase 3 exposed-chassis
+detail: extruded sill/rail flange seams, gussets, brackets, bolt rows and
+jacking/tow points; cradle node brackets/cross-braces/strut braces and
+reinforced damper towers; floor center tunnel/underbody cutaway sections;
+stepped firewall/bulkhead plates with ports/rivets; steering rack
+housing/bushings/boots, column universal joints/shaft/tube and steering wheel;
+suspension wishbone webs/pivots/ball joints, hub carriers/bearing caps/ABS
+sensors/cables, coilover threaded collars/seats/bump stops/top mounts,
+tie-rod boots/adjusters, flexible brake hoses and chassis hard lines, and
+dynamic anti-roll bars/drop links following lower-arm/wheel poses. The shared
+wheel mesh adds rotor hat/slots and hub trim, the nonrotating caliper adds
+bridge/pads/bleed nipple/banjo/hose stub, and the tire mesh is unchanged. Two
+new library helpers (`addBoltRow`, `addThreadedCollar`) are covered by the
+helper-mesh CTest. New descriptors cover all added parts with resolved
+parents, palette materials, finite pivots/axes and animated rotation axes where
+appropriate; existing IDs and all physics/tire/track/engine/ECU/audio code are
+unchanged.
+
+- **CTest:** `tests/visual_model.cpp` now requires the new static and
+  per-corner part IDs, selected parent chains, chassis-root static flags,
+  animated rotation axes for wishbone pivots/rotor/wheel/ARB drop links, helper
+  mesh coverage for the new library helpers, exact per-preset Phase 0 header
+  clearance/bend values at every LOD, and retains strict dynamic wheel-center
+  (`< 1e-5`, actual `1.49e-8 m`), steer/camber (`< 0.001 rad`, actual `0`) and
+  deterministic/LOD monotonic checks. CPU
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 201.35 s, `vehicle_physics` 1.44 s,
+  `visual_model` 5.84 s, `engine_operations` 7.03 s; total 215.67 s).
+- **Zero-load parity:** V8 `start` 2.4 s trace `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Geometry captures:** five three-second engine-camera captures in ignored
+  `captures/phase3-chassis/` pass `scripts/validate_vehicle_geometry.py` at
+  `60.29-60.38 FPS`, physics `0.99964-1.000x`, zero audio starvation, empty
+  errors; header metrics unchanged (`9.00/53.35`, `9.00/53.35`, `4.35/55.21`,
+  `11.53/46.34`, `11.43/46.08` mm gap/bend; primaries/collectors
+  `8/2, 8/2, 6/2, 4/1, 6/2`). Full-LOD static vertices
+  V8/V8-single/boxer6/inline4/inline6: `507276/500196/447372/369636/439788`
+  (wheel `23508`, tire `23184`, caliper `4152`; parts
+  `347/344/321/285/321`; materials `14`). LOD static counts
+  (full/reduced/minimal): V8 `507276/262020/173664`; V8 single
+  `500196/258744/171852`; boxer6 `447372/227856/150216`; inline4
+  `369636/182460/118392`; inline6 `439788/223272/146832`; wheel
+  `23508/14520/10836`; caliper `4152/2376/1740`; tire unchanged `23184`;
+  dynamic V8 AWD `137268/77244/59436`. Four-second V8 orbit/chase captures in
+  ignored `captures/phase3-chassis-views/` logged `60.26/60.26 FPS`, physics
+  `0.99911/0.99983x`, zero starvation, empty errors, `visual_lod=full`.
+- **Caveats:** added structure/suspension/brake geometry is schematic visual
+  packaging without a global collision solver; ARB/drop links are visual
+  linkages driven from wheel poses, not new physics; steering wheel/column are
+  static visual parts; full LOD adds ~125k static and ~79k dynamic vertices for
+  V8 AWD (still 60 FPS pacing on this host; lower quality uses reduced/minimal
+  LOD). `out/` was not changed or installed.

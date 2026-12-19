@@ -73,6 +73,13 @@ void addBoltCircle(Builder& b, V3 center, V3 axis, float ringRadius, int count,
                    Color washerColor, const VehicleVisualLodSettings& lod,
                    float phase = 0.0f);
 
+// Evenly spaced fastener row between `start` and `end`, seated on a surface
+// with outward `axis`. Count and small-fastener inclusion scale with LOD.
+void addBoltRow(Builder& b, V3 start, V3 end, V3 axis, int count,
+                float headRadius, float headHeight, Color headColor,
+                Color washerColor, const VehicleVisualLodSettings& lod,
+                float inset = 0.0f);
+
 // --- Rings, lathes, flanges and pulleys ------------------------------------
 
 // Annular ring (pipe/washer/rotor profile) centred at `center` along `axis`.
@@ -99,6 +106,12 @@ void addPipeClamp(Builder& b, V3 center, V3 axis, float tubeRadius, float width,
 // Raised weld collar/band around a tube.
 void addWeldCollar(Builder& b, V3 center, V3 axis, float tubeRadius, float width,
                    Color color, const VehicleVisualLodSettings& lod, int sides = 16);
+
+// Lathed threaded/adjuster sleeve with alternating ridges around `axis`.
+// Ridge count and cross-section sides scale with LOD.
+void addThreadedCollar(Builder& b, V3 center, V3 axis, float baseRadius, float width,
+                       float ridgeDepth, int ridgeCount, Color color,
+                       const VehicleVisualLodSettings& lod, int fullSides = 16);
 
 // Closed ring profile with alternating grooves around `axis` (crank pulley).
 void addGroovedPulley(Builder& b, V3 center, V3 axis, float radius, float width,

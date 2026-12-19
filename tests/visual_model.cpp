@@ -96,8 +96,20 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
                           const VisualEngineInfo& info, DriveLayout layout,
                           const std::vector<std::string>& materialIds,
                           const std::string& label) {
-    static const std::array<std::string_view, 66> required{{
+    static const std::vector<std::string_view> required{
         "frame_main", "frame_front_cradle", "frame_rear_cradle",
+        "bulkhead", "floor_pan",
+        "frame_sill_left", "frame_sill_right",
+        "frame_sill_flange_left", "frame_sill_flange_right", "frame_sill_bolt_rows",
+        "frame_floor_tunnel", "floor_underbody_left", "floor_underbody_right",
+        "floor_crossmember_front", "floor_crossmember_rear",
+        "bulkhead_firewall_plate", "bulkhead_firewall_ports", "bulkhead_firewall_bolts",
+        "frame_strut_brace_front", "frame_strut_brace_rear",
+        "frame_cross_brace_front", "frame_cross_brace_rear",
+        "frame_tow_point_front", "frame_tow_point_rear", "brake_line_junction",
+        "anti_roll_bar_front", "anti_roll_bar_rear",
+        "anti_roll_bushing_front", "anti_roll_bushing_rear",
+        "anti_roll_bar_mount_front", "anti_roll_bar_mount_rear",
         "engine_block", "engine_crank", "engine_flywheel",
         "engine_crankcase", "engine_oil_pan", "engine_oil_drain_plug",
         "engine_dipstick", "engine_main_cap_0", "engine_head_0",
@@ -117,9 +129,12 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
         "caliper_fl", "caliper_fr", "caliper_rl", "caliper_rr",
         "upright_fl", "upright_fr", "upright_rl", "upright_rr",
         "wishbone_upper_fl", "coilover_fl", "steering_rack", "steering_link_fl",
+        "steering_rack_housing", "steering_rack_boot_fl", "steering_rack_boot_fr",
+        "steering_universal_joint_rack", "steering_column_shaft",
+        "steering_universal_joint_cabin", "steering_column_tube", "steering_wheel",
         "exhaust_header_0", "exhaust_tailpipe_0",
         "transaxle_case", "front_differential", "rear_differential",
-    }};
+    };
 
     std::unordered_set<std::string> ids;
     for (const auto& part : parts) {
@@ -139,6 +154,43 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
         require(ids.count(std::string(id)) != 0,
                 label + ": missing required part id " + std::string(id));
     }
+    const std::array<std::string_view, 4> corners{{"fl", "fr", "rl", "rr"}};
+    for (std::string_view c : corners) {
+        const std::string corner(c);
+        static const std::vector<std::string_view> cornerPrefixes{
+            "frame_cradle_bracket_", "frame_damper_tower_", "frame_jack_point_",
+            "wishbone_pivot_upper_", "wishbone_pivot_lower_",
+            "wishbone_ball_joint_upper_", "wishbone_ball_joint_lower_",
+            "upright_hub_carrier_", "hub_bearing_cap_", "abs_sensor_",
+            "abs_sensor_cable_", "coilover_body_", "coilover_collar_",
+            "coilover_spring_seat_", "coilover_bump_stop_", "coilover_top_mount_",
+            "steering_tie_rod_end_", "steering_tie_rod_adjuster_",
+            "anti_roll_drop_link_", "brake_line_", "brake_hose_",
+            "caliper_pads_", "caliper_bolts_", "caliper_bleed_",
+            "rotor_hat_", "rotor_retaining_screws_",
+            "wheel_hub_", "wheel_lug_nuts_", "wheel_center_cap_",
+            "steering_link_",
+        };
+        for (std::string_view prefix : cornerPrefixes) {
+            const std::string id = std::string(prefix) + corner;
+            require(ids.count(id) != 0, label + ": missing required part id " + id);
+        }
+    }
+    const auto requireParent = [&](std::string_view id, std::string_view parent) {
+        const auto it = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == id; });
+        require(it != parts.end(), label + ": missing part " + std::string(id));
+        require(it->parent == parent, label + ": unexpected parent for " + std::string(id));
+    };
+    requireParent("frame_damper_tower_fl", "frame_front_cradle");
+    requireParent("frame_damper_tower_rr", "frame_rear_cradle");
+    requireParent("anti_roll_bushing_front", "anti_roll_bar_front");
+    requireParent("anti_roll_drop_link_fl", "anti_roll_bar_front");
+    requireParent("caliper_pads_fl", "caliper_fl");
+    requireParent("brake_hose_fl", "caliper_fl");
+    requireParent("wheel_lug_nuts_fl", "wheel_fl");
+    requireParent("steering_wheel", "steering_column_shaft");
+    requireParent("steering_rack_boot_fr", "steering_rack");
 
     const std::size_t count = static_cast<std::size_t>(info.count);
     require(countPrefix(parts, "engine_piston_") == count,
@@ -206,6 +258,23 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
     requireAnimatedRotation("engine_pulley_water_pump");
     requireAnimatedRotation("engine_throttle_plate_0");
     requireAnimatedRotation("engine_flywheel_ring");
+    for (std::string_view c : corners) {
+        const std::string corner(c);
+        requireAnimatedRotation("wishbone_pivot_upper_" + corner);
+        requireAnimatedRotation("wishbone_pivot_lower_" + corner);
+        requireAnimatedRotation("rotor_hat_" + corner);
+        requireAnimatedRotation("rotor_retaining_screws_" + corner);
+        requireAnimatedRotation("wheel_hub_" + corner);
+        requireAnimatedRotation("wheel_lug_nuts_" + corner);
+        requireAnimatedRotation("wheel_center_cap_" + corner);
+        requireAnimatedRotation("anti_roll_drop_link_" + corner);
+    }
+    for (std::string_view id : {"frame_main", "frame_front_cradle", "frame_rear_cradle"}) {
+        const auto it = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == id; });
+        require(it != parts.end(), label + ": missing chassis root " + std::string(id));
+        require(!it->animated, label + ": chassis root must be static: " + std::string(id));
+    }
 
     const bool hasPropshaft = hasPart(parts, "propshaft");
     require(layout == DriveLayout::rearWheelDrive ? !hasPropshaft : hasPropshaft,
@@ -364,6 +433,10 @@ visual::Builder buildHelperMesh(visual::VehicleVisualLod lodValue) {
     visual::addGusset(b, {0.0f, 0.0f, 0.0f}, {0.10f, 0, 0}, {0, 0.10f, 0}, 0.008f, cast);
     visual::addCastRibs(b, {0.0f, 0.0f, 0.60f}, {0, 0, 1}, {1, 0, 0}, 0.20f, 0.12f,
                         5, 0.010f, 0.008f, cast, lod);
+    visual::addBoltRow(b, {0.0f, 0.0f, 0.70f}, {0.24f, 0.0f, 0.70f}, {0, 0, 1}, 9,
+                       0.007f, 0.007f, steel, steel, lod, 0.01f);
+    visual::addThreadedCollar(b, {0.0f, 0.0f, 0.80f}, {0, 0, 1}, 0.030f, 0.060f,
+                              0.003f, 6, steel, lod);
     return b;
 }
 
@@ -433,6 +506,8 @@ struct PresetExpectation {
     const char* name;
     int primaries;
     int collectors;
+    double clearance;
+    double bendRadius;
 };
 
 } // namespace
@@ -460,11 +535,11 @@ int main(int argc, char** argv) {
         checkVisualLibrary(materialIds);
 
         const std::array<PresetExpectation, 5> presets{{
-            {"v8", 8, 2},
-            {"v8-single-intake", 8, 2},
-            {"boxer6", 6, 2},
-            {"inline4", 4, 1},
-            {"inline6", 6, 2},
+            {"v8", 8, 2, 0.0089956373, 0.0533535691},
+            {"v8-single-intake", 8, 2, 0.0089956373, 0.0533535691},
+            {"boxer6", 6, 2, 0.00434966385, 0.0552110688},
+            {"inline4", 4, 1, 0.0115330666, 0.0463393594},
+            {"inline6", 6, 2, 0.0114318654, 0.0460835879},
         }};
         const std::array<DriveLayout, 3> layouts{{
             DriveLayout::allWheelDrive,
@@ -549,6 +624,9 @@ int main(int argc, char** argv) {
                             lodLabel + ": primary count mismatch");
                     require(metricsLodA.visualCollectorCount == preset.collectors,
                             lodLabel + ": collector count mismatch");
+                    require(std::abs(metricsLodA.headerClearance - preset.clearance) < 1e-8 &&
+                            std::abs(metricsLodA.headerBendRadius - preset.bendRadius) < 1e-8,
+                            lodLabel + ": header metrics changed from Phase 0 baseline");
                     require(!meshesLodA.opaque.vertices.empty(), lodLabel + ": opaque mesh is empty");
                     require(!meshesLodA.wheel.vertices.empty(), lodLabel + ": wheel mesh is empty");
                     require(!meshesLodA.tire.vertices.empty(), lodLabel + ": tire mesh is empty");
@@ -612,6 +690,12 @@ int main(int argc, char** argv) {
                           << " caliper=" << meshesA.caliper.vertices.size()
                           << " lod_static=" << staticCounts[0] << "/" << staticCounts[1]
                           << "/" << staticCounts[2]
+                          << " lod_wheel=" << wheelCounts[0] << "/" << wheelCounts[1]
+                          << "/" << wheelCounts[2]
+                          << " lod_caliper=" << caliperCounts[0] << "/" << caliperCounts[1]
+                          << "/" << caliperCounts[2]
+                          << " lod_tire=" << tireCounts[0] << "/" << tireCounts[1]
+                          << "/" << tireCounts[2]
                           << " lod_dynamic=" << dynamicCounts[0] << "/" << dynamicCounts[1]
                           << "/" << dynamicCounts[2]
                           << " primaries=" << staticA.visualPrimaryCount

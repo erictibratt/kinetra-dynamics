@@ -184,6 +184,31 @@ void addRing(Builder& b, V3 center, V3 axis, float innerRadius, float outerRadiu
     addRevolvedProfile(b, center, axis, profile, sides, color);
 }
 
+void addBoltRow(Builder& b, V3 start, V3 end, V3 axis, int count,
+                float headRadius, float headHeight, Color headColor,
+                Color washerColor, const VehicleVisualLodSettings& lod,
+                float inset) {
+    if (!lod.smallFasteners || count <= 0) return;
+    const V3 dir = unit(axis);
+    if (length(dir) < 0.5f) return;
+    const int actual = std::max(1, lod.scaledCount(count, std::min(count, 3)));
+    V3 first = start, last = end;
+    const V3 span = last - first;
+    const float spanLength = length(span);
+    if (spanLength > 1e-6f && inset > 0.0f) {
+        const V3 along = span * (1.0f / spanLength);
+        const float clamped = std::min(inset, spanLength * 0.45f);
+        first = first + along * clamped;
+        last = last - along * clamped;
+    }
+    for (int i = 0; i < actual; ++i) {
+        const float t = actual == 1 ? 0.5f
+            : static_cast<float>(i) / static_cast<float>(actual - 1);
+        addBolt(b, first + (last - first) * t, dir, headRadius, headHeight,
+                headColor, lod, washerColor, true);
+    }
+}
+
 void addFlange(Builder& b, V3 center, V3 axis, float innerRadius, float outerRadius,
                float thickness, Color flangeColor, int boltCount, float boltRadius,
                Color boltColor, Color washerColor, const VehicleVisualLodSettings& lod,
@@ -236,6 +261,29 @@ void addWeldCollar(Builder& b, V3 center, V3 axis, float tubeRadius, float width
         {tubeRadius, half},
     };
     addRevolvedProfile(b, center, dir, profile, actualSides, color);
+}
+
+void addThreadedCollar(Builder& b, V3 center, V3 axis, float baseRadius, float width,
+                       float ridgeDepth, int ridgeCount, Color color,
+                       const VehicleVisualLodSettings& lod, int fullSides) {
+    if (baseRadius <= 0.0f || width <= 0.0f || ridgeDepth <= 0.0f || ridgeCount <= 0) return;
+    const V3 dir = unit(axis);
+    if (length(dir) < 0.5f) return;
+    const int sides = std::max(6, lod.scaledSegments(fullSides, 8));
+    const int ridges = std::max(1, lod.scaledCount(ridgeCount, 2));
+    const float half = width * 0.5f;
+    const float cell = width / static_cast<float>(ridges);
+    std::vector<std::pair<float, float>> profile;
+    profile.push_back({baseRadius, -half});
+    for (int i = 0; i < ridges; ++i) {
+        const float h0 = -half + cell * static_cast<float>(i);
+        profile.push_back({baseRadius, h0 + cell * 0.14f});
+        profile.push_back({baseRadius + ridgeDepth, h0 + cell * 0.34f});
+        profile.push_back({baseRadius + ridgeDepth, h0 + cell * 0.66f});
+        profile.push_back({baseRadius, h0 + cell * 0.86f});
+    }
+    profile.push_back({baseRadius, half});
+    addRevolvedProfile(b, center, dir, profile, sides, color);
 }
 
 void addGroovedPulley(Builder& b, V3 center, V3 axis, float radius, float width,

@@ -525,3 +525,177 @@ review after any custom preset change. The first parallel zero-load + V8
 capture run experienced host CPU contention (physics `0.91x`, 27 starved
 audio blocks); the isolated V8 rerun above passed at `60.36 FPS`, `1.000x`
 and zero starvation.
+
+## Chassis, suspension, steering and brake visual overhaul (Phase 3, 2026-12-19)
+
+Phase 3 enriches the exposed open-chassis structure, suspension/steering and
+brake/wheel hardware consistently for all five presets across AWD/RWD/FWD.
+All geometry remains deterministic, code-generated, SI/chassis-local and
+renderer-independent in `src/vehicle_visual_model.cpp`; two new shared detail
+helpers (`addBoltRow`, `addThreadedCollar`) were added to
+`include/kinetra/vehicle_visual_library.hpp` / `src/vehicle_visual_library.cpp`.
+No physics, tire, track, engine/ECU or audio code changed, no third-party
+assets/textures were added, and the tire mesh is unchanged.
+
+### Geometry additions
+
+- **Frame/chassis:** extruded aluminium side sills now carry top/bottom flange
+  seams, outer face seam ribs, corner gusset plates, three mounting brackets
+  per side, LOD-scaled top/inner bolt rows and reinforced jacking-point pads
+  with recessed rubber pads. Front/rear cradle nodes add flange seams, nodal
+  gusset plates, outboard pickup/bumper brackets, cradle-top bolt rows,
+  under-cradle diagonal cross-braces with bolted clevises, rear toe-link
+  brackets and reinforced damper towers (lower collar, 8-bolt circle, four
+  radial fins, brace clevises). Front and rear strut-tower braces span the
+  towers with a center adjuster collar/weld collar. The floor adds a bolted
+  center-tunnel deck/access panel, tunnel stiffening ribs, floor flange seams,
+  inner/outer bolt rows, longitudinal/cross stiffening ribs and underbody
+  cutaway crossmembers with gussets/bolts. The firewall/bulkhead is a stepped
+  cutaway wing plate with bolted header flange, stamped grommeted circular
+  ports/holes, plate ribs and engine-side rivet/bolt rows around an open
+  center so the engine remains visible. Front and rear tow hooks have bolted
+  backing plates, forged stems and eyes.
+- **Steering:** front rack housing with cast ribs, end caps, rubber mounting
+  bushings, clamp boxes and cradle brackets; ribbed rubber bellows boots with
+  clamps; rear toe-link pivots with mounting brackets; column pinion housing,
+  lower and upper universal joints (cross yokes and bolts), splined
+  intermediate shaft with LOD-scaled rings, support bearing/bracket tied to
+  the toe cross-member, upper column tube with clamp and a cabin steering
+  wheel (rim, three spokes, hub, center bolt). Dynamic tie rods gain inner
+  rack ball cups/boots/clamps, threaded mid adjusters with lock rings, outer
+  ball-joint boots and nuts for all four corners.
+- **Suspension:** moving wishbones add forged A-arm web gussets, inner pivot
+  cup/bushing sleeve rings around the clevis bolts, outer ball-joint cups,
+  rubber dust boots and castle nuts. Uprights add knuckle hub carriers,
+  bearing housings with bearing caps/bolt circles/cast ribs, outboard hub
+  rings, ABS sensor bodies/bolts and flexible sensor cables to chassis-side
+  anchors. Coilovers add lower eye cross-bolts, lathed threaded damper-body
+  sleeves, adjuster collars, spring-seat lips and retainers, rubber bump
+  stops, top-mount isolator plates and bolt circles while keeping the exact
+  existing lower-arm/tower attachment points. Front and rear anti-roll bars
+  are built in the dynamic builder from the actual lower-arm attachment
+  points: torsion bars pass through chassis-fixed rubber bushings/clamps on
+  pedestal brackets, with corner bends, arms, rod-end spheres, drop-link
+  adjuster rings and lower-arm bolts following wheel height/suspension state.
+- **Brakes/wheels:** caliper mesh adds a bridge arch with ribs and bolts, two
+  brake pads with backing plates, top bleed nipple, banjo fitting/bolt and a
+  curved rubber hose stub; calipers remain attached to the upright transform
+  and do not spin. The shared wheel mesh adds rotor hat flange rings, hat
+  bolt circles, inner/outer rotor face slot/dimple detail (LOD-scaled) and
+  center-cap/hub trim rings while keeping the existing vented rotor, hub, lug
+  and retaining-screw hardware and the independent wheel/caliper meshes.
+  Dynamic flexible brake hoses connect each caliper stub to chassis hard
+  lines; static hard lines route from a firewall junction block to all four
+  corners with clips and body-side fittings. Wheel/caliper local meshes are
+  still cached and separate, and the tire mesh is unchanged (`23184`).
+
+### Part descriptors
+
+All existing IDs/parents remain valid. New stable IDs include:
+
+- Chassis: `frame_sill_left/right`, `frame_sill_flange_left/right`,
+  `frame_sill_bolt_rows`, `frame_floor_tunnel`, `floor_underbody_left/right`,
+  `floor_crossmember_front/rear`, `bulkhead_firewall_plate`,
+  `bulkhead_firewall_ports`, `bulkhead_firewall_bolts`,
+  `frame_strut_brace_front/rear`, `frame_cross_brace_front/rear`,
+  `frame_tow_point_front/rear`, `brake_line_junction`, and per-corner
+  `frame_cradle_bracket_<c>`, `frame_damper_tower_<c>`,
+  `frame_jack_point_<c>` (`<c>` = `fl/fr/rl/rr`).
+- Steering/suspension: `steering_rack_housing`,
+  `steering_rack_boot_fl/fr`, `steering_universal_joint_rack`,
+  `steering_column_shaft`, `steering_universal_joint_cabin`,
+  `steering_column_tube`, `steering_wheel`, `anti_roll_bar_front/rear`,
+  `anti_roll_bushing_front/rear`, `anti_roll_bar_mount_front/rear`, and
+  per-corner `wishbone_pivot_upper/lower_<c>`,
+  `wishbone_ball_joint_upper/lower_<c>`, `upright_hub_carrier_<c>`,
+  `hub_bearing_cap_<c>`, `abs_sensor_<c>`, `abs_sensor_cable_<c>`,
+  `coilover_body/collar/spring_seat/bump_stop/top_mount_<c>`,
+  `steering_tie_rod_end_<c>`, `steering_tie_rod_adjuster_<c>`,
+  `anti_roll_drop_link_<c>`.
+- Brakes/wheels: per-corner `brake_line_<c>`, `brake_hose_<c>`,
+  `caliper_pads_<c>`, `caliper_bolts_<c>`, `caliper_bleed_<c>`,
+  `rotor_hat_<c>`, `rotor_retaining_screws_<c>`, `wheel_hub_<c>`,
+  `wheel_lug_nuts_<c>`, `wheel_center_cap_<c>`.
+
+Descriptors carry resolved parents, palette materials, finite pivots/axes,
+animated flags and valid rotation axes for rotating pivots/rotor/wheel parts.
+Counts: V8/V8-single/boxer6/inline4/inline6 AWD = **347/344/321/285/321**
+parts (AWD minus 3 for RWD propshaft/2 halfshafts and minus 2 for FWD rear
+halfshafts); materials **14**.
+
+### LOD and vertex counts
+
+Full LOD static vertices (opaque+transparent) V8/V8-single/boxer6/inline4/
+inline6: **507276/500196/447372/369636/439788**; wheel **23508**, tire
+**23184**, caliper **4152**. LOD static (full/reduced/minimal): V8
+`507276/262020/173664`; V8 single `500196/258744/171852`; boxer6
+`447372/227856/150216`; inline4 `369636/182460/118392`; inline6
+`439788/223272/146832`. Wheel LOD `23508/14520/10836`; caliper
+`4152/2376/1740`; tire unchanged `23184`. Dynamic V8 AWD LOD
+`137268/77244/59436`. New fasteners/washers/bolt rows/clamps, threaded
+collar ridges, ribs, slot details, boots and segment counts all reduce
+through the shared LOD settings; small fasteners are omitted at minimal LOD.
+
+### Validation and measurements
+
+- **CTest `visual_model`** (`tests/visual_model.cpp`) now also requires the new
+  static and per-corner part IDs, explicitly checks selected parent chains,
+  validates animated rotation axes for wishbone pivots/rotor/wheel/ARB drop
+  links, checks chassis roots are static, covers `addBoltRow`/
+  `addThreadedCollar` in the helper mesh, and asserts the exact Phase 0
+  header clearance/bend metrics per preset at every LOD
+  (`9.00/53.35`, `9.00/53.35`, `4.35/55.21`, `11.53/46.34`, `11.43/46.08` mm)
+  while retaining strict wheel/tire/caliper LOD checks, deterministic builds,
+  wheel center error `< 1e-5` (actual `1.49e-8`) and steer/camber error
+  `< 0.001 rad` (actual `0`).
+- **CPU build/tests:**
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 201.35 s, `vehicle_physics` 1.44 s,
+  `visual_model` 5.84 s, `engine_operations` 7.03 s; total 215.67 s).
+- **Zero-load parity:** `build/release/kinetra_cli.exe --config configs/v8.json
+  --scenario start --seconds 2.4 --threads 4 --trace captures/phase3-zero-load.csv`
+  produced `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Five-preset engine captures** (3 s, 10 threads, autopilot, engine camera,
+  `--hide-dyno --hide-gauges`) in ignored `captures/phase3-chassis/` all pass
+  `python scripts/validate_vehicle_geometry.py captures/phase3-chassis`:
+  `60.29-60.38 FPS`, physics `0.99964-1.000x`, zero audio starvation, empty
+  errors; exact Phase 0/1 header metrics/gaps/bends and primaries/collectors
+  (`8/2, 8/2, 6/2, 4/1, 6/2`); visual model logs match the counts above.
+  Engine-camera images were visually inspected: the firewall cutaway, floor
+  tunnel, side sills, steering wheel and suspension/ARB additions keep the
+  engine, headers, intake and exhaust clearly visible.
+- **V8 views:** 4 s orbit/chase captures in ignored
+  `captures/phase3-chassis-views/` logged `60.26/60.26 FPS`, physics
+  `0.99911/0.99983x`, zero audio starvation, empty errors, `visual_lod=full`,
+  wheel-center error `1.4e-6 m`.
+
+### Reproduce
+
+    ./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release
+    build/release/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase3-zero-load.csv
+    Get-FileHash captures/phase3-zero-load.csv -Algorithm SHA256
+    $dir = (New-Item -ItemType Directory -Force captures/phase3-chassis).FullName
+    $exe = (Resolve-Path 'build/release/kinetra_drive.exe').Path
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $dir "$preset.bmp"),(Join-Path $dir "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $preset" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase3-chassis
+
+### Caveats
+
+The new chassis/suspension/brake detail is schematic reduced-order visual
+packaging: there is no global solid-intersection/collision certificate and
+hardware dimensions (brackets, bushings, pad/rotor slots, steering wheel
+placement, firewall ports, ARB geometry) are visual engineering approximations
+rather than factory CAD. The anti-roll bars/drop links are visual linkages
+driven from the existing lower-arm/wheel poses; they do not add ARB physics or
+modify the 14-DOF solver. The steering wheel and column are static visual
+parts tied to the steering rack descriptor, not a new steering input model.
+Full-LOD geometry increased (~+125k static vertices and ~+79k dynamic vertices
+for V8 AWD), while capture performance remained at the 60 FPS pacing target on
+this host; slower GPUs should rely on reduced/minimal LOD or lower quality.
