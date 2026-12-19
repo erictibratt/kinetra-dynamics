@@ -506,7 +506,12 @@ def main():
 
 
 def write_matched_pair(directory, baseline_wav, candidate_wav, name):
-    """Write level-matched (RMS) mono 16-bit pair for listening."""
+    """Legacy mono 16-bit pair helper retained for old metric tooling.
+
+    It cannot recover precision from a quiet 16-bit candidate: it scales both
+    clips down to the lower adjusted RMS and can leave both near the noise
+    floor. For listening use scripts/audio_isolation.py with float renders.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     clips = []
     for label, path in (("legacy", baseline_wav), ("candidate", candidate_wav)):

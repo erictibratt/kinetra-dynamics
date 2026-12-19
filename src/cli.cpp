@@ -142,6 +142,8 @@ void printAudioDiagnostics(const Acoustics& mixer, const AudioOptions& options) 
               << " exhaust_ir=" << audioModeName(options.exhaustIr)
               << " notches=" << (options.notchHalfOrder ? "h" : "") << (options.notchFirstOrder ? "f" : "")
               << " directivity=" << (options.exhaustDirectivity ? 1 : 0)
+              << " rate_hardening=" << (options.rateHardening ? 1 : 0)
+              << " load_mix=" << (options.loadDependentMix ? 1 : 0)
               << " raw_peak=" << d.rawExhaustPeak << " raw_rms=" << d.rawExhaustRms
               << " mastered_peak=" << d.masteredExhaustPeak
               << " mastered_rms=" << d.masteredExhaustRms
@@ -156,7 +158,7 @@ void printAudioDiagnostics(const Acoustics& mixer, const AudioOptions& options) 
 int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned threads, bool cuda, bool autopilot,
              bool acoustics, std::filesystem::path wavFile, std::filesystem::path traceFile,
              std::filesystem::path irFile, AudioOptions audioOptions, AudioMix mix, int rate, double listener,
-             bool audioDiagnostics, bool profileEngine, std::filesystem::path recordReplay,
+             bool audioDiagnostics, bool profileEngine, bool wavFloat, std::filesystem::path recordReplay,
              std::filesystem::path playReplay, std::filesystem::path ghostFile, GearboxType gearbox,
              TrackId track) {
     Replay playback;
@@ -189,7 +191,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
         setup.options = audioOptions;
         mixer = makeAcoustics(session.engine().config(), setup);
     }
-    if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate);
+    if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate, wavFloat);
     if (!traceFile.empty()) {
         trace.open(traceFile);
         if (!trace) throw std::runtime_error("cannot open trace output");
@@ -308,7 +310,7 @@ int run(int argc, char** argv) {
     int rate = 48000;
     unsigned threads = 1;
     bool acoustics = false, cuda = false, drive = false, autopilot = false, profileEngine = false;
-    bool audioDiagnostics = false;
+    bool audioDiagnostics = false, wavFloat = false;
     GearboxType gearbox = GearboxType::automatic;
     TrackId trackChoice = TrackId::oval;
     bool trackExplicit = false;
@@ -317,14 +319,11 @@ int run(int argc, char** argv) {
     AudioOptions audioOptions;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--audio-candidate") {
-            audioOptions.mastering = MasteringMode::fixedGain;
-            audioOptions.startupGate = StartupGateMode::stateMachine;
-            audioOptions.propagation = PropagationMode::pathResolved;
-            audioOptions.flowNoise = FlowNoiseMode::stateDriven;
-            audioOptions.exhaustSource = ExhaustSource::outletRadiation;
-            audioOptions.exhaustIr = ExhaustIrMode::dry;
-            audioOptions.exhaustDirectivity = true;
-            audioOptions.outletRadiationGain = candidateOutletRadiationGain;
+            audioOptions = audioCandidateOptions();
+            break;
+        }
+        if (std::string_view(argv[i]) == "--audio-candidate-full") {
+            audioOptions = audioCandidateFullOptions();
             break;
         }
     }
@@ -338,8 +337,10 @@ int run(int argc, char** argv) {
                          "            [--ir FILE.wav] [--source runner|tailpipe|outlet-radiation]\n"
                          "            [--mastering legacy|fixed|raw] [--gate legacy|state] [--propagation legacy|path]\n"
                          "            [--noise legacy|state] [--exhaust-ir procedural|dry] [--notches all|none|half|first]\n"
-                         "            [--directivity] [--audio-candidate] [--audio-diagnostics]\n"
+                         "            [--directivity] [--rate-hardening] [--audio-candidate] [--audio-candidate-full]\n"
+                         "            [--audio-diagnostics]\n"
                          "            [--exhaust-gain G] [--outlet-gain G] [--jet-gain G] [--intake-gain G]\n"
+                         "            [--load-mix on|off] [--wav-f32]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--track oval|gp|drag]\n"
                          "            [--driveline awd|rwd|fwd] [--layout awd|rwd|fwd]\n"
@@ -363,8 +364,10 @@ int run(int argc, char** argv) {
         if (key == "--sequential") { gearbox = GearboxType::sequential; continue; }
         if (key == "--automatic") { gearbox = GearboxType::automatic; continue; }
         if (key == "--directivity") { audioOptions.exhaustDirectivity = true; continue; }
-        if (key == "--audio-candidate") { continue; }
+        if (key == "--rate-hardening") { audioOptions.rateHardening = true; continue; }
+        if (key == "--audio-candidate" || key == "--audio-candidate-full") { continue; }
         if (key == "--audio-diagnostics") { audioDiagnostics = true; continue; }
+        if (key == "--wav-f32") { wavFloat = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
@@ -435,6 +438,11 @@ int run(int argc, char** argv) {
         else if (key == "--outlet-gain") audioOptions.outletRadiationGain = number(value);
         else if (key == "--jet-gain") audioOptions.exhaustJetNoiseGain = number(value);
         else if (key == "--intake-gain") audioOptions.intakeNoiseGain = number(value);
+        else if (key == "--load-mix") {
+            if (std::string_view(value) == "on") audioOptions.loadDependentMix = true;
+            else if (std::string_view(value) == "off") audioOptions.loadDependentMix = false;
+            else throw std::invalid_argument("expected load-mix on or off");
+        }
         else if (key == "--backend") {
             const std::string_view backend=value;
             if(backend!="cpu"&&backend!="cuda") throw std::invalid_argument("expected cpu or cuda backend");
@@ -551,7 +559,7 @@ int run(int argc, char** argv) {
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
                         wavFile, traceFile, irFile, audioOptions, mix, rate, listener, audioDiagnostics,
-                        profileEngine, recordReplayFile, playReplayFile, ghostFile, gearbox,
+                        profileEngine, wavFloat, recordReplayFile, playReplayFile, ghostFile, gearbox,
                         trackExplicit ? trackChoice : (presetFile.empty() ? TrackId::oval : inferTrackId(presetFile)));
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
@@ -580,7 +588,7 @@ int run(int argc, char** argv) {
         setup.options = audioOptions;
         mixer = makeAcoustics(cfg, setup);
     }
-    if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate);
+    if (!wavFile.empty()) wav = std::make_unique<WavWriter>(wavFile, rate, wavFloat);
     if (!traceFile.empty()) {
         trace.open(traceFile);
         if (!trace) throw std::runtime_error("cannot open trace output");

@@ -50,6 +50,10 @@ struct AudioOptions {
     bool notchHalfOrder{true};
     bool notchFirstOrder{true};
     bool exhaustDirectivity{false};
+    // Explicit 48/96 kHz filter/structural-mode consistency hardening. This is
+    // decoupled from the other feature flags so single-feature A/B tests isolate
+    // one behavior. Default false preserves the legacy 48 kHz chain exactly.
+    bool rateHardening{false};
     // Load-dependent intake/mechanical layer mix applies only with stateDriven flow noise.
     bool loadDependentMix{true};
     double exhaustStaticGain{defaultExhaustStaticGain};
@@ -75,6 +79,13 @@ struct AcousticTopology {
 
 [[nodiscard]] AcousticTopology acousticTopology(const EngineConfig& config);
 void validateAudioOptions(const AudioOptions& options);
+// Conservative repaired candidate: legacy-anchored timbre, source, IR, noise
+// and AGC mastering plus only the state startup gate and temperature/path
+// propagation (including inline-4 ghost-bank removal).
+[[nodiscard]] AudioOptions audioCandidateOptions();
+// Original phase-1 experimental composite, kept explicitly reproducible for
+// diagnosis/A-B comparison (fixed gain, dry IR, outlet radiation, etc.).
+[[nodiscard]] AudioOptions audioCandidateFullOptions();
 
 // Read-only diagnostics for A/B measurements and validation.
 struct AudioDiagnostics {
@@ -280,7 +291,6 @@ private:
     bool twinIntake_{};
     AudioOptions options_{};
     AcousticTopology topology_{};
-    bool legacyChain_{true};
     double listenerDistance_{1.65}, listenerOffset_{};
     bool inlineEvenFire_{}, boxerSix_{};
     bool configTopologyValid_{};
@@ -365,7 +375,7 @@ private:
 
 class WavWriter {
 public:
-    WavWriter(const std::filesystem::path& path, int rate);
+    WavWriter(const std::filesystem::path& path, int rate, bool float32 = false);
     ~WavWriter();
     void append(AudioFrame frame);
     void finish();
@@ -375,6 +385,7 @@ private:
     std::ofstream out_;
     std::uint32_t frames_{};
     int rate_;
+    bool float32_{false};
 };
 
 } // namespace kinetra
