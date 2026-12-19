@@ -93,3 +93,23 @@ The current new standard remains the application default and bit-identical (`tes
 ## Live driver-assist toggles (2026-12-19, Agent 18)
 
 `include/kinetra/drive_session.hpp`/`src/drive_session.cpp` expose the six existing driver-assistance systems through a renderer-independent catalog (`driveAssistPresets`: ids `tc`, `abs`, `esc`, `steering-assist`, `auto-hold`, `idle-assist`, with labels/descriptions), `DriveAssist`/`DriveAssistSettings`, `parseDriveAssist`, `parseDriveAssistToggle` (`NAME=on|off`, case-insensitive ids and documented aliases) and `driveAssistEnabled`/`setDriveAssistEnabled`. `DriveSession` holds six `std::atomic<bool>` toggles initialized from `DriveOptions`, exposes `setAssistEnabled`/`assistEnabled`/`setAssists`/`assists`, snapshots them once per integration substep, and reports all six enabled states in `DriveTelemetry`. Defaults remain true; only the existing branch guards in `DriveSession::advance` read the snapshot (TC throttle reduction on driven-wheel spin, ABS brake release on lockup slip, ESC yaw-error brake torque vectoring, steering yaw-rate target PI trim/countersteer, auto-hold, and `Control::idleGovernor`). Speed-sensitive steering feedforward with understeer-gradient/grip-limit remains active when steering yaw assist is off, and the menu label explicitly notes `(FEEDFORWARD ON)`. Toggling between `advance()` calls preserves simulation time, vehicle pose, gear, engine and driveline state and is deterministic across repeated runs. The desktop carries requested `DriveAssistSettings` through the existing mutex-protected `SharedInput` and the worker applies `DriveSession::setAssists` at its next loop iteration without restarting the session; the UI thread updates the renderer's HUD state immediately. HUD adds the clickable checked **ASSISTS** popup menu/button below DRIVELINE (`(18,416,282,46)`), `F5` menu open, direct `Ctrl+1-6` toggles and two compact sidebar rows (`TC/ABS/ESC/STEER/HOLD/IDLE` with `ON`/`OFF`/`ACT`). CLI and desktop parse `--no-tc`/`--no-abs`/`--no-esc`/`--no-steering-assist`/`--no-auto-hold`/`--no-idle-assist`, positive counterparts and `--assist NAME=on|off`; the headless drive trace appends `assist_tc, assist_abs, assist_esc, assist_steering, assist_auto_hold, assist_idle` as columns 55-60 and both summaries/logs add matching fields. No engine/ECU, vehicle/tire/suspension, driveline, track, audio or graphics physics/equations were changed, and no new assistance logic was added.
+
+## Engine bay and engine visual overhaul (Phase 2, 2026-12-19)
+
+`src/vehicle_visual_model.cpp` now builds a richer renderer-independent exposed
+engine bay for all five presets without altering physics, tire, track,
+engine/ECU or audio code. A shared `EngineVisualLayout` anchors the static mesh,
+dynamic mesh and `vehicleVisualPartDescriptors()`: lower crankcase side
+skirts/main webs/caps/ribs, dry-sump oil pan with drain plug and bolts,
+sectional per-cylinder heads with valve-cover rails/fasteners, plenum end
+frames/ribs, throttle bodies with animated butterfly plates, clamped intake
+hose and ribbed airbox, bank fuel rails with injectors, exhaust port flanges
+and collector/muffler/tail clamps and flanges, harmonic crank pulley, grooved
+water-pump/alternator pulleys, accessory bracket, rear starter, serpentine
+belt, reinforced engine/transaxle mounts, rotated flywheel ring gear/bolt
+circles and bellhousing bolt-circle descriptors. New descriptors cover every
+added component with unique IDs, resolved parents, palette materials, finite
+pivots/axes and animated flags for rotating/valve hardware. Detail counts and
+segments reduce through `VehicleVisualLod`; header primary/collector geometry
+and metrics are unchanged. Measurements and reproduce commands are in
+`VEHICLE_VISUALS.md` and `VALIDATION.md`.

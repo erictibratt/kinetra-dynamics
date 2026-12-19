@@ -778,3 +778,47 @@ The vehicle visual geometry builders were extracted from `src/drive_desktop.cpp`
 - **Zero-load parity:** V8 `start` 2.4 s trace `3,963,205` bytes, SHA-256 `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F` (unchanged).
 - **Geometry captures:** five three-second engine-camera captures in ignored `captures/phase1-library/` pass `scripts/validate_vehicle_geometry.py` at `60.28-60.35 FPS`, physics `0.9998-1.000x`, zero audio starvation, empty errors; header metrics unchanged (`9.00/53.35`, `9.00/53.35`, `4.35/55.21`, `11.53/46.34`, `11.43/46.08` mm gap/bend; primaries/collectors `8/2, 8/2, 6/2, 4/1, 6/2`). Full-LOD static vertex counts V8/V8-single/boxer6/inline4/inline6: `314556/312876/259116/197988/251532` (wheel `14676`, tire `23184`, caliper `1920`; parts `123/123/107/88/107`). V8 AWD LOD static counts `314556/189516/138612`, wheel `14676/10392/7632`, caliper `1920/1152/768`. Four-second V8 orbit/chase captures in ignored `captures/phase1-library-views/` passed (`60.25 FPS`, physics `0.99982/0.99845x`, zero audio starvation, empty error); a medium-quality capture logged `visual_lod=reduced` and `visual_static_vertices=189516`.
 - **Scope/caveats:** visual-only change; no physics, tire, track, engine/ECU or audio behavior changed and `out/` binaries were not installed or committed. Detail placement remains schematic visual packaging without a global collision solver; lower LODs intentionally omit small fasteners/washers/clamps and reduce segment/rib/vane counts.
+
+## Engine bay and engine visual overhaul (Phase 2, 2026-12-19)
+
+`src/vehicle_visual_model.cpp` adds the Phase 2 exposed engine-bay detail
+(crankcase webs/caps, oil pan/drain plug, sectional heads/valve-cover rails,
+plenum end frames/ribs, throttle bodies with animated plates, fuel rails and
+injectors, airbox/hose clamps, exhaust flanges/collars/clamps, harmonic crank
+pulley, water-pump/alternator/starter/bracket/belt accessories, mount
+isolators and rotated flywheel ring gear/bolt circles) plus new stable part
+descriptors. All geometry is deterministic and code-generated using the shared
+palette/LOD library; header centrelines and metrics are unchanged and no
+physics/audio/engine code changed.
+
+- **CTest:** `tests/visual_model.cpp` was extended for new required IDs,
+  cylinder/bank/branch descriptor counts, animated pulley/throttle/flywheel
+  axes, deterministic dynamic builds, dynamic LOD budgets, throttle/engine
+  angle animation response and preset scaling. CPU
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 198.69 s, `vehicle_physics` 1.45 s,
+  `visual_model` 4.39 s, `engine_operations` 6.94 s; total 211.49 s).
+- **Zero-load parity:** V8 `start` 2.4 s trace `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Geometry captures:** five three-second engine-camera captures in ignored
+  `captures/phase2-engine/` pass `scripts/validate_vehicle_geometry.py` at
+  `60.34-60.37 FPS`, physics `0.9998-1.000x`, zero audio starvation, empty
+  errors; header metrics unchanged (`9.00/53.35`, `9.00/53.35`, `4.35/55.21`,
+  `11.53/46.34`, `11.43/46.08` mm gap/bend; primaries/collectors
+  `8/2, 8/2, 6/2, 4/1, 6/2`). Full-LOD static vertex counts
+  V8/V8-single/boxer6/inline4/inline6: `382164/375084/322260/244524/314676`
+  (wheel `14676`, tire `23184`, caliper `1920`; parts `197/194/171/135/171`;
+  materials `14`). LOD static counts (full/reduced/minimal): V8
+  `382164/216144/151152`; V8 single `375084/212868/149340`; boxer6
+  `322260/181980/127704`; inline4 `244524/136584/95880`; inline6
+  `314676/177396/124320`; wheel `14676/10392/7632`, caliper `1920/1152/768`,
+  dynamic V8 AWD `57900/41532/36420`. Four-second V8 orbit/chase captures in
+  ignored `captures/phase2-engine-views/` passed at `60.26/60.23 FPS`, physics
+  `0.99941/0.99984x`, zero starvation, empty errors.
+- **Caveats:** accessory/belt placement and cast detail are schematic visual
+  packaging; no global collision solver; belt rotation uses simple radius
+  ratios; shared-host CPU contention during a parallel zero-load + capture run
+  caused one V8 sample with physics `0.91x`/27 starved blocks, cleared by an
+  isolated rerun (`60.36 FPS`, `1.000x`, zero starvation). `out/` was not
+  changed or installed.

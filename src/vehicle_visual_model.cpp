@@ -21,6 +21,120 @@ V3 axleDifferential(int axle, const VehicleConfig& cfg) {
 }
 float pivotY(const VehicleConfig& cfg) { return static_cast<float>(cfg.trackWidth)*0.29f; }
 
+// Shared engine-bay anchors used by the static mesh, dynamic mesh and part
+// descriptors so accessory pulleys, belts, sumps and mounts stay aligned.
+struct EngineVisualLayout {
+    V3 origin{};
+    bool inlineLayout{false}, opposed{false}, vLayout{false};
+    float bore{0.0845f}, deck{0.0f};
+    float minStation{0.0f}, maxStation{0.0f}, inlineLength{0.0f};
+    float x0{0.0f}, x1{0.0f};
+    float plenumZ{0.0f}, lengthX{0.0f};
+    float intakeRadius{0.0f}, headerRadius{0.0f}, throatRadius{0.0f};
+    float airboxRadius{0.0f}, tailRadius{0.0f}, mufflerRadius{0.0f};
+    float pulleyX{0.0f}, crankPulleyRadius{0.0f};
+    V3 crankPulley{}, waterPumpPulley{}, alternatorPulley{};
+    float waterPumpPulleyRadius{0.0f}, alternatorPulleyRadius{0.0f};
+    V3 waterPumpBody{}, alternatorBody{}, starterBody{};
+};
+
+EngineVisualLayout engineVisualLayout(const VehicleConfig& cfg, const VisualEngineInfo& info) {
+    EngineVisualLayout l;
+    if (info.count <= 0) return l;
+    l.origin = engineMount(cfg, info);
+    l.bore = static_cast<float>(info.bore > 0.0 ? info.bore : 0.0845);
+    l.inlineLayout = std::abs(info.bankAngle) < 1e-6;
+    l.opposed = std::abs(info.bankAngle) > 150.0;
+    l.vLayout = !l.inlineLayout && !l.opposed;
+    l.deck = static_cast<float>(info.rod + 0.5 * info.stroke) + 0.028f;
+    float minStation = 0.0f, maxStation = 0.0f;
+    for (int i = 0; i < info.count && i < 16; ++i) {
+        const float station = static_cast<float>(info.station[i]);
+        if (i == 0) minStation = maxStation = station;
+        else {
+            minStation = std::min(minStation, station);
+            maxStation = std::max(maxStation, station);
+        }
+    }
+    l.minStation = minStation;
+    l.maxStation = maxStation;
+    l.inlineLength = maxStation - minStation + 0.16f;
+    l.x0 = l.origin.x + minStation - 0.045f;
+    l.x1 = l.origin.x + maxStation + 0.045f;
+    l.plenumZ = l.origin.z + (l.opposed ? 0.23f : l.deck + 0.12f);
+    l.lengthX = std::max(0.24f, l.inlineLength);
+    l.intakeRadius = static_cast<float>(info.intakeDiameter * 0.5 + 0.0015);
+    l.headerRadius = static_cast<float>(info.exhaustDiameter * 0.5 + 0.0015);
+    l.throatRadius = static_cast<float>(info.throttleDiameter * 0.5 + 0.0025);
+    l.airboxRadius = static_cast<float>(info.airboxDiameter * 0.5 + 0.0015);
+    l.tailRadius = static_cast<float>(info.tailDiameter * 0.5 + 0.0015);
+    l.mufflerRadius = static_cast<float>(info.mufflerDiameter * 0.5 + 0.003);
+    l.pulleyX = l.origin.x + maxStation + 0.088f;
+    l.crankPulleyRadius = std::max(0.048f, l.bore * 0.72f);
+    l.crankPulley = {l.pulleyX, 0.0f, l.origin.z};
+    l.waterPumpPulley = {l.pulleyX + 0.004f, -0.035f, l.origin.z + 0.118f};
+    l.waterPumpPulleyRadius = std::max(0.030f, l.crankPulleyRadius * 0.55f);
+    l.alternatorPulley = {l.pulleyX + 0.004f, -0.150f, l.origin.z + 0.070f};
+    l.alternatorPulleyRadius = std::max(0.026f, l.crankPulleyRadius * 0.48f);
+    l.waterPumpBody = {l.pulleyX + 0.051f, l.waterPumpPulley.y, l.waterPumpPulley.z};
+    l.alternatorBody = {l.pulleyX + 0.061f, l.alternatorPulley.y, l.alternatorPulley.z};
+    l.starterBody = {l.origin.x + minStation - 0.070f, -0.155f, l.origin.z - 0.015f};
+    return l;
+}
+
+// Extruded serpentine belt around circular pulleys in the YZ plane. The belt
+// centreline is the convex hull of sampled pulley circles, meshed as a dark
+// closed strip with a small cross-section.
+void addDriveBelt(Builder& b, float planeX,
+                  const std::vector<std::pair<std::pair<float, float>, float>>& circles,
+                  float width, float thickness, Color color, int samplesPerCircle) {
+    if (circles.size() < 2 || samplesPerCircle < 4) return;
+    struct P2 { float y, z; };
+    std::vector<P2> pts;
+    for (const auto& circle : circles) {
+        for (int i = 0; i < samplesPerCircle; ++i) {
+            const float a = 6.283185307f * static_cast<float>(i) /
+                            static_cast<float>(samplesPerCircle);
+            pts.push_back({circle.first.first + std::cos(a) * circle.second,
+                           circle.first.second + std::sin(a) * circle.second});
+        }
+    }
+    if (pts.size() < 3) return;
+    std::sort(pts.begin(), pts.end(), [](const P2& a, const P2& c) {
+        return a.y < c.y || (a.y == c.y && a.z < c.z);
+    });
+    const auto cross2 = [](const P2& o, const P2& a, const P2& c) {
+        return (a.y - o.y) * (c.z - o.z) - (a.z - o.z) * (c.y - o.y);
+    };
+    std::vector<P2> hull;
+    for (const auto& p : pts) {
+        while (hull.size() >= 2 && cross2(hull[hull.size() - 2], hull.back(), p) <= 0.0f)
+            hull.pop_back();
+        hull.push_back(p);
+    }
+    const std::size_t lower = hull.size();
+    for (int i = static_cast<int>(pts.size()) - 2; i >= 0; --i) {
+        const P2& p = pts[static_cast<std::size_t>(i)];
+        while (hull.size() > lower && cross2(hull[hull.size() - 2], hull.back(), p) <= 0.0f)
+            hull.pop_back();
+        hull.push_back(p);
+    }
+    if (!hull.empty()) hull.pop_back();
+    for (std::size_t i = 0; i < hull.size(); ++i) {
+        const P2 a = hull[i], c = hull[(i + 1) % hull.size()];
+        const float dy = c.y - a.y, dz = c.z - a.z;
+        const float len = std::sqrt(dy * dy + dz * dz);
+        if (len < 1e-6f) continue;
+        const V3 dir{0.0f, dy / len, dz / len};
+        const V3 xAxis{1.0f, 0.0f, 0.0f};
+        const V3 normal = unit(cross(xAxis, dir));
+        const M4 rot = orientedBasis(dir, normal, xAxis);
+        b.box({planeX, (a.y + c.y) * 0.5f, (a.z + c.z) * 0.5f},
+              {len * 0.5f + thickness * 0.35f, thickness * 0.5f, width * 0.5f},
+              color, rot);
+    }
+}
+
 } // namespace
 
 std::vector<std::string> vehicleVisualMaterialIds() {
@@ -157,6 +271,131 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
     }
     const int tailBankCount = info.count > 0
         ? std::min(2, (info.intakeBranches == 1 && info.count == 4) ? 1 : 2) : 0;
+    std::array<bool, 2> activeBank{false, false};
+    for (int i = 0; i < info.count && i < 16; ++i) {
+        const int bank = std::clamp(info.cylinderBank[i], 0, 1);
+        activeBank[static_cast<std::size_t>(bank)] = true;
+    }
+    if (info.count > 0) {
+        const EngineVisualLayout L = engineVisualLayout(cfg, info);
+        add("engine_crankcase", "engine_block", "cast_aluminium",
+            {L.origin.x, L.origin.y, L.origin.z});
+        add("engine_oil_pan", "engine_crankcase", "cast_aluminium",
+            {L.origin.x, 0.0f, L.origin.z - 0.125f});
+        add("engine_oil_drain_plug", "engine_oil_pan", "bronze",
+            {L.x0 + 0.040f, -0.045f, L.origin.z - 0.154f});
+        add("engine_dipstick", "engine_crankcase", "steel",
+            {L.x0 + 0.060f, -0.066f, L.origin.z - 0.020f});
+        const int mainCapCount = info.count + 1;
+        for (int k = 0; k < mainCapCount; ++k) {
+            const float t = mainCapCount > 1
+                ? static_cast<float>(k) / static_cast<float>(mainCapCount - 1) : 0.0f;
+            const float x = std::lerp(L.x0 + 0.030f, L.x1 - 0.030f, t);
+            add("engine_main_cap_" + std::to_string(k), "engine_crankcase", "cast_iron",
+                {x, 0.0f, L.origin.z - 0.060f});
+        }
+        for (int bank = 0; bank < 2; ++bank) {
+            if (!activeBank[static_cast<std::size_t>(bank)]) continue;
+            int first = -1, last = -1;
+            for (int i = 0; i < info.count && i < 16; ++i) {
+                if (info.cylinderBank[i] != bank) continue;
+                if (first < 0 || info.station[i] < info.station[first]) first = i;
+                if (last < 0 || info.station[i] > info.station[last]) last = i;
+            }
+            if (first < 0) continue;
+            const float rot = static_cast<float>(L.inlineLayout ? 0.0 : info.bankAngleCyl[first]);
+            const float sign = bank == 0 ? -1.0f : 1.0f;
+            const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
+            const V3 side{0.0f, std::cos(rot), -std::sin(rot)};
+            const V3 outward = side * sign;
+            const float midStation = static_cast<float>(
+                0.5 * (info.station[first] + info.station[last]));
+            const V3 rail = V3{engineOrigin.x + midStation, 0.0f, engineOrigin.z}
+                + axis * (L.deck + 0.055f) - outward * (L.bore * 0.90f);
+            add("engine_fuel_rail_" + std::to_string(bank), "engine_block", "steel",
+                {rail.x, rail.y, rail.z});
+        }
+        for (int p = 0; p < info.intakePlenums; ++p) {
+            const float y = info.intakePlenums == 1 ? 0.0f : (p == 0 ? -0.051f : 0.051f);
+            add("engine_intake_plenum_" + std::to_string(p), "engine_block", "carbon_fibre",
+                {engineOrigin.x, y, L.plenumZ});
+        }
+        for (int branch = 0; branch < info.intakeBranches; ++branch) {
+            const float sign = info.intakeBranches == 1 ? 1.0f : (branch == 0 ? -1.0f : 1.0f);
+            const V3 throttle{engineOrigin.x + L.lengthX * 0.5f,
+                              info.intakeBranches == 1 ? 0.0f : sign * 0.055f, L.plenumZ};
+            const int plenumIndex = std::min(branch, std::max(0, info.intakePlenums - 1));
+            add("engine_throttle_body_" + std::to_string(branch),
+                "engine_intake_plenum_" + std::to_string(plenumIndex), "aluminium",
+                {throttle.x + 0.0275f, throttle.y, throttle.z});
+            add("engine_throttle_plate_" + std::to_string(branch),
+                "engine_throttle_body_" + std::to_string(branch), "bronze",
+                {throttle.x + 0.0275f, throttle.y, throttle.z}, true, {0.0f, 1.0f, 0.0f});
+            add("engine_airbox_" + std::to_string(branch),
+                "engine_throttle_body_" + std::to_string(branch), "carbon_fibre",
+                {engineOrigin.x + L.lengthX * 0.5f + 0.14f, sign * 0.35f, L.plenumZ - 0.07f});
+        }
+        add("engine_alternator", "engine_block", "cast_aluminium",
+            {L.alternatorBody.x, L.alternatorBody.y, L.alternatorBody.z});
+        add("engine_pulley_alternator", "engine_alternator", "aluminium",
+            {L.alternatorPulley.x, L.alternatorPulley.y, L.alternatorPulley.z}, true,
+            {1.0f, 0.0f, 0.0f});
+        add("engine_water_pump", "engine_block", "cast_aluminium",
+            {L.waterPumpBody.x, L.waterPumpBody.y, L.waterPumpBody.z});
+        add("engine_pulley_water_pump", "engine_water_pump", "aluminium",
+            {L.waterPumpPulley.x, L.waterPumpPulley.y, L.waterPumpPulley.z}, true,
+            {1.0f, 0.0f, 0.0f});
+        add("engine_pulley_crank", "engine_crank", "aluminium",
+            {L.crankPulley.x, L.crankPulley.y, L.crankPulley.z}, true,
+            {1.0f, 0.0f, 0.0f});
+        add("engine_drive_belt", "engine_pulley_crank", "rubber",
+            {L.pulleyX + 0.002f, -0.04f, L.origin.z + 0.06f});
+        add("engine_starter", "engine_block", "cast_aluminium",
+            {L.starterBody.x, L.starterBody.y, L.starterBody.z});
+        add("engine_accessory_bracket", "engine_block", "cast_aluminium",
+            {L.x1 - 0.010f, -0.050f, L.origin.z + 0.015f});
+        add("engine_flywheel_ring", "engine_flywheel", "steel",
+            {engineOrigin.x + L.minStation - 0.083f, 0.0f, engineOrigin.z}, true,
+            {1.0f, 0.0f, 0.0f});
+        add("bellhousing_bolt_circle", "transaxle_case", "steel",
+            {rearDiff.x + 0.262f, 0.0f, rearDiff.z + 0.04f});
+
+        float forwardStation = 0.0f;
+        for (int i = 0; i < info.count && i < 16; ++i)
+            forwardStation = std::max(forwardStation, static_cast<float>(info.station[i]));
+        const float firewall = std::max(r + 0.93f,
+                                        engineOrigin.x + forwardStation + 0.37f);
+        const float mountX = std::clamp(engineOrigin.x + 0.09f, r + 0.20f, firewall);
+        for (float sign : {-1.0f, 1.0f}) {
+            add(sign > 0.0f ? "engine_mount_left" : "engine_mount_right", "frame_rear_cradle",
+                "rubber", {mountX, sign * 0.095f, engineOrigin.z - 0.0775f});
+            add(sign > 0.0f ? "transaxle_mount_left" : "transaxle_mount_right",
+                "frame_rear_cradle", "rubber", {r - 0.20f, sign * 0.13f, -0.2025f});
+        }
+        for (int i = 0; i < info.count && i < 16; ++i) {
+            const float rot = static_cast<float>(info.bankAngleCyl[i]);
+            const int bank = std::clamp(info.cylinderBank[i], 0, 1);
+            const float sign = bank == 0 ? -1.0f : 1.0f;
+            const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
+            const V3 side{0.0f, std::cos(rot), -std::sin(rot)};
+            const V3 outward = side * sign;
+            const V3 base{engineOrigin.x + static_cast<float>(info.station[i]),
+                          engineOrigin.y, engineOrigin.z};
+            const V3 head = base + axis * (L.deck + 0.022f);
+            const V3 port = head + outward * (L.bore * 0.68f);
+            const std::string suffix = std::to_string(i);
+            add("engine_head_" + suffix, "engine_block", "cast_aluminium",
+                {head.x, head.y, head.z});
+            add("engine_valve_cover_" + suffix, "engine_head_" + suffix, "aluminium",
+                {base.x, base.y + axis.y * (L.deck + 0.070f),
+                 base.z + axis.z * (L.deck + 0.070f)});
+            add("exhaust_flange_" + suffix, "exhaust_header_" + suffix, "stainless_exhaust",
+                {port.x, port.y, port.z});
+            add("engine_fuel_injector_" + suffix,
+                "engine_fuel_rail_" + std::to_string(bank), "steel",
+                {head.x, head.y, head.z});
+        }
+    }
     for (int bank = 0; bank < tailBankCount; ++bank) {
         const std::string suffix = std::to_string(bank);
         const float sign = bank == 0 ? -1.0f : 1.0f;
@@ -165,6 +404,12 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
         add("exhaust_muffler_" + suffix, "exhaust_collector_" + suffix, "stainless_exhaust",
             {r - 0.62f, sign * 0.27f, -0.19f});
         add("exhaust_tailpipe_" + suffix, "exhaust_muffler_" + suffix, "stainless_exhaust",
+            {r - 0.95f, sign * 0.27f, -0.19f});
+        add("exhaust_clamp_" + suffix, "exhaust_collector_" + suffix, "steel",
+            {engineOrigin.x - 0.38f, sign * 0.16f, -0.20f});
+        add("exhaust_muffler_clamp_" + suffix, "exhaust_muffler_" + suffix, "steel",
+            {r - 0.62f, sign * 0.27f, -0.19f});
+        add("exhaust_tail_clamp_" + suffix, "exhaust_tailpipe_" + suffix, "steel",
             {r - 0.95f, sign * 0.27f, -0.19f});
     }
     return parts;
@@ -345,13 +590,31 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 const float mountT=(mountX-(r+0.20f))/(firewall-(r+0.20f));
                 const float mountY=sign*std::lerp(p,sill,mountT);
                 const float mountZ=std::lerp(cradleZ,sillZ,mountT);
+                const int mountSides=lod.scaledSegments(16,8);
                 carOpaque.beam({mountX,sign*0.095f,engineOrigin.z-0.07f},
                     {mountX,mountY,mountZ},0.047f,0.044f,0.008f,cast);
                 carOpaque.cylinder({mountX,sign*0.095f,engineOrigin.z-0.10f},
-                    {mountX,sign*0.095f,engineOrigin.z-0.055f},0.034f,0.029f,16,hose);
+                    {mountX,sign*0.095f,engineOrigin.z-0.055f},0.034f,0.029f,mountSides,hose);
+                addRing(carOpaque,{mountX,sign*0.095f,engineOrigin.z-0.092f},V3{0,0,1},
+                        0.018f,0.037f,0.006f,mountSides,machined);
+                addRing(carOpaque,{mountX,sign*0.095f,engineOrigin.z-0.064f},V3{0,0,1},
+                        0.016f,0.032f,0.006f,mountSides,machined);
+                carOpaque.box({mountX,sign*0.108f,engineOrigin.z-0.060f},
+                              {0.034f,0.012f,0.022f},cast);
+                for(float dx:{-0.020f,0.020f})
+                    addBolt(carOpaque,{mountX+dx,sign*0.120f,engineOrigin.z-0.060f},
+                            V3{0,sign,0},0.007f,0.007f,bolt,lod,machined);
+                addBolt(carOpaque,{mountX,sign*0.095f,engineOrigin.z-0.110f},V3{0,0,-1},
+                        0.008f,0.007f,bolt,lod,machined);
                 carOpaque.beam({r-0.20f,sign*0.13f,cradleZ},{r-0.20f,sign*p,cradleZ},
                                0.045f,0.045f,0.008f,cast);
-                carOpaque.cylinder({r-0.20f,sign*0.13f,cradleZ},{r-0.20f,sign*0.13f,-0.17f},0.038f,0.032f,16,hose);
+                carOpaque.cylinder({r-0.20f,sign*0.13f,cradleZ},{r-0.20f,sign*0.13f,-0.17f},0.038f,0.032f,mountSides,hose);
+                addRing(carOpaque,{r-0.20f,sign*0.13f,cradleZ+0.012f},V3{0,0,1},
+                        0.020f,0.041f,0.006f,mountSides,machined);
+                addRing(carOpaque,{r-0.20f,sign*0.13f,-0.176f},V3{0,0,1},
+                        0.018f,0.035f,0.006f,mountSides,machined);
+                addBolt(carOpaque,{r-0.20f,sign*0.13f,-0.172f},V3{0,0,1},
+                        0.008f,0.007f,bolt,lod,machined);
             }
 
         }
@@ -371,8 +634,79 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
             const Color cast=palette("cast_aluminium");
             const Color machined=palette("aluminium");
             const Color gasket=palette("carbon_fibre");
+            const EngineVisualLayout L=engineVisualLayout(cfg,info);
             const float x0=engineOrigin.x+minStation-0.045f, x1=engineOrigin.x+maxStation+0.045f;
             carOpaque.beam({x0,0,engineOrigin.z-0.073f},{x1,0,engineOrigin.z-0.073f},0.14f,0.056f,0.012f,cast);
+            // Detailed lower crankcase: cast side skirts, main bearing webs and
+            // caps, a shallow dry-sump oil pan, flange fasteners, ribs and drain
+            // plug. Everything below the crank centreline keeps the moving crank
+            // train visible through the open upper block.
+            {
+                const Color iron=palette("cast_iron");
+                const Color oilPan=palette("cast_aluminium");
+                const Color bronze=palette("bronze");
+                const Color steel=palette("steel");
+                const float railZ=engineOrigin.z-0.073f;
+                for(float sign:{-1.f,1.f}) {
+                    const float skirtY=sign*bore*0.86f;
+                    carOpaque.beam({x0+0.012f,skirtY,railZ+0.030f},
+                                   {x1-0.012f,skirtY,railZ+0.030f},
+                                   0.020f,0.052f,0.006f,cast);
+                    addCastRibs(carOpaque,{engineOrigin.x,skirtY+sign*0.010f,railZ+0.030f},
+                                V3{0,sign,0},V3{1,0,0},(x1-x0)-0.040f,0.032f,3,
+                                0.006f,0.006f,cast,lod);
+                }
+                const int mainCount=info.count+1;
+                for(int k=0;k<mainCount;++k) {
+                    const float t=mainCount>1?static_cast<float>(k)/
+                        static_cast<float>(mainCount-1):0.0f;
+                    const float x=std::lerp(x0+0.030f,x1-0.030f,t);
+                    carOpaque.box({x,0,railZ+0.010f},{0.0065f,bore*0.92f,0.017f},iron);
+                    for(float sign:{-1.f,1.f})
+                        addBolt(carOpaque,{x,sign*bore*0.94f,railZ+0.010f},
+                                V3{0,sign,0},0.007f,0.007f,machined,lod,machined);
+                }
+                const float panTop=engineOrigin.z-0.104f;
+                const float panZ=panTop-0.022f;
+                carOpaque.beam({x0+0.015f,0,panZ},{x1-0.015f,0,panZ},
+                               0.108f,0.044f,0.010f,oilPan);
+                const float bulgeX0=std::lerp(x0+0.015f,x1-0.015f,0.28f);
+                const float bulgeX1=std::lerp(x0+0.015f,x1-0.015f,0.62f);
+                const float bulgeZ=panZ-0.028f;
+                carOpaque.beam({bulgeX0,0,bulgeZ},{bulgeX1,0,bulgeZ},
+                               0.084f,0.026f,0.008f,oilPan);
+                addCastRibs(carOpaque,{0.5f*(bulgeX0+bulgeX1),0,bulgeZ-0.013f},
+                            V3{0,0,-1},V3{1,0,0},(bulgeX1-bulgeX0)-0.020f,0.062f,
+                            4,0.008f,0.006f,cast,lod);
+                const int panBolts=info.count+1;
+                for(float sign:{-1.f,1.f}) {
+                    const float flangeY=sign*0.056f;
+                    carOpaque.beam({x0+0.020f,flangeY,panTop-0.004f},
+                                   {x1-0.020f,flangeY,panTop-0.004f},
+                                   0.016f,0.008f,0.003f,machined);
+                    for(int k=0;k<panBolts;++k) {
+                        const float t=panBolts>1?static_cast<float>(k)/
+                            static_cast<float>(panBolts-1):0.0f;
+                        const float x=std::lerp(x0+0.036f,x1-0.036f,t);
+                        addBolt(carOpaque,{x,sign*0.064f,panTop-0.004f},
+                                V3{0,sign,0},0.0055f,0.006f,steel,lod,machined);
+                    }
+                    addCastRibs(carOpaque,{engineOrigin.x,sign*0.054f,panZ},
+                                V3{0,sign,0},V3{1,0,0},(x1-x0)-0.060f,0.030f,
+                                2,0.006f,0.005f,cast,lod);
+                }
+                const V3 drain{x0+0.040f,-0.040f,panZ-0.010f};
+                carOpaque.cylinder(drain,drain+V3{0,-0.012f,0},0.009f,0.009f,
+                                   lod.scaledSegments(12,6),bronze);
+                addBolt(carOpaque,drain+V3{0,-0.015f,0},V3{0,-1,0},0.010f,0.008f,
+                        steel,lod,bronze);
+                const V3 dipBase{x0+0.060f,-0.062f,panZ+0.006f};
+                const V3 dipTop{x0+0.060f,-0.078f,engineOrigin.z+0.060f};
+                carOpaque.smoothTube({dipBase,{dipBase.x-0.012f,-0.072f,panZ+0.060f},
+                                      dipTop},0.0048f,steel,lod.scaledSegments(12,6));
+                addRing(carOpaque,dipTop+V3{0.006f,0,0.006f},V3{0,0,1},0.006f,0.013f,
+                        0.005f,lod.scaledSegments(12,6),bronze);
+            }
             // Bank-specific longitudinal castings and open cylinder windows.
             // Retain a clear view of the existing moving crank, pistons and valves.
             for(int bank=0;bank<2;++bank) {
@@ -400,14 +734,33 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 const V3 axis{0,std::sin(rot),std::cos(rot)}, side{0,std::cos(rot),-std::sin(rot)};
                 const V3 base{engineOrigin.x+static_cast<float>(info.station[i]),0,engineOrigin.z};
                 const M4 bank=M4::rotX(-rot);
-                carOpaque.box(base+axis*(deck+0.020f),{bore*0.50f,bore*0.68f,0.016f},cast,bank);
+                // Sectional head: gasket plate, thin deck flange, side casting
+                // walls and machined valve-cover perimeter rails leave the
+                // central valve/cam cutaway fully visible.
                 carOpaque.box(base+axis*(deck+0.002f),{bore*0.50f,bore*0.67f,0.003f},gasket,bank);
+                carOpaque.box(base+axis*(deck+0.010f),{bore*0.50f,bore*0.68f,0.006f},cast,bank);
+                for(float sign:{-1.f,1.f}) {
+                    const V3 wallCenter=base+axis*(deck+0.041f)+side*(sign*bore*0.585f);
+                    carOpaque.box(wallCenter,{bore*0.47f,bore*0.095f,0.025f},cast,bank);
+                    const V3 railCenter=base+axis*(deck+0.070f)+side*(sign*bore*0.585f);
+                    carOpaque.box(railCenter,{bore*0.44f,bore*0.060f,0.006f},machined,bank);
+                    addBolt(carOpaque,base+axis*(deck+0.076f)+side*(sign*bore*0.585f),
+                            axis,0.008f,0.007f,machined,lod,machined);
+                    addCastRibs(carOpaque,base+axis*(deck+0.040f)+side*(sign*bore*0.69f),
+                                unit(side*sign),V3{1,0,0},bore*0.72f,0.035f,2,
+                                0.006f,0.006f,cast,lod);
+                }
+                for(float signX:{-1.f,1.f}) {
+                    carOpaque.box(base+axis*(deck+0.034f)+V3{signX*bore*0.455f,0,0},
+                                  {0.006f,bore*0.58f,0.015f},cast,bank);
+                }
                 for(float sign:{-1.f,1.f}) {
                     const V3 edge=base+side*(sign*bore*0.59f);
                     carOpaque.beam(edge+axis*0.055f,edge+axis*(deck-0.008f),0.022f,0.022f,0.005f,cast);
-                    addBolt(carOpaque,edge+axis*(deck+0.030f),axis,0.011f,0.009f,machined,lod,machined);
                 }
-                carOpaque.cylinder(base+axis*(deck-0.045f),base+axis*(deck-0.004f),bore*0.53f,bore*0.53f,28,machined,false);
+                carOpaque.cylinder(base+axis*(deck-0.045f),base+axis*(deck-0.004f),
+                                   bore*0.53f,bore*0.53f,
+                                   std::max(12,lod.scaledSegments(28,12)),machined,false);
             }
             // Fastener rows along the crankcase lower rails and cast stiffening
             // ribs across the open lower web.
@@ -434,11 +787,33 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
             const float lengthX=std::max(0.24f,inlineLength);
             for(int plenum=0;plenum<info.intakePlenums;++plenum) {
                 const float y=info.intakePlenums==1?0.f:(plenum==0?-0.051f:0.051f);
-                const float width=info.intakePlenums==1?0.18f:0.086f;
+                const float plenumWidth=info.intakePlenums==1?0.18f:0.086f;
                 carOpaque.beam({engineOrigin.x-lengthX*0.5f,y,plenumZ},
-                               {engineOrigin.x+lengthX*0.5f,y,plenumZ},width,0.070f,0.016f,dark);
+                               {engineOrigin.x+lengthX*0.5f,y,plenumZ},plenumWidth,0.070f,0.016f,dark);
                 addCastRibs(carOpaque,{engineOrigin.x,y,plenumZ+0.035f},V3{0,0,1},V3{1,0,0},
-                            lengthX*0.72f,width*0.55f,3,0.010f,0.006f,intakeMetal,lod);
+                            lengthX*0.72f,plenumWidth*0.55f,3,0.010f,0.006f,intakeMetal,lod);
+                for(float sideSign:{-1.f,1.f}) {
+                    addCastRibs(carOpaque,{engineOrigin.x,y+sideSign*(plenumWidth*0.5f+0.001f),plenumZ},
+                                V3{0,sideSign,0},V3{1,0,0},lengthX*0.72f,0.040f,2,
+                                0.008f,0.005f,cast,lod);
+                }
+                for(float endSign:{-1.f,1.f}) {
+                    const float xEnd=engineOrigin.x+endSign*lengthX*0.5f;
+                    const float frameX=xEnd+endSign*0.004f;
+                    for(float sz:{-1.f,1.f}) {
+                        carOpaque.box({frameX,y,plenumZ+sz*0.039f},
+                                      {0.006f,plenumWidth*0.5f+0.006f,0.004f},cast);
+                    }
+                    for(float sy:{-1.f,1.f}) {
+                        const float frameY=y+sy*(plenumWidth*0.5f+0.004f);
+                        carOpaque.box({frameX,frameY,plenumZ},
+                                      {0.006f,0.005f,0.034f},cast);
+                        for(float sz:{-1.f,1.f}) {
+                            addBolt(carOpaque,{xEnd+endSign*0.010f,frameY,plenumZ+sz*0.020f},
+                                    {endSign,0,0},0.0055f,0.006f,machined,lod,steel);
+                        }
+                    }
+                }
             }
             const float intakeRadius=static_cast<float>(info.intakeDiameter*0.5+0.0015);
             const float headerRadius=static_cast<float>(info.exhaustDiameter*0.5+0.0015);
@@ -446,24 +821,192 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
             const int tailSides=lod.scaledSegments(24,10);
             const float throatRadius=static_cast<float>(info.throttleDiameter*0.5+0.0025);
             const float airboxRadius=static_cast<float>(info.airboxDiameter*0.5+0.0015);
-            // Front crankshaft pulley with belt grooves and a central fastener.
+            // Front crankshaft pulley with belt grooves, harmonic damper ring
+            // and trigger wheel. Rotating hub fasteners/timing marks are added
+            // by buildVehicleVisualDynamic so they follow engineAngle.
             {
-                const float pulleyX=engineOrigin.x+maxStation+0.088f;
-                const float pulleyRadius=std::max(0.048f,bore*0.72f);
+                const float pulleyX=L.pulleyX;
+                const float pulleyRadius=L.crankPulleyRadius;
                 addGroovedPulley(carOpaque,{pulleyX,0,engineOrigin.z},V3{1,0,0},
                                  pulleyRadius,0.032f,3,machined,lod,24);
-                addBolt(carOpaque,{pulleyX+0.014f,0,engineOrigin.z},V3{1,0,0},
-                        0.013f,0.010f,steel,lod,machined);
+                addRing(carOpaque,{pulleyX-0.004f,0,engineOrigin.z},V3{1,0,0},
+                        pulleyRadius*0.62f,pulleyRadius+0.011f,0.020f,
+                        lod.scaledSegments(28,12),palette("cast_iron"));
+                addRing(carOpaque,{pulleyX+0.014f,0,engineOrigin.z},V3{1,0,0},
+                        pulleyRadius*0.28f,pulleyRadius*0.50f,0.006f,
+                        lod.scaledSegments(20,10),steel);
+            }
+            // Accessory drive: water pump, alternator, starter, brackets,
+            // grooved pulleys and a serpentine belt. Bodies sit ahead of the
+            // front pulley plane so they do not hide the exposed valvetrain.
+            {
+                const int accSegments=lod.scaledSegments(20,10);
+                const Color iron=palette("cast_iron");
+                const Color bronze=palette("bronze");
+                const V3 wp=L.waterPumpPulley;
+                carOpaque.cylinder({L.x1-0.012f,wp.y,wp.z},{L.pulleyX+0.022f,wp.y,wp.z},
+                                   0.034f,0.040f,accSegments,cast);
+                carOpaque.cylinder({L.pulleyX+0.022f,wp.y,wp.z},{L.pulleyX+0.081f,wp.y,wp.z},
+                                   0.040f,0.038f,accSegments,cast);
+                addRing(carOpaque,{L.pulleyX+0.022f,wp.y,wp.z},V3{1,0,0},0.036f,0.053f,
+                        0.008f,lod.scaledSegments(24,12),machined);
+                addBoltCircle(carOpaque,{L.pulleyX+0.027f,wp.y,wp.z},V3{1,0,0},0.045f,4,
+                              0.0055f,0.006f,steel,steel,lod);
+                addRing(carOpaque,{L.pulleyX+0.082f,wp.y,wp.z},V3{1,0,0},0.010f,0.040f,
+                        0.008f,lod.scaledSegments(24,12),iron);
+                addCastRibs(carOpaque,{L.pulleyX+0.050f,wp.y,wp.z+0.040f},V3{0,0,1},
+                            V3{1,0,0},0.045f,0.036f,3,0.007f,0.006f,cast,lod);
+                addGroovedPulley(carOpaque,wp,V3{1,0,0},L.waterPumpPulleyRadius,0.026f,2,
+                                 machined,lod,20);
+                const V3 alt=L.alternatorPulley;
+                carOpaque.cylinder({L.pulleyX+0.018f,alt.y,alt.z},
+                                   {L.pulleyX+0.101f,alt.y,alt.z},
+                                   0.050f,0.048f,accSegments,cast);
+                carOpaque.cylinder({L.pulleyX+0.101f,alt.y,alt.z},
+                                   {L.pulleyX+0.115f,alt.y,alt.z},
+                                   0.034f,0.030f,lod.scaledSegments(16,8),iron);
+                addRing(carOpaque,{L.pulleyX+0.105f,alt.y,alt.z},V3{1,0,0},0.030f,0.047f,
+                        0.008f,lod.scaledSegments(24,12),machined);
+                addBoltCircle(carOpaque,{L.pulleyX+0.109f,alt.y,alt.z},V3{1,0,0},0.039f,4,
+                              0.0055f,0.006f,steel,steel,lod);
+                addCastRibs(carOpaque,{L.pulleyX+0.060f,alt.y,alt.z+0.050f},V3{0,0,1},
+                            V3{1,0,0},0.072f,0.060f,5,0.007f,0.006f,cast,lod);
+                addCastRibs(carOpaque,{L.pulleyX+0.060f,alt.y-0.050f,alt.z},V3{0,-1,0},
+                            V3{1,0,0},0.072f,0.060f,3,0.007f,0.006f,cast,lod);
+                carOpaque.box({L.pulleyX+0.072f,alt.y,alt.z+0.052f},
+                              {0.020f,0.016f,0.010f},dark);
+                addBolt(carOpaque,{L.pulleyX+0.092f,alt.y-0.008f,alt.z+0.052f},
+                        V3{1,0,0},0.0065f,0.007f,bronze,lod,steel);
+                addGroovedPulley(carOpaque,alt,V3{1,0,0},L.alternatorPulleyRadius,0.026f,2,
+                                 machined,lod,20);
+                const V3 bracketRoot{L.x1-0.010f,-0.050f,engineOrigin.z+0.015f};
+                const V3 bracketTip{L.pulleyX+0.038f,alt.y+0.018f,alt.z-0.022f};
+                carOpaque.beam(bracketRoot,bracketTip,0.030f,0.026f,0.006f,cast);
+                addGusset(carOpaque,bracketRoot+V3{-0.005f,0,0},
+                          {0.0f,-0.050f,0.010f},{0.040f,0.0f,-0.035f},0.010f,cast);
+                addBolt(carOpaque,bracketTip+V3{0,0.020f,0},V3{0,1,0},0.008f,0.008f,
+                        steel,lod,machined);
+                const V3 st=L.starterBody;
+                carOpaque.cylinder({st.x-0.052f,st.y,st.z},{st.x+0.052f,st.y,st.z},
+                                   0.040f,0.040f,accSegments,cast);
+                carOpaque.cylinder({st.x+0.052f,st.y,st.z},{st.x+0.078f,st.y,st.z},
+                                   0.020f,0.018f,lod.scaledSegments(16,8),iron);
+                addRing(carOpaque,{st.x-0.050f,st.y,st.z},V3{1,0,0},0.022f,0.043f,0.008f,
+                        lod.scaledSegments(24,12),machined);
+                addBoltCircle(carOpaque,{st.x-0.054f,st.y,st.z},V3{-1,0,0},0.032f,3,
+                              0.0055f,0.006f,steel,steel,lod);
+                addCastRibs(carOpaque,{st.x,st.y-0.040f,st.z},V3{0,-1,0},V3{1,0,0},
+                            0.076f,0.052f,4,0.007f,0.005f,cast,lod);
+                carOpaque.cylinder({st.x-0.036f,st.y-0.046f,st.z+0.018f},
+                                   {st.x+0.030f,st.y-0.046f,st.z+0.018f},
+                                   0.021f,0.021f,lod.scaledSegments(14,8),iron);
+                addBolt(carOpaque,{st.x+0.031f,st.y-0.046f,st.z+0.018f},V3{1,0,0},
+                        0.008f,0.008f,bronze,lod,steel);
+                carOpaque.beam({st.x+0.052f,st.y+0.020f,st.z},
+                               {engineOrigin.x+minStation+0.004f,-0.078f,st.z},
+                               0.028f,0.024f,0.005f,cast);
+                addBolt(carOpaque,{st.x+0.052f,st.y+0.020f,st.z},V3{-1,0,0},0.007f,
+                        0.007f,steel,lod,machined);
+                addDriveBelt(carOpaque,L.pulleyX+0.002f,
+                    {{{L.crankPulley.y,L.crankPulley.z},L.crankPulleyRadius+0.002f},
+                     {{L.waterPumpPulley.y,L.waterPumpPulley.z},L.waterPumpPulleyRadius+0.001f},
+                     {{L.alternatorPulley.y,L.alternatorPulley.z},L.alternatorPulleyRadius+0.001f}},
+                    0.016f,0.006f,palette("rubber"),lod.scaledSegments(20,10));
             }
             for(int branch=0;branch<info.intakeBranches;++branch) {
                 const float sign=info.intakeBranches==1?1.f:(branch==0?-1.f:1.f);
                 const V3 throttle{engineOrigin.x+lengthX*0.5f,info.intakeBranches==1?0.f:sign*0.055f,plenumZ};
-                carOpaque.cylinder(throttle,throttle+V3{0.055f,0,0},throatRadius,throatRadius,24,intakeMetal,false);
+                const int throttleSides=lod.scaledSegments(24,12);
+                carOpaque.cylinder(throttle,throttle+V3{0.055f,0,0},throatRadius,throatRadius,
+                                   throttleSides,intakeMetal,false);
+                addFlange(carOpaque,throttle+V3{0.003f,0,0},V3{1,0,0},
+                          std::max(0.004f,throatRadius-0.002f),throatRadius+0.014f,
+                          0.010f,intakeMetal,4,0.0055f,steel,machined,lod,
+                          lod.scaledSegments(20,10),false);
+                addRing(carOpaque,throttle+V3{0.053f,0,0},V3{1,0,0},
+                        std::max(0.004f,throatRadius-0.001f),throatRadius+0.012f,
+                        0.008f,lod.scaledSegments(20,10),intakeMetal);
+                // Throttle actuator housing on the side of the neck.
+                carOpaque.box({throttle.x+0.028f,throttle.y+sign*0.0f,
+                               throttle.z+throatRadius+0.014f},
+                              {0.022f,0.018f,0.010f},dark);
+                addBolt(carOpaque,{throttle.x+0.050f,throttle.y,
+                                   throttle.z+throatRadius+0.014f},V3{1,0,0},
+                        0.0055f,0.006f,steel,lod,machined);
+                const V3 hoseStart=throttle+V3{0.055f,0,0};
+                const V3 hoseMid=throttle+V3{0.12f,sign*0.045f,0.015f};
                 const V3 boxPort{engineOrigin.x+lengthX*0.5f+0.14f,sign*0.26f,plenumZ-0.07f};
-                carOpaque.smoothTube({throttle+V3{0.055f,0,0},throttle+V3{0.12f,sign*0.045f,0.015f},boxPort},airboxRadius,dark);
+                carOpaque.smoothTube({hoseStart,hoseMid,boxPort},airboxRadius,dark,
+                                     lod.scaledSegments(20,10));
+                const V3 hoseDir=unit(hoseMid-hoseStart);
+                addPipeClamp(carOpaque,hoseStart+hoseDir*0.022f,hoseDir,airboxRadius,
+                             0.012f,steel,steel,lod,true,lod.scaledSegments(18,10));
+                const V3 boxDir=unit(boxPort-hoseMid);
+                addPipeClamp(carOpaque,boxPort-boxDir*0.020f,boxDir,airboxRadius,
+                             0.012f,steel,steel,lod,true,lod.scaledSegments(18,10));
                 carOpaque.beam(boxPort,boxPort+V3{0,sign*0.18f,0},0.19f,0.10f,0.020f,dark);
+                const V3 boxCenter=boxPort+V3{0,sign*0.090f,0};
+                carOpaque.box({boxCenter.x,boxCenter.y,boxCenter.z+0.051f},
+                              {0.078f,0.070f,0.006f},cast);
+                for(float sx:{-1.f,1.f}) for(float sy:{-1.f,1.f})
+                    addBolt(carOpaque,{boxCenter.x+sx*0.058f,boxCenter.y+sy*0.052f,
+                                       boxCenter.z+0.057f},V3{0,0,1},0.006f,0.006f,
+                            steel,lod,machined);
+                addCastRibs(carOpaque,{boxCenter.x,boxCenter.y,boxCenter.z+0.058f},
+                            V3{0,0,1},V3{0,1,0},0.120f,0.120f,4,0.008f,0.005f,
+                            cast,lod);
                 carOpaque.beam(boxPort+V3{0,sign*0.13f,-0.05f},
                     {boxPort.x,sign*pivotY(cfg),-0.23f},0.025f,0.025f,0.005f,intakeMetal);
+                addBolt(carOpaque,{boxPort.x,sign*pivotY(cfg),-0.23f},V3{0,0,1},
+                        0.008f,0.007f,steel,lod,machined);
+            }
+            // Fuel rails and individual injectors on the intake side of each
+            // active bank. Inline engines use one rail for the single logical
+            // bank, inline-six uses the configured two-bank split.
+            for(int bank=0;bank<2;++bank) {
+                int first=-1,last=-1;
+                for(int i=0;i<info.count;++i) {
+                    if(info.cylinderBank[i]!=bank) continue;
+                    if(first<0||info.station[i]<info.station[first]) first=i;
+                    if(last<0||info.station[i]>info.station[last]) last=i;
+                }
+                if(first<0) continue;
+                const float rot=static_cast<float>(inlineLayout?0.0:info.bankAngleCyl[first]);
+                const float sign=bank==0?-1.f:1.f;
+                const V3 axis{0,std::sin(rot),std::cos(rot)};
+                const V3 side{0,std::cos(rot),-std::sin(rot)};
+                const V3 outward=side*sign;
+                const float xStart=engineOrigin.x+static_cast<float>(info.station[first])-0.015f;
+                const float xEnd=engineOrigin.x+static_cast<float>(info.station[last])+0.015f;
+                const V3 baseStart{xStart,0,engineOrigin.z};
+                const V3 baseEnd{xEnd,0,engineOrigin.z};
+                const V3 railOffset=axis*(deck+0.055f)-outward*(bore*0.90f);
+                const V3 railA=baseStart+railOffset;
+                const V3 railB=baseEnd+railOffset;
+                carOpaque.beam(railA,railB,0.020f,0.020f,0.005f,steel);
+                for(std::size_t endIndex=0;endIndex<2;++endIndex) {
+                    const V3 end=endIndex==0?railA:railB;
+                    const V3 endAxis{endIndex==0?-1.0f:1.0f,0,0};
+                    addRing(carOpaque,end,V3{1,0,0},0.004f,0.012f,0.010f,
+                            lod.scaledSegments(12,6),palette("bronze"));
+                    addBolt(carOpaque,end,endAxis,0.0065f,0.006f,
+                            steel,lod,machined);
+                }
+                for(int i=0;i<info.count;++i) {
+                    if(info.cylinderBank[i]!=bank) continue;
+                    const V3 base{engineOrigin.x+static_cast<float>(info.station[i]),
+                                  0,engineOrigin.z};
+                    const V3 railPoint{base.x,railA.y,railA.z};
+                    const V3 headPoint=base+axis*(deck+0.040f)-outward*(bore*0.70f);
+                    const V3 injectorDir=unit(headPoint-railPoint);
+                    carOpaque.cylinder(railPoint-injectorDir*0.004f,headPoint,
+                                       0.0072f,0.0048f,lod.scaledSegments(10,6),steel);
+                    addRing(carOpaque,railPoint+injectorDir*0.004f,injectorDir,
+                            0.0048f,0.0092f,0.006f,lod.scaledSegments(10,6),
+                            palette("bronze"));
+                    carOpaque.box(railPoint+axis*0.010f,
+                                  {0.007f,0.006f,0.006f},dark);
+                }
             }
             // Intake and exhaust ports derive their direction from the local
             // head plane. On a boxer the exhaust exits downwards, on a V engine
@@ -492,7 +1035,10 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                                      intakeRadius,intakeMetal,intakeSides);
                 const V3 port=head+outward*(bore*0.68f);
                 carOpaque.cylinder(port-outward*0.009f,port+outward*0.012f,
-                                   headerRadius+0.010f,headerRadius+0.010f,24,exhaustMetal);
+                                   headerRadius+0.010f,headerRadius+0.010f,
+                                   lod.scaledSegments(24,12),exhaustMetal);
+                addRing(carOpaque,port-outward*0.011f,outward,headerRadius+0.0015f,
+                        headerRadius+0.020f,0.010f,lod.scaledSegments(16,8),exhaustMetal);
                 for(float dx:{-1.f,1.f}) {
                     const V3 bolt=port+V3{dx*(headerRadius+0.014f),0,0}-outward*0.005f;
                     addBolt(carOpaque,bolt,outward,0.007f,0.018f,machined,lod,machined);
@@ -586,20 +1132,37 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 carOpaque.smoothTube({collectorOut,p1,p2,p3},tailRadius,exhaustMetal,tailSides);
                 addWeldCollar(carOpaque,collectorOut-V3{0.010f,0,0},V3{1,0,0},tailRadius,
                               0.014f,exhaustMetal,lod,20);
+                addFlange(carOpaque,collectorOut-V3{0.034f,0,0},V3{-1,0,0},
+                          std::max(0.004f,tailRadius-0.002f),tailRadius+0.020f,0.012f,
+                          exhaustMetal,4,0.0055f,steel,machined,lod,
+                          lod.scaledSegments(18,10),false);
                 addPipeClamp(carOpaque,p2,unit(p3-p1),tailRadius,0.014f,steel,steel,
-                             lod,true,20);
+                             lod,true,lod.scaledSegments(20,10));
+                addPipeClamp(carOpaque,p1,unit(p2-p1),tailRadius,0.012f,steel,steel,
+                             lod,true,lod.scaledSegments(18,10));
                 rearTail[bank]=p2;
                 const V3 resonatorEnd=p2+unit(V3{-0.70f,-sign*0.55f,0.45f})*static_cast<float>(info.resonatorLength);
                 const float branchRadius=static_cast<float>(info.resonatorDiameter*0.5+0.0015);
                 carOpaque.cylinder(p2,resonatorEnd,branchRadius,branchRadius,14,exhaustHeat);
                 if(mufflerLength>0.001f) {
                     const float taper=std::min(0.018f,mufflerLength*0.2f);
+                    const int mufflerSides=lod.scaledSegments(32,14);
                     carOpaque.cylinder(p3+V3{taper,0,0},p3-V3{taper,0,0},
-                                       tailRadius,mufflerRadius,28,exhaustHeat);
+                                       tailRadius,mufflerRadius,
+                                       lod.scaledSegments(28,14),exhaustHeat);
                     carOpaque.cylinder(p3-V3{taper,0,0},{end+taper,sign*0.27f,-0.19f},
-                                       mufflerRadius,mufflerRadius,32,exhaustHeat);
+                                       mufflerRadius,mufflerRadius,mufflerSides,exhaustHeat);
                     carOpaque.cylinder({end+taper,sign*0.27f,-0.19f},{end,sign*0.27f,-0.19f},
-                                       mufflerRadius,mufflerRadius*0.65f,28,exhaustHeat);
+                                       mufflerRadius,mufflerRadius*0.65f,
+                                       lod.scaledSegments(28,14),exhaustHeat);
+                    addWeldCollar(carOpaque,{p3.x-taper-0.012f,sign*0.27f,-0.19f},
+                                  V3{1,0,0},mufflerRadius,0.012f,exhaustMetal,lod,32);
+                    addWeldCollar(carOpaque,{end+taper+0.012f,sign*0.27f,-0.19f},
+                                  V3{1,0,0},mufflerRadius,0.012f,exhaustMetal,lod,32);
+                    addFlange(carOpaque,{p3.x+0.020f,sign*0.27f,-0.19f},V3{-1,0,0},
+                              std::max(0.004f,tailRadius-0.002f),tailRadius+0.018f,
+                              0.010f,exhaustMetal,4,0.0055f,steel,machined,lod,
+                              lod.scaledSegments(18,10),false);
                     const float inset=std::min(0.04f,mufflerLength*0.25f);
                     for(float x:{start-inset,end+inset}) {
                         const float strap=std::min(0.008f,mufflerLength*0.1f);
@@ -616,9 +1179,13 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 for(float dy:{-tipRadius,tipRadius}) {
                     const V3 mouth{end-0.15f,sign*0.27f+dy,-0.19f};
                     const V3 stem{end,sign*0.27f+dy,-0.19f};
-                    carOpaque.cylinder(stem,mouth,tipRadius,tipRadius,24,chrome,false);
-                    carOpaque.cylinder(mouth,mouth-V3{0.005f,0,0},tipRadius,tipRadius-0.003f,24,chrome,false);
-                    carOpaque.cylinder(mouth-V3{0.005f,0,0},mouth+V3{0.07f,0,0},tipRadius-0.003f,tipRadius-0.004f,24,dark,false);
+                    const int tipSides=lod.scaledSegments(24,12);
+                    carOpaque.cylinder(stem,mouth,tipRadius,tipRadius,tipSides,chrome,false);
+                    carOpaque.cylinder(mouth,mouth-V3{0.005f,0,0},tipRadius,tipRadius-0.003f,tipSides,chrome,false);
+                    carOpaque.cylinder(mouth-V3{0.005f,0,0},mouth+V3{0.07f,0,0},tipRadius-0.003f,tipRadius-0.004f,tipSides,dark,false);
+                    addPipeClamp(carOpaque,{end-0.045f,sign*0.27f+dy,-0.19f},V3{-1,0,0},
+                                 tipRadius,0.012f,steel,steel,lod,true,
+                                 lod.scaledSegments(16,10));
                 }
             }
             if(!std::isfinite(metrics.headerClearance)) metrics.headerClearance=0;
@@ -932,15 +1499,92 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
                     }
                 }
             }
+            const EngineVisualLayout L=engineVisualLayout(cfg,info);
+            const float engineAngleF=static_cast<float>(engineAngle);
+            // Simple accessory kinematics: crank, water-pump and alternator
+            // pulleys spin with the crank at their radius ratios; the throttle
+            // plate follows engine.throttle. No physics state is modified.
+            {
+                const Color markerSteel=palette("steel");
+                const Color markerMachined=palette("aluminium");
+                const auto rotatingPulley=[&](V3 center,float radius,float ratio,
+                                              float faceOffset,int boltCount,
+                                              float boltRadius) {
+                    const float angle=engineAngleF*ratio;
+                    const V3 radial{0.0f,std::cos(angle),std::sin(angle)};
+                    const V3 tangent{0.0f,-std::sin(angle),std::cos(angle)};
+                    const float faceX=center.x+faceOffset;
+                    const V3 markerCenter{faceX-0.004f,
+                        center.y+radial.y*radius*0.58f,
+                        center.z+radial.z*radius*0.58f};
+                    const M4 rot=orientedBasis(radial,tangent,V3{1,0,0});
+                    carOpaque.box(markerCenter,
+                                  {radius*0.20f,radius*0.07f,0.0035f},dark,rot);
+                    addBolt(carOpaque,{faceX,center.y,center.z},V3{-1,0,0},
+                            std::min(0.012f,radius*0.28f),0.008f,
+                            markerSteel,lod,markerMachined);
+                    const int bolts=std::max(2,lod.scaledCount(boltCount,2));
+                    for(int b=0;b<bolts;++b) {
+                        const float a=angle+6.283185307f*static_cast<float>(b)/
+                            static_cast<float>(bolts);
+                        const V3 p{faceX,center.y+std::cos(a)*radius*0.62f,
+                                   center.z+std::sin(a)*radius*0.62f};
+                        addBolt(carOpaque,p,V3{-1,0,0},boltRadius,boltRadius*1.1f,
+                                markerMachined,lod,markerSteel);
+                    }
+                };
+                rotatingPulley(L.crankPulley,L.crankPulleyRadius,1.0f,-0.017f,3,0.0055f);
+                rotatingPulley(L.alternatorPulley,L.alternatorPulleyRadius,
+                               L.crankPulleyRadius/L.alternatorPulleyRadius,
+                               -0.014f,2,0.0045f);
+                rotatingPulley(L.waterPumpPulley,L.waterPumpPulleyRadius,
+                               L.crankPulleyRadius/L.waterPumpPulleyRadius,
+                               -0.014f,3,0.0050f);
+                const float plateAngle=0.16f+1.15f*
+                    std::clamp(static_cast<float>(engine.throttle),0.0f,1.0f);
+                for(int branch=0;branch<info.intakeBranches;++branch) {
+                    const float sign=info.intakeBranches==1?1.f:
+                        (branch==0?-1.f:1.f);
+                    const V3 throttle{L.origin.x+L.lengthX*0.5f,
+                        info.intakeBranches==1?0.f:sign*0.055f,L.plenumZ};
+                    const V3 mid=throttle+V3{0.0275f,0,0};
+                    carOpaque.box(mid,{0.0035f,L.throatRadius*0.82f,
+                                       L.throatRadius*0.82f},bronze,
+                                  M4::rotY(plateAngle));
+                    carOpaque.cylinder(mid-V3{0,L.throatRadius*0.94f,0},
+                                       mid+V3{0,L.throatRadius*0.94f,0},
+                                       0.004f,0.004f,lod.scaledSegments(10,6),steel);
+                }
+            }
             // Flywheel and clutch at the rear crank flange. Transmission internals remain inside the casting.
             const V3 rearDiff=axleDifferential(1, cfg), frontDiff=axleDifferential(0, cfg);
             const V3 fly{crankX0-0.02f,0,engineOrigin.z};
-            carOpaque.cylinder(fly-V3{0.022f,0,0},fly+V3{0.018f,0,0},0.108f,0.108f,24,steel);
-            carOpaque.cylinder(fly-V3{0.026f,0,0},fly-V3{0.021f,0,0},0.078f,0.078f,20,bronze);
-            addBoltCircle(carOpaque,fly+V3{0.018f,0,0},V3{1,0,0},0.086f,8,0.006f,0.007f,
-                          steel,alloy,lod);
+            carOpaque.cylinder(fly-V3{0.022f,0,0},fly+V3{0.018f,0,0},0.108f,0.108f,
+                               lod.scaledSegments(24,12),steel);
+            carOpaque.cylinder(fly-V3{0.026f,0,0},fly-V3{0.021f,0,0},0.078f,0.078f,
+                               lod.scaledSegments(20,10),bronze);
             addRing(carOpaque,fly+V3{0.020f,0,0},V3{1,0,0},0.094f,0.111f,0.008f,
                     lod.scaledSegments(24,12),steel);
+            {
+                const M4 savedModel=carOpaque.model;
+                carOpaque.setModel(savedModel*M4::translation(fly)*
+                                   M4::rotX(engineAngleF)*M4::translation(fly*-1.0f));
+                addBoltCircle(carOpaque,fly+V3{0.018f,0,0},V3{1,0,0},0.086f,8,
+                              0.006f,0.007f,steel,alloy,lod);
+                addBoltCircle(carOpaque,fly-V3{0.026f,0,0},V3{-1,0,0},0.062f,6,
+                              0.0055f,0.006f,steel,bronze,lod);
+                const int ringTeeth=std::max(6,lod.scaledCount(20,6));
+                for(int t=0;t<ringTeeth;++t) {
+                    const float a=6.283185307f*static_cast<float>(t)/
+                        static_cast<float>(ringTeeth);
+                    const V3 radial{0.0f,std::cos(a),std::sin(a)};
+                    const V3 tangent{0.0f,-std::sin(a),std::cos(a)};
+                    const V3 tooth=fly+radial*0.112f;
+                    carOpaque.box(tooth,{0.008f,0.006f,0.007f},
+                                  palette("cast_iron"),orientedBasis(radial,tangent,V3{1,0,0}));
+                }
+                carOpaque.setModel(savedModel);
+            }
             carOpaque.box(fly,{0.030f,0.082f,0.008f},dark,crankRot);
             const float angle=static_cast<float>((visualWheelAngle[0]+visualWheelAngle[1])*0.5*info.finalDrive);
             const V3 mark{0,0.0255f*std::cos(angle),0.0255f*std::sin(angle)};
@@ -971,8 +1615,8 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
                 const V3 radial=unit(cross(axis,V3{0,0,1}));
                 const V3 crossRadial=cross(axis,radial);
                 const float theta=static_cast<float>(visualWheelAngle[index]);
-                const V3 mark=(radial*std::cos(theta)+crossRadial*std::sin(theta))*0.023f;
-                carOpaque.cylinder(inner+axis*0.10f+mark,hub-axis*0.10f+mark,0.0025f,0.0025f,5,bronze,false);
+                const V3 axleMark=(radial*std::cos(theta)+crossRadial*std::sin(theta))*0.023f;
+                carOpaque.cylinder(inner+axis*0.10f+axleMark,hub-axis*0.10f+axleMark,0.0025f,0.0025f,5,bronze,false);
             }
         }
         // --- Moving suspension arms, springs, dampers and steering links ---

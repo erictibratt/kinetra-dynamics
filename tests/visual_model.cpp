@@ -96,9 +96,21 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
                           const VisualEngineInfo& info, DriveLayout layout,
                           const std::vector<std::string>& materialIds,
                           const std::string& label) {
-    static const std::array<std::string_view, 35> required{{
+    static const std::array<std::string_view, 66> required{{
         "frame_main", "frame_front_cradle", "frame_rear_cradle",
         "engine_block", "engine_crank", "engine_flywheel",
+        "engine_crankcase", "engine_oil_pan", "engine_oil_drain_plug",
+        "engine_dipstick", "engine_main_cap_0", "engine_head_0",
+        "engine_valve_cover_0", "engine_fuel_rail_0", "engine_fuel_injector_0",
+        "engine_intake_plenum_0", "engine_throttle_body_0",
+        "engine_throttle_plate_0", "engine_airbox_0",
+        "engine_alternator", "engine_pulley_alternator", "engine_starter",
+        "engine_water_pump", "engine_pulley_water_pump", "engine_pulley_crank",
+        "engine_drive_belt", "engine_accessory_bracket", "engine_flywheel_ring",
+        "engine_mount_left", "engine_mount_right",
+        "transaxle_mount_left", "transaxle_mount_right",
+        "bellhousing_bolt_circle", "exhaust_flange_0", "exhaust_clamp_0",
+        "exhaust_muffler_clamp_0", "exhaust_tail_clamp_0",
         "wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr",
         "tire_fl", "tire_fr", "tire_rl", "tire_rr",
         "rotor_fl", "rotor_fr", "rotor_rl", "rotor_rr",
@@ -135,12 +147,65 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
             label + ": rod descriptor count does not equal cylinder count");
     require(countPrefix(parts, "engine_cam_") == 2 * count,
             label + ": cam descriptor count does not equal two per cylinder");
-    require(countPrefix(parts, "engine_valve_") == 2 * count,
-            label + ": valve descriptor count does not equal two per cylinder");
+    require(countPrefix(parts, "engine_valve_") == 3 * count &&
+            countPrefix(parts, "engine_valve_cover_") == count,
+            label + ": valve/valve-cover descriptor counts do not scale with cylinders");
+    require(countPrefix(parts, "engine_head_") == count,
+            label + ": head descriptor count does not equal cylinder count");
+    require(countPrefix(parts, "engine_valve_cover_") == count,
+            label + ": valve cover descriptor count does not equal cylinder count");
+    require(countPrefix(parts, "engine_main_cap_") == count + 1,
+            label + ": main cap descriptor count does not equal cylinders plus one");
+    require(countPrefix(parts, "engine_fuel_injector_") == count,
+            label + ": injector descriptor count does not equal cylinder count");
+    require(countPrefix(parts, "exhaust_flange_") == count,
+            label + ": exhaust flange descriptor count does not equal cylinder count");
     require(countPrefix(parts, "intake_runner_") == count,
             label + ": intake runner descriptor count does not equal cylinder count");
     require(countPrefix(parts, "exhaust_header_") == count,
             label + ": exhaust header descriptor count does not equal cylinder count");
+
+    std::array<bool, 2> activeBanks{false, false};
+    for (int i = 0; i < info.count && i < 16; ++i)
+        activeBanks[static_cast<std::size_t>(std::clamp(info.cylinderBank[i], 0, 1))] = true;
+    const std::size_t activeBankCount =
+        (activeBanks[0] ? 1u : 0u) + (activeBanks[1] ? 1u : 0u);
+    require(countPrefix(parts, "engine_fuel_rail_") == activeBankCount,
+            label + ": fuel rail descriptor count does not match active banks");
+    require(countPrefix(parts, "engine_intake_plenum_") ==
+                static_cast<std::size_t>(info.intakePlenums),
+            label + ": intake plenum descriptor count does not match configuration");
+    require(countPrefix(parts, "engine_throttle_body_") ==
+                static_cast<std::size_t>(info.intakeBranches),
+            label + ": throttle body descriptor count does not match intake branches");
+    require(countPrefix(parts, "engine_throttle_plate_") ==
+                static_cast<std::size_t>(info.intakeBranches),
+            label + ": throttle plate descriptor count does not match intake branches");
+    require(countPrefix(parts, "engine_airbox_") ==
+                static_cast<std::size_t>(info.intakeBranches),
+            label + ": airbox descriptor count does not match intake branches");
+    require(countPrefix(parts, "exhaust_clamp_") == activeBankCount,
+            label + ": exhaust clamp descriptor count does not match active banks");
+    require(countPrefix(parts, "exhaust_muffler_clamp_") == activeBankCount,
+            label + ": muffler clamp descriptor count does not match active banks");
+    require(countPrefix(parts, "exhaust_tail_clamp_") == activeBankCount,
+            label + ": tail clamp descriptor count does not match active banks");
+
+    const auto requireAnimatedRotation = [&](std::string_view id) {
+        const auto it = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == id; });
+        require(it != parts.end(), label + ": missing animated part " + std::string(id));
+        require(it->animated, label + ": part must be animated: " + std::string(id));
+        const float axisSq = it->axis[0] * it->axis[0] + it->axis[1] * it->axis[1] +
+                             it->axis[2] * it->axis[2];
+        require(std::isfinite(axisSq) && axisSq > 0.25f,
+                label + ": animated part has invalid axis: " + std::string(id));
+    };
+    requireAnimatedRotation("engine_pulley_crank");
+    requireAnimatedRotation("engine_pulley_alternator");
+    requireAnimatedRotation("engine_pulley_water_pump");
+    requireAnimatedRotation("engine_throttle_plate_0");
+    requireAnimatedRotation("engine_flywheel_ring");
 
     const bool hasPropshaft = hasPart(parts, "propshaft");
     require(layout == DriveLayout::rearWheelDrive ? !hasPropshaft : hasPropshaft,
@@ -166,7 +231,8 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
 
 VehicleVisualMetrics checkDynamicBuild(const VehicleConfig& vehicleConfig,
                                        const VisualEngineInfo& info,
-                                       const std::string& label) {
+                                       const std::string& label,
+                                       std::array<std::size_t, 3>* dynamicCounts = nullptr) {
     VehicleState vehicle;
     vehicle.orientation = Quat::identity();
     for (double& height : vehicle.wheelHeight) height = vehicleConfig.tire.radius;
@@ -179,13 +245,19 @@ VehicleVisualMetrics checkDynamicBuild(const VehicleConfig& vehicleConfig,
 
     std::array<double, 4> angles{0.1, 0.2, 0.3, 0.4};
     visual::Builder opaqueA, transparentA, opaqueB, transparentB;
-    VehicleVisualMetrics metricsA{}, metricsB{};
+    visual::Builder opaqueA2, transparentA2;
+    VehicleVisualMetrics metricsA{}, metricsB{}, metricsA2{};
 
     buildVehicleVisualDynamic(vehicleConfig, vehicle, engine, surface, info, angles,
                               opaqueA, transparentA, metricsA);
+    buildVehicleVisualDynamic(vehicleConfig, vehicle, engine, surface, info, angles,
+                              opaqueA2, transparentA2, metricsA2);
     checkBuilderVertices(opaqueA, label + " dynamic opaque");
     checkBuilderVertices(transparentA, label + " dynamic transparent");
     require(!opaqueA.vertices.empty(), label + ": dynamic opaque mesh is empty");
+    requireIdenticalBuilder(opaqueA, opaqueA2, label + " dynamic opaque deterministic");
+    requireIdenticalBuilder(transparentA, transparentA2,
+                            label + " dynamic transparent deterministic");
 
     require(std::isfinite(metricsA.wheelCenterError) && metricsA.wheelCenterError < 1e-5,
             label + ": wheel center error out of tolerance");
@@ -198,6 +270,32 @@ VehicleVisualMetrics checkDynamicBuild(const VehicleConfig& vehicleConfig,
         require(finiteM4(metricsA.wheelTransforms[i]), label + ": nonfinite wheel transform");
         require(finiteV3(metricsA.contactNormal[i]), label + ": nonfinite contact normal");
         require(std::isfinite(metricsA.contactOffset[i]), label + ": nonfinite contact offset");
+    }
+
+    if (dynamicCounts) {
+        (*dynamicCounts)[0] = opaqueA.vertices.size() + transparentA.vertices.size();
+        std::size_t previous = (*dynamicCounts)[0];
+        const std::array<visual::VehicleVisualLod, 2> lowerLods{{
+            visual::VehicleVisualLod::reduced,
+            visual::VehicleVisualLod::minimal,
+        }};
+        for (std::size_t lodIndex = 0; lodIndex < lowerLods.size(); ++lodIndex) {
+            visual::Builder opaqueLod, transparentLod;
+            VehicleVisualMetrics metricsLod{};
+            buildVehicleVisualDynamic(vehicleConfig, vehicle, engine, surface, info, angles,
+                                      opaqueLod, transparentLod, metricsLod, lowerLods[lodIndex]);
+            checkBuilderVertices(opaqueLod, label + " dynamic opaque lod");
+            checkBuilderVertices(transparentLod, label + " dynamic transparent lod");
+            require(!opaqueLod.vertices.empty(), label + ": dynamic opaque LOD mesh is empty");
+            const std::size_t count = opaqueLod.vertices.size() + transparentLod.vertices.size();
+            require(count <= previous,
+                    label + ": dynamic vertex count increases at lower LOD");
+            require(std::isfinite(metricsLod.wheelCenterError) &&
+                    metricsLod.wheelCenterError < 1e-5,
+                    label + ": dynamic LOD wheel center error out of tolerance");
+            (*dynamicCounts)[lodIndex + 1] = count;
+            previous = count;
+        }
     }
 
     angles = {0.5, 0.6, 0.7, 0.8};
@@ -213,6 +311,32 @@ VehicleVisualMetrics checkDynamicBuild(const VehicleConfig& vehicleConfig,
     }
     require(maxWheelTransformDelta > 1e-4,
             label + ": wheel transforms did not change with visualWheelAngle");
+
+    // Throttle and rotating pulley/flywheel hardware must respond to engine state
+    // without altering the wheel-pose transforms.
+    EngineState throttleState{};
+    throttleState.throttle = 0.9;
+    visual::Builder opaqueThrottle, transparentThrottle;
+    VehicleVisualMetrics metricsThrottle{};
+    buildVehicleVisualDynamic(vehicleConfig, vehicle, throttleState, surface, info, angles,
+                              opaqueThrottle, transparentThrottle, metricsThrottle);
+    require(opaqueThrottle.vertices.size() == opaqueB.vertices.size(),
+            label + ": throttle animation changed dynamic vertex count");
+    require(std::memcmp(opaqueThrottle.vertices.data(), opaqueB.vertices.data(),
+                        opaqueThrottle.vertices.size() * sizeof(visual::Vtx)) != 0,
+            label + ": throttle animation did not change dynamic geometry");
+
+    EngineState rotatingState{};
+    rotatingState.angle = 0.75;
+    visual::Builder opaqueRotating, transparentRotating;
+    VehicleVisualMetrics metricsRotating{};
+    buildVehicleVisualDynamic(vehicleConfig, vehicle, rotatingState, surface, info, angles,
+                              opaqueRotating, transparentRotating, metricsRotating);
+    require(opaqueRotating.vertices.size() == opaqueB.vertices.size(),
+            label + ": engine angle animation changed dynamic vertex count");
+    require(std::memcmp(opaqueRotating.vertices.data(), opaqueB.vertices.data(),
+                        opaqueRotating.vertices.size() * sizeof(visual::Vtx)) != 0,
+            label + ": engine angle animation did not change dynamic geometry");
     return metricsA;
 }
 
@@ -348,7 +472,9 @@ int main(int argc, char** argv) {
             DriveLayout::frontWheelDrive,
         }};
 
-        for (const auto& preset : presets) {
+        std::array<std::size_t, 5> awdPartCounts{}, awdStaticCounts{};
+        for (std::size_t presetIndex = 0; presetIndex < presets.size(); ++presetIndex) {
+            const auto& preset = presets[presetIndex];
             const EngineConfig engineConfig = loadConfig(configsDir / (std::string(preset.name) + ".json"));
             const std::size_t expectedCylinders = geometry(engineConfig).size();
             for (DriveLayout layout : layouts) {
@@ -468,7 +594,13 @@ int main(int argc, char** argv) {
                 require(wheelCounts[0] > wheelCounts[1] && wheelCounts[1] > wheelCounts[2],
                         label + ": wheel LOD vertex counts do not strictly reduce");
 
-                const VehicleVisualMetrics dynamic = checkDynamicBuild(layoutPreset.vehicle, info, label);
+                std::array<std::size_t, 3> dynamicCounts{};
+                const VehicleVisualMetrics dynamic = checkDynamicBuild(
+                    layoutPreset.vehicle, info, label, &dynamicCounts);
+                if (layout == DriveLayout::allWheelDrive) {
+                    awdPartCounts[presetIndex] = parts.size();
+                    awdStaticCounts[presetIndex] = staticCounts[0];
+                }
 
                 std::cout << "[PASS] " << std::setw(17) << std::left << label << std::right
                           << " parts=" << parts.size()
@@ -480,6 +612,8 @@ int main(int argc, char** argv) {
                           << " caliper=" << meshesA.caliper.vertices.size()
                           << " lod_static=" << staticCounts[0] << "/" << staticCounts[1]
                           << "/" << staticCounts[2]
+                          << " lod_dynamic=" << dynamicCounts[0] << "/" << dynamicCounts[1]
+                          << "/" << dynamicCounts[2]
                           << " primaries=" << staticA.visualPrimaryCount
                           << " collectors=" << staticA.visualCollectorCount
                           << std::setprecision(6) << std::fixed
@@ -492,6 +626,19 @@ int main(int argc, char** argv) {
                           << '\n';
             }
         }
+        // New engine-bay details must scale with cylinder count and engine type
+        // (presets: v8, v8-single-intake, boxer6, inline4, inline6).
+        require(awdPartCounts[0] > awdPartCounts[2] &&
+                awdPartCounts[2] > awdPartCounts[3] &&
+                awdPartCounts[4] > awdPartCounts[3],
+                "part descriptor count does not scale with cylinder count");
+        require(awdPartCounts[0] > awdPartCounts[1],
+                "dual-branch V8 descriptor count does not exceed single-intake V8");
+        require(awdStaticCounts[0] > awdStaticCounts[1] &&
+                awdStaticCounts[0] > awdStaticCounts[4] &&
+                awdStaticCounts[2] > awdStaticCounts[3] &&
+                awdStaticCounts[4] > awdStaticCounts[3],
+                "static engine-bay geometry does not scale with cylinders/branches");
         std::cout << "Visual model validation passed\n";
         return 0;
     } catch (const std::exception& error) {

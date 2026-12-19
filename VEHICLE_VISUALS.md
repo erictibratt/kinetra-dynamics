@@ -397,3 +397,131 @@ washers and hose clamps and lower tube/rib/rotor segment counts; full quality
 (high/ultra) keeps all detail. Header clearance/bend/primary/collector checks
 remain per-engine-group visual regressions, not OEM manufacturing or full
 vehicle collision certificates.
+
+## Engine bay and engine visual overhaul (Phase 2, 2026-12-19)
+
+Phase 2 enriches the exposed engine bay for all five presets (`v8`,
+`v8-single-intake`, `boxer6`, `inline4`, `inline6`) while keeping the existing
+animated internals, cutaway character and exact header primaries/collectors.
+All geometry remains deterministic, code-generated, SI/chassis-local and
+renderer-independent in `src/vehicle_visual_model.cpp` using the Phase 1
+material palette and LOD helpers. No physics, tire, track, engine/ECU or audio
+code changed and no external assets/textures were added.
+
+### Geometry additions and consistency rules
+
+- **Lower crankcase/oil pan:** cast side skirts with cast ribs, transverse
+  main-bearing webs/caps with side fasteners on `info.count + 1` stations, a
+  shallow dry-sump-shaped pan with lower bulge, flange rails, fastener rows,
+  bottom/side ribs, bronze drain plug and dipstick tube; all kept below the
+  crank centreline so the moving crank/pistons/rods remain visible.
+- **Sectional heads/valve covers:** per-cylinder gasket plate, thin deck
+  flange, two side casting walls, end ribs, outer cast ribs and machined
+  valve-cover perimeter rails with bolts; the central valve/cam cutaway stays
+  open. Bank frames use `bankAngleCyl`, `cylinderBank` and `station` so V,
+  boxer and inline layouts keep consistent scale/style.
+- **Intake:** plenum(s) with perimeter end frames, corner bolts, top/side cast
+  ribs; individual runners with existing head clamps; throttle body/neck with
+  flange rings, bolts, actuator housing and animated butterfly plate; hose
+  with two pipe clamps; airbox with cast lid, corner bolts and ribs; fuel rail
+  per active bank with end fittings and one injector per cylinder.
+- **Exhaust attachment detail:** per-cylinder port flange ring around the
+  existing bolt pair and weld collar; collector tail flange with bolts; extra
+  tail pipe clamp; muffler inlet flange, weld collars and existing straps;
+  tailpipe tip clamps. Header primary centreline routes, collector geometry
+  and header metrics were not changed.
+- **Accessories/mounts/flywheel:** harmonic damper ring and trigger wheel on
+  the grooved crank pulley; water-pump body/neck/flange and grooved pulley;
+  alternator housing/ribs/terminal/grooved pulley; accessory bracket; rear
+  starter motor/solenoid/bracket; serpentine belt meshed as a convex-hull
+  ribbon around crank/water-pump/alternator pulleys; reinforced engine and
+  transaxle mounts with isolator rings and bolts. Dynamic geometry adds
+  rotating crank/alternator/water-pump pulley timing marks and bolt circles
+  (crank, crank-radius/accessory-radius ratios), throttle plate angle from
+  `engine.throttle`, and a rotated flywheel ring gear, pressure-plate bolt
+  circle and clutch fasteners. `VisualEngineLayout` shares all anchor
+  coordinates between static, dynamic and descriptor code.
+- **Descriptors:** new stable part IDs include `engine_crankcase`,
+  `engine_oil_pan`, `engine_oil_drain_plug`, `engine_dipstick`,
+  `engine_main_cap_<k>` (0..count), `engine_head_<i>`,
+  `engine_valve_cover_<i>`, `engine_fuel_rail_<bank>`,
+  `engine_fuel_injector_<i>`, `engine_intake_plenum_<p>`,
+  `engine_throttle_body_<b>`, `engine_throttle_plate_<b>` (animated),
+  `engine_airbox_<b>`, `engine_alternator`, `engine_pulley_alternator`
+  (animated), `engine_water_pump`, `engine_pulley_water_pump` (animated),
+  `engine_pulley_crank` (animated), `engine_drive_belt`, `engine_starter`,
+  `engine_accessory_bracket`, `engine_flywheel_ring` (animated),
+  `bellhousing_bolt_circle`, `engine_mount_left/right`,
+  `transaxle_mount_left/right`, `exhaust_flange_<i>`,
+  `exhaust_clamp_<b>`, `exhaust_muffler_clamp_<b>` and
+  `exhaust_tail_clamp_<b>`. All IDs are unique, parents resolve, materials
+  are palette IDs, pivots/axes are finite and existing IDs/parents remain
+  valid.
+- **LOD:** bolts/washers/clamps, ribs, round-part segments, belt/pulley
+  profiles and flywheel ring teeth scale through `VehicleVisualLod`; small
+  fasteners/washers/clamps are omitted at minimal.
+
+### Validation and measurements
+
+- **CTest `visual_model`** (`tests/visual_model.cpp`) now also checks all new
+  required IDs, cylinder/bank/branch-dependent descriptor counts, animated
+  axes for pulleys/throttle/flywheel, deterministic dynamic builds, dynamic
+  LOD non-increasing vertex counts, throttle/engine-angle animation response,
+  and preset scaling (V8 vs single-intake V8/boxer6/inline4/inline6).
+- **CPU build/tests:**
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 198.69 s, `vehicle_physics` 1.45 s,
+  `visual_model` 4.39 s, `engine_operations` 6.94 s; total 211.49 s).
+- **Zero-load parity:** `build/release/kinetra_cli.exe --config configs/v8.json
+  --scenario start --seconds 2.4 --threads 4 --trace captures/phase2-zero-load.csv`
+  produced `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Five-preset engine captures** (3 s, 10 threads, autopilot, engine camera,
+  `--hide-dyno --hide-gauges`) in ignored `captures/phase2-engine/` all pass
+  `python scripts/validate_vehicle_geometry.py captures/phase2-engine` with
+  exact Phase 0/1 header metrics: V8 & V8 single `8/2` `9.00 mm`/`53.35 mm`;
+  boxer6 `6/2` `4.35`/`55.21`; inline4 `4/1` `11.53`/`46.34`; inline6 `6/2`
+  `11.43`/`46.08`. FPS `60.34-60.37`, physics `0.9998-1.000x`, zero audio
+  starvation, empty errors. Full-LOD static vertices
+  V8/V8-single/boxer6/inline4/inline6: `382164/375084/322260/244524/314676`;
+  wheel `14676`, tire `23184`, caliper `1920`; parts
+  `197/194/171/135/171`; materials `14`.
+- **LOD budgets (AWD full/reduced/minimal):** static
+  V8 `382164/216144/151152`; V8 single `375084/212868/149340`; boxer6
+  `322260/181980/127704`; inline4 `244524/136584/95880`; inline6
+  `314676/177396/124320`. Wheel `14676/10392/7632`, caliper
+  `1920/1152/768`, tire unchanged `23184`. Dynamic V8 AWD
+  `57900/41532/36420`.
+- **V8 views:** 4 s orbit/chase captures in ignored
+  `captures/phase2-engine-views/` logged `60.26/60.23 FPS`, physics
+  `0.99941/0.99984x`, zero audio starvation, empty errors,
+  `visual_lod=full`.
+
+### Reproduce
+
+    ./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release
+    build/release/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase2-zero-load.csv
+    Get-FileHash captures/phase2-zero-load.csv -Algorithm SHA256
+    $dir = (New-Item -ItemType Directory -Force captures/phase2-engine).FullName
+    $exe = (Resolve-Path 'build/release/kinetra_drive.exe').Path
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $dir "$preset.bmp"),(Join-Path $dir "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $preset" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase2-engine
+
+### Caveats
+
+Accessory housings sit ahead of the front pulley plane so they do not cover
+the exposed valvetrain; the belt is a convex-hull ribbon approximation of
+the pulley layout and accessory rotation uses simple radius ratios, not a
+separate belt-slip model. Geometry placement remains schematic reduced-order
+visual packaging with no global collision/interference solver; the very small
+boxer6 primary gap (`4.35 mm`) and wheel-clearance details require visual
+review after any custom preset change. The first parallel zero-load + V8
+capture run experienced host CPU contention (physics `0.91x`, 27 starved
+audio blocks); the isolated V8 rerun above passed at `60.36 FPS`, `1.000x`
+and zero starvation.
