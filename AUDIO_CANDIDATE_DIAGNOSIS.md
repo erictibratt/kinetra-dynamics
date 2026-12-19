@@ -142,3 +142,13 @@ Feature-isolation summary (all variants from `captures/audio-ab-isolation-final/
 - Inline-4 path-resolved source centering changes stereo/phase vs legacy (ghost-bank removal is physically motivated) and has larger measured octave deltas than V8/boxer6; listen to its pair before adopting. Boxer6/V8/inline4 listening and future occupied-cabin/binaural/road-noise work remain out of scope per phase 1.
 - The conservative preset leaves 48/96 alias behavior at legacy level; `--rate-hardening` (and state noise for full candidate) improve it but slightly alter 48 kHz top-octave filtering (18 kHz hardened output lowpass), so it is opt-in.
 - External reference recordings remain unsynchronized and uncalibrated; no absolute SPL claim is made. Human listening of the conservative pair is still required before any default switch.
+
+## Coordinator integration verification (2026-12-19)
+
+- Merged Agent 14 (`cb4cbce`) into `master`; legacy remains the byte-identical default audio path.
+- CPU `scripts/build.ps1 -Test`: **2/2 passed** (`validation` 159.66 s, `engine_operations` 6.94 s).
+- CUDA `scripts/build.ps1 -Cuda -Test -Install`: **4/4 passed** (`validation` 160.28 s, `engine_operations` 6.85 s, `cuda_parity` 0.25 s, `cuda_engine_conservation` 10.95 s); installed combined `out/` release binaries.
+- V8 zero-load `start` trace (2.4 s, 4 threads): `3,963,205` bytes, SHA-256 `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F` ? unchanged.
+- Four-camera desktop smoke (`out/kinetra_drive.exe`, 5 s, 10 threads): chase/front/orbit/engine all `exit=0 ok=True`, `59.99-60.01 FPS`, physics `0.99976-1.00000x`, `0` underrun blocks, no error.
+- Installed CLI conservative candidate sanity (`--engine v8 --scenario warm-idle --seconds 1 --threads 4 --audio --audio-candidate --audio-diagnostics --wav-f32 --wav`): `48000` frames, 0 clipped, `mastering=legacy gate_mode=state propagation=path noise=legacy source=runner exhaust_ir=procedural rate_hardening=0`, float WAV `format_tag=3`, 2 channels, 48 kHz, 32-bit.
+- Corrected stereo listening pairs copied to ignored `captures/audio-safe/` and published at `https://raw.githack.com/erictibratt/kinetra-dynamics/audio-ab-preview/preview/audio-safe/index.html` (separate preview branch, not merged into `master`). Legacy remains default until the user listens to this repaired conservative candidate.

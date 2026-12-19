@@ -95,6 +95,14 @@
       "branch": "agent13/audio-realism-phase1",
       "worktree": "audio-realism",
       "status": "done"
+    },
+    {
+      "id": 14,
+      "name": "Audio candidate isolation and repair",
+      "task": "Diagnose rejected audio candidate, fix A/B export/gate/coupling defects, preserve legacy default and build legacy-anchored conservative candidate with stereo float A/B isolation matrix",
+      "branch": "agent14/audio-candidate-isolation",
+      "worktree": "audio-candidate",
+      "status": "done"
     }
   ]
 }
