@@ -367,6 +367,10 @@ AudioOptions audioCandidateOptions() {
     return options;
 }
 
+AudioOptions audioDefaultOptions() {
+    return audioCandidateOptions();
+}
+
 AudioOptions audioCandidateFullOptions() {
     AudioOptions options;
     options.mastering = MasteringMode::fixedGain;

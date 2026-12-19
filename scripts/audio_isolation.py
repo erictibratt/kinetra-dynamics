@@ -28,19 +28,19 @@ from audio_analysis import db, engine_orders, fft, rms
 from audio_regression import (MATRIX, OCTAVE_CENTERS, stereo_metrics, transient_metrics)
 
 DEFAULT_VARIANTS = {
-    "legacy": [],
-    "mastering-fixed": ["--mastering", "fixed"],
-    "gate-state": ["--gate", "state"],
-    "propagation-path": ["--propagation", "path"],
-    "noise-state": ["--noise", "state"],
-    "noise-state-nomix": ["--noise", "state", "--load-mix", "off"],
-    "source-outlet-procedural": ["--source", "outlet-radiation"],
-    "dry-ir": ["--exhaust-ir", "dry"],
-    "source-outlet-dry": ["--source", "outlet-radiation", "--exhaust-ir", "dry"],
-    "directivity": ["--directivity"],
-    "notches-none": ["--notches", "none"],
-    "rate-hardening": ["--rate-hardening"],
-    "combo-gate-path": ["--gate", "state", "--propagation", "path"],
+    "legacy": ["--audio-legacy"],
+    "mastering-fixed": ["--audio-legacy", "--mastering", "fixed"],
+    "gate-state": ["--audio-legacy", "--gate", "state"],
+    "propagation-path": ["--audio-legacy", "--propagation", "path"],
+    "noise-state": ["--audio-legacy", "--noise", "state"],
+    "noise-state-nomix": ["--audio-legacy", "--noise", "state", "--load-mix", "off"],
+    "source-outlet-procedural": ["--audio-legacy", "--source", "outlet-radiation"],
+    "dry-ir": ["--audio-legacy", "--exhaust-ir", "dry"],
+    "source-outlet-dry": ["--audio-legacy", "--source", "outlet-radiation", "--exhaust-ir", "dry"],
+    "directivity": ["--audio-legacy", "--directivity"],
+    "notches-none": ["--audio-legacy", "--notches", "none"],
+    "rate-hardening": ["--audio-legacy", "--rate-hardening"],
+    "combo-gate-path": ["--audio-legacy", "--gate", "state", "--propagation", "path"],
     "candidate-safe": ["--audio-candidate"],
     "candidate-full": ["--audio-candidate-full"],
 }
@@ -260,7 +260,7 @@ def main():
     else:
         variants = dict(DEFAULT_VARIANTS)
     if "legacy" not in variants:
-        variants = {"legacy": [], **variants}
+        variants = {"legacy": ["--audio-legacy"], **variants}
     names = list(variants)
     if "legacy" in names and names[0] != "legacy":
         names.remove("legacy")

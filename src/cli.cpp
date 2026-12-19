@@ -316,16 +316,12 @@ int run(int argc, char** argv) {
     bool trackExplicit = false;
     DriveLayout driveLayoutChoice = DriveLayout::allWheelDrive;
     bool driveLayoutExplicit = false;
-    AudioOptions audioOptions;
+    AudioOptions audioOptions = audioDefaultOptions();
     for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--audio-candidate") {
-            audioOptions = audioCandidateOptions();
-            break;
-        }
-        if (std::string_view(argv[i]) == "--audio-candidate-full") {
-            audioOptions = audioCandidateFullOptions();
-            break;
-        }
+        const std::string_view flag = argv[i];
+        if (flag == "--audio-legacy") audioOptions = AudioOptions{};
+        else if (flag == "--audio-candidate") audioOptions = audioCandidateOptions();
+        else if (flag == "--audio-candidate-full") audioOptions = audioCandidateFullOptions();
     }
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
@@ -337,7 +333,7 @@ int run(int argc, char** argv) {
                          "            [--ir FILE.wav] [--source runner|tailpipe|outlet-radiation]\n"
                          "            [--mastering legacy|fixed|raw] [--gate legacy|state] [--propagation legacy|path]\n"
                          "            [--noise legacy|state] [--exhaust-ir procedural|dry] [--notches all|none|half|first]\n"
-                         "            [--directivity] [--rate-hardening] [--audio-candidate] [--audio-candidate-full]\n"
+                         "            [--directivity] [--rate-hardening] [--audio-legacy|--audio-candidate|--audio-candidate-full]\n"
                          "            [--audio-diagnostics]\n"
                          "            [--exhaust-gain G] [--outlet-gain G] [--jet-gain G] [--intake-gain G]\n"
                          "            [--load-mix on|off] [--wav-f32]\n"
@@ -365,7 +361,7 @@ int run(int argc, char** argv) {
         if (key == "--automatic") { gearbox = GearboxType::automatic; continue; }
         if (key == "--directivity") { audioOptions.exhaustDirectivity = true; continue; }
         if (key == "--rate-hardening") { audioOptions.rateHardening = true; continue; }
-        if (key == "--audio-candidate" || key == "--audio-candidate-full") { continue; }
+        if (key == "--audio-legacy" || key == "--audio-candidate" || key == "--audio-candidate-full") { continue; }
         if (key == "--audio-diagnostics") { audioDiagnostics = true; continue; }
         if (key == "--wav-f32") { wavFloat = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));

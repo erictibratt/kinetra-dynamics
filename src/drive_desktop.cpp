@@ -1262,7 +1262,7 @@ struct Options {
     DriveLayout driveline{DriveLayout::allWheelDrive};
     bool drivelineExplicit{};
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
-    AudioOptions audio{};
+    AudioOptions audio = audioDefaultOptions();
 };
 
 struct SharedInput {
@@ -5230,19 +5230,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     };
     try {
         for (int i = 1; i < argc; ++i) {
-            if (std::wstring_view(argv[i]) == L"--audio-candidate") {
-                options.audio = audioCandidateOptions();
-                break;
-            }
-            if (std::wstring_view(argv[i]) == L"--audio-candidate-full") {
-                options.audio = audioCandidateFullOptions();
-                break;
-            }
+            const std::wstring_view flag = argv[i];
+            if (flag == L"--audio-legacy") options.audio = AudioOptions{};
+            else if (flag == L"--audio-candidate") options.audio = audioCandidateOptions();
+            else if (flag == L"--audio-candidate-full") options.audio = audioCandidateFullOptions();
         }
         for (int i = 1; i < argc; ++i) {
             const std::wstring option = argv[i];
             if (option == L"--autopilot") { options.autopilot = true; continue; }
-            if (option == L"--audio-candidate" || option == L"--audio-candidate-full") { continue; }
+            if (option == L"--audio-legacy" || option == L"--audio-candidate" || option == L"--audio-candidate-full") { continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
             if (option == L"--dct") { options.gearbox = GearboxType::dct; options.gearboxExplicit = true; continue; }
             if (option == L"--manual") { options.gearbox = GearboxType::manual; options.gearboxExplicit = true; continue; }

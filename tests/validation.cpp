@@ -4375,6 +4375,19 @@ void audioRealismCandidates(const std::filesystem::path& configDir) {
     // decoupled rate hardening.
     {
         const AudioOptions safe = audioCandidateOptions();
+        const AudioOptions defaults = audioDefaultOptions();
+        check(defaults.mastering == safe.mastering
+              && defaults.startupGate == safe.startupGate
+              && defaults.propagation == safe.propagation
+              && defaults.flowNoise == safe.flowNoise
+              && defaults.exhaustSource == safe.exhaustSource
+              && defaults.exhaustIr == safe.exhaustIr
+              && defaults.notchHalfOrder == safe.notchHalfOrder
+              && defaults.notchFirstOrder == safe.notchFirstOrder
+              && defaults.exhaustDirectivity == safe.exhaustDirectivity
+              && defaults.rateHardening == safe.rateHardening
+              && defaults.loadDependentMix == safe.loadDependentMix,
+              "application default audio options use the conservative preset");
         check(safe.mastering == MasteringMode::legacy
               && safe.startupGate == StartupGateMode::stateMachine
               && safe.propagation == PropagationMode::pathResolved

@@ -79,6 +79,12 @@ struct AcousticTopology {
 
 [[nodiscard]] AcousticTopology acousticTopology(const EngineConfig& config);
 void validateAudioOptions(const AudioOptions& options);
+// Default acoustic chain for the drive app, CLI and bench: the conservative
+// legacy-anchored preset (legacy AGC/timbre/source/IR/noise plus state startup
+// gate and temperature/path-resolved propagation). The low-level AudioOptions
+// struct defaults and explicit `AudioOptions{}` remain the legacy chain for
+// reproducible baselines; use --audio-legacy at the application layer.
+[[nodiscard]] AudioOptions audioDefaultOptions();
 // Conservative repaired candidate: legacy-anchored timbre, source, IR, noise
 // and AGC mastering plus only the state startup gate and temperature/path
 // propagation (including inline-4 ghost-bank removal).

@@ -114,6 +114,7 @@ void Bench::run(std::stop_token stop,EngineConfig config) {
             setup.listenerDistance = 1.65;
             setup.listenerOffset = 0.0;
             setup.impulseResponse = impulseResponse_;
+            setup.options = audioDefaultOptions();
             setup.options.exhaustSource = exhaustSource_;
             return makeAcoustics(engine->config(), setup);
         };

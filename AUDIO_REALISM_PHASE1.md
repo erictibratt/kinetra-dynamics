@@ -1,5 +1,7 @@
 # Audio realism phase 1 (2026-12-19, Agent 13)
 
+> **Default update (2026-12-19):** after listening to the corrected stereo A/B pairs, the user approved the conservative legacy-anchored preset. `audioDefaultOptions()` now selects it for the drive app, CLI and bench; `--audio-legacy` restores the original byte-identical legacy chain. The historical phase-1 statements below describe the earlier legacy-default checkpoint.
+
 This checkpoint implements the approved P0-1/P0-2/P0-3/P1-1/P1-2/P1-3/P2-1 Phase A/P2-4/P3-1-groundwork audio work behind explicit, additive options. **The current legacy default audio path and the zero-load engine trace are unchanged.** Candidate processing is selected explicitly with `--audio-candidate` or individual flags for A/B testing and listening. No engine physics, ECU/limiter strategy, shift schedule, driveline, track, graphics or driving-assist behavior was modified; road/wind/tire noise, cabin/tunnel/reverb/binaural/Doppler were excluded and not added.
 
 ## Options and core API
@@ -86,7 +88,7 @@ Sequential CPU release build, 4 threads, V8 dyno-hold 4000 RPM 3.5 s (`--wav` ou
 - CPU `scripts/build.ps1 -ToolchainRoot ../Fluid Sim 3D/.tools -Test -Install`: final 2/2 passed (`validation` 158.94 s, `engine_operations` 6.94 s).
 - CUDA `scripts/build.ps1 -Cuda -Test ...`: final 4/4 passed (`validation` 159.34 s, `engine_operations` 6.88 s, `cuda_parity` 0.27 s, `cuda_engine_conservation` 8.92 s, total 175.42 s). An earlier CUDA-only assertion requiring `starterActive` at 0.14 s was relaxed to `starterActive || running` because the engine had already caught. No CUDA pipe/physics code changed; shared `EngineState` flag fields are CPU-produced and verified.
 - Reproduction commands (from the worktree, with captures ignored):
-  - `python scripts/audio_regression.py --exe out/kinetra_cli.exe --output captures/audio-regression/legacy --label legacy --threads 4 --write-baseline tests/audio_baseline_v1.json --alias`
+  - `python scripts/audio_regression.py --exe out/kinetra_cli.exe --output captures/audio-regression/legacy --label legacy --audio-args="--audio-legacy" --threads 4 --write-baseline tests/audio_baseline_v1.json --alias`
   - `python scripts/audio_regression.py --exe out/kinetra_cli.exe --output captures/audio-regression/candidate --label candidate --audio-args=--audio-candidate-full --threads 4 --write-baseline tests/audio_baseline_candidate_full_v1.json --alias` (phase-1 composite; Agent 14 conservative baseline now uses `tests/audio_baseline_candidate_v1.json`, see addendum)
   - `python scripts/audio_ab_report.py --legacy-dir captures/audio-regression/legacy --candidate-dir captures/audio-regression/candidate --output captures/audio-ab --json captures/audio-ab/ab-report.json`
   - `out/kinetra_cli.exe --engine v8 --scenario start --seconds 2.4 --threads 4 --trace captures/final-zero-load.csv` (SHA-256 `782E729B...D372F`)
@@ -109,13 +111,13 @@ Sequential CPU release build, 4 threads, V8 dyno-hold 4000 RPM 3.5 s (`--wav` ou
 - V8 zero-load `start` trace (2.4 s, 4 threads): `3,963,205` bytes, SHA-256 `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F` ? unchanged.
 - Four-camera desktop smoke (`scripts/drive3d_smoke.ps1 -Exe out/kinetra_drive.exe -Config configs/v8.json -Seconds 5 -Threads 10`): chase/front/orbit/engine all `exit=0 ok=True`, `59.87-60.01 FPS`, physics `0.99986-1.00000x`, `0` underrun blocks, no error.
 - Installed CLI candidate sanity (`--engine v8 --scenario warm-idle --seconds 1 --threads 4 --audio --audio-candidate --audio-diagnostics --wav`): `audio_frames=48000`, `clipped_frames=0`, `audio_s=0.0267`, diagnostics report `mastering=fixed gate_mode=state propagation=path noise=state source=outlet-radiation exhaust_ir=dry notches=hf directivity=1`.
-- Listening pairs and report copied to `captures/audio-ab/` in the main repository (ignored); legacy remains the default audio path until human listening/coordinator decision.
+- Listening pairs and report copied to `captures/audio-ab/` in the main repository (ignored); at this historical phase-1 checkpoint legacy remained the default. The user later approved the conservative preset after stereo listening; `audioDefaultOptions()` now selects it and `--audio-legacy` restores legacy.
 
 ## Agent 14 addendum: candidate rejection, diagnosis and conservative repair (2026-12-19)
 
 The user listened to the phase-1 level-matched pairs and rejected the composite (`"Legacy låter bra. Candidate låter riktigt dålig."`). The diagnosis, corrected float-domain stereo A/B export, single-feature isolation matrix, code defects and conservative repaired preset are recorded in [AUDIO_CANDIDATE_DIAGNOSIS.md](AUDIO_CANDIDATE_DIAGNOSIS.md). Changes relative to the phase-1 description above:
 
-- `--audio-candidate` now selects `audioCandidateOptions()`: legacy AGC mastering, runner source, procedural modal IR, legacy flow noise, both notches, no directivity and no coupled rate hardening, plus only the state startup/shutdown gate and path/temperature-resolved propagation. Legacy remains byte-identical default.
+- `--audio-candidate` (now also the application default via `audioDefaultOptions()`) selects `audioCandidateOptions()`: legacy AGC mastering, runner source, procedural modal IR, legacy flow noise, both notches, no directivity and no coupled rate hardening, plus only the state startup/shutdown gate and path/temperature-resolved propagation. Legacy remains byte-identical and is available via `--audio-legacy`.
 - The original phase-1 composite is preserved exactly as `--audio-candidate-full` (`audioCandidateFullOptions()`), with its old baseline retained as `tests/audio_baseline_candidate_full_v1.json`; the new conservative baseline is `tests/audio_baseline_candidate_v1.json`.
 - New explicit `--rate-hardening` (decoupled from feature flags; default false), `--load-mix on|off` and `--wav-f32` options. Fixed defects: legacy mastering + state gate muted exhaust (`runGate_` vs `candidateGate_`), legacy mastering ignored notch toggles, state gate cut ignition-off run-down immediately, and the old mono 16-bit matched-pair export lowered both clips to the quiet candidate's level. New `scripts/audio_isolation.py` renders float stereo, level-matches before quantization with TPDF dither and keeps un-matched float renders.
 - Measured conservative-candidate metrics, validation, zero-load parity and performance are in [AUDIO_CANDIDATE_DIAGNOSIS.md](AUDIO_CANDIDATE_DIAGNOSIS.md).
