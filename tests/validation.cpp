@@ -6130,11 +6130,73 @@ void engineOperations(EngineConfig cfg,bool cuda) {
 
 } // namespace
 
+void physicalAudioTest() {
+    using namespace kinetra;
+    AudioOptions options = audioDefaultOptions();
+    options.exhaustSource = ExhaustSource::volumeMonopole;
+    options.exhaustIr = ExhaustIrMode::dry;
+    options.mastering = MasteringMode::raw;
+    options.exhaustStaticGain = 0.01;
+    options.notchHalfOrder = options.notchFirstOrder = false;
+    constexpr double frequency = 100.0;
+    constexpr double amplitude = 0.005;
+    const auto measure = [&](double distance, double flowAmplitude) {
+        Acoustics mixer(48000, distance, 0.0, false, false, false, options);
+        EngineState state;
+        state.cylinderCount = 8;
+        state.omega = 100.0;
+        double derivativeSquares = 0.0, pressureSquares = 0.0;
+        int count = 0;
+        for (int i = 1; i <= 24000; ++i) {
+            state.time = i / 48000.0;
+            state.exhaustFlow[0] = 0.01 + flowAmplitude * std::sin(2 * pi * frequency * state.time);
+            AudioStemFrames stems;
+            const auto frames = mixer.update(state, AudioMix{true, false, false, false}, &stems);
+            if (i <= 12000) continue;
+            for (int j = 0; j < frames.count; ++j) {
+                const double derivative = stems.preIr[j].left;
+                const double pressure = stems.preMastering[j].left;
+                derivativeSquares += derivative * derivative;
+                pressureSquares += pressure * pressure;
+                ++count;
+            }
+        }
+        check(count > 11000, "monopole audio frame count");
+        return std::array{std::sqrt(derivativeSquares / count), std::sqrt(pressureSquares / count)};
+    };
+    const auto zero = measure(1.65, 0.0);
+    check(zero[0] < 1e-6 && zero[1] < 1e-6, "constant outlet flow is acoustically silent");
+    for (double distance : {1.65, 3.3}) {
+        const auto actual = measure(distance, amplitude);
+        const double derivative = 2 * pi * frequency * amplitude / std::sqrt(2.0);
+        const double radius = std::hypot(distance, -0.0875 + 0.42);
+        const double direct = std::hypot(radius, 1.18 - 0.29);
+        const double ground = std::hypot(radius, 1.18 + 0.29);
+        const double airDensity = atmosphere / (gasR * roomTemperature);
+        const double c = std::sqrt(gammaGas * gasR * roomTemperature);
+        const double a = 1 / direct;
+        const double b = 0.23 / ground;
+        const double pressure = derivative * airDensity / (4 * pi) *
+             std::sqrt(a*a + b*b + 2*a*b*std::cos(2*pi*frequency*(ground-direct)/c));
+        metric("monopole derivative relative error", std::abs(actual[0]/derivative-1));
+        metric("monopole pressure relative error", std::abs(actual[1]/pressure-1));
+        check(std::abs(actual[0]/derivative-1) < 0.01, "physical volume derivative amplitude");
+        check(std::abs(actual[1]/pressure-1) < 0.01, "monopole pressure and geometric spreading");
+        const auto half = measure(distance, amplitude * 0.5);
+        check(std::abs(half[1]/actual[1]-0.5) < 0.005, "monopole linearity");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc<2||argc>3) throw std::runtime_error("expected path to V8 configuration and optional test mode");
         if(argc==3) {
             const std::string option=argv[2];
+            if(option=="--physical-audio") {
+                physicalAudioTest();
+                std::cout << "Validation passed\n";
+                return 0;
+            }
             if(option=="--assists") {
                 driveAssistToggles(loadConfig(argv[1]));
                 std::cout << "Validation passed\n";
@@ -6156,6 +6218,7 @@ int main(int argc, char** argv) {
             thermalGas();
             stereoIntake();
             audioChain();
+            physicalAudioTest();
             driveline(loadConfig(argv[1]));
             vehicle();
             trackTest();

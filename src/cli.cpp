@@ -161,6 +161,10 @@ struct AudioStemWriters {
             writers[3]->append(frames.postMastering[index]);
             writers[4]->append(frames.baseMix[index]);
             writers[5]->append(frames.finalMix[index]);
+            writers[6]->append(frames.inputFiltered[index]);
+            writers[7]->append(frames.outletVolumeFlow[index]);
+            writers[8]->append(frames.outletMassFlow[index]);
+            writers[9]->append(frames.preMastering[index]);
         }
     }
     void finish() {
@@ -178,6 +182,7 @@ void printAudioDiagnostics(const Acoustics& mixer, const AudioOptions& options) 
               << " noise=" << audioModeName(options.flowNoise)
               << " source=" << audioModeName(options.exhaustSource)
               << " exhaust_ir=" << audioModeName(options.exhaustIr)
+              << " exhaust_input_hz=" << options.exhaustInputCutoffHz
               << " notches=" << (options.notchHalfOrder ? "h" : "") << (options.notchFirstOrder ? "f" : "")
               << " directivity=" << (options.exhaustDirectivity ? 1 : 0)
               << " rate_hardening=" << (options.rateHardening ? 1 : 0)
@@ -376,7 +381,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
 
 int run(int argc, char** argv) {
     std::filesystem::path configFile, wavFile, traceFile, irFile, presetFile, writePresetFile, dynoCurveFile, dynoCacheFile;
-    std::filesystem::path recordReplayFile, playReplayFile, ghostFile, stemDir;
+    std::filesystem::path recordReplayFile, playReplayFile, ghostFile, stemDir, acousticTraceFile;
     std::string enginePreset;
     std::string_view name = "start";
     double seconds = 2.4, fixed = 0, listener = 1.65;
@@ -417,7 +422,7 @@ int run(int argc, char** argv) {
         if (key == "--help") {
             std::cout << "kinetra_cli [--config FILE | --engine v8|v8-single-intake|inline4|inline6|boxer6] [--scenario NAME] [--seconds S] [--wav FILE] [--trace FILE]\n"
                          "            [--audio] [--rate 48000|96000] [--fixed-dt S] [--listener-distance M] [--layer NAME]\n"
-                         "            [--ir FILE.wav] [--source runner|tailpipe|outlet-radiation]\n"
+                         "            [--ir FILE.wav] [--source runner|tailpipe|outlet-radiation|volume-monopole] [--exhaust-input-hz HZ]\n"
                          "            [--mastering legacy|fixed|raw] [--gate legacy|state] [--propagation legacy|path]\n"
                          "            [--noise legacy|state] [--exhaust-ir procedural|dry] [--notches all|none|half|first]\n"
                          "            [--directivity] [--rate-hardening]\n"
@@ -431,7 +436,7 @@ int run(int argc, char** argv) {
                          "            [--turbulence-layer-gain G|--turbulence-layer-db DB] [--valve-seat-gain G|--valve-seat-db DB]\n"
                          "            [--intake-load-mix on|off] [--mechanical-load-mix on|off] [--shutdown-tail]\n"
                          "            [--attack-gain G] [--agc-limiter-stabilize]\n"
-                         "            [--load-mix on|off] [--stem-dir DIR] [--wav-f32]\n"
+                         "            [--load-mix on|off] [--stem-dir DIR] [--wav-f32] [--acoustic-trace FILE.csv]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--track oval|gp|drag]\n"
                          "            [--driveline awd|rwd|fwd] [--layout awd|rwd|fwd]\n"
@@ -562,7 +567,7 @@ int run(int argc, char** argv) {
         else if (key == "--ir") irFile = value;
         else if (key == "--source") {
             if (!parseExhaustSource(value, audioOptions.exhaustSource))
-                throw std::invalid_argument("expected runner, tailpipe or outlet-radiation exhaust source");
+                throw std::invalid_argument("expected runner, tailpipe, outlet-radiation or volume-monopole exhaust source");
         }
         else if (key == "--mastering") {
             if (!parseMasteringMode(value, audioOptions.mastering))
@@ -592,6 +597,7 @@ int run(int argc, char** argv) {
             else if (mode == "first") { audioOptions.notchHalfOrder = false; audioOptions.notchFirstOrder = true; }
             else throw std::invalid_argument("expected notches all, none, half or first");
         }
+        else if (key == "--exhaust-input-hz") audioOptions.exhaustInputCutoffHz = number(value);
         else if (key == "--exhaust-gain") audioOptions.exhaustStaticGain = number(value);
         else if (key == "--outlet-gain") audioOptions.outletRadiationGain = number(value);
         else if (key == "--jet-gain") audioOptions.exhaustJetNoiseGain = number(value);
@@ -630,6 +636,7 @@ int run(int argc, char** argv) {
             else throw std::invalid_argument("expected mechanical-load-mix on or off");
         }
         else if (key == "--stem-dir") { stemDir = value; acoustics = true; }
+        else if (key == "--acoustic-trace") acousticTraceFile = value;
         else if (key == "--backend") {
             const std::string_view backend=value;
             if(backend!="cpu"&&backend!="cuda") throw std::invalid_argument("expected cpu or cuda backend");
@@ -748,6 +755,8 @@ int run(int argc, char** argv) {
                   << " peak_power_rpm=" << (maxPower ? maxPower->rpm : 0.0) << '\n';
         return 0;
     }
+    if (drive && !acousticTraceFile.empty())
+        throw std::invalid_argument("acoustic-trace requires a stationary engine scenario");
     if (drive)
         return runDrive(std::move(cfg), std::move(preset), seconds, threads, cuda, autopilot, acoustics,
                         wavFile, traceFile, irFile, audioOptions, mix, rate, listener, audioDiagnostics,
@@ -790,6 +799,18 @@ int run(int argc, char** argv) {
         trace << std::setprecision(10);
         traceHeader(trace);
     }
+    std::ofstream acousticTrace;
+    if (!acousticTraceFile.empty()) {
+        acousticTrace.open(acousticTraceFile);
+        if (!acousticTrace) throw std::runtime_error("cannot open acoustic trace output");
+        acousticTrace << std::setprecision(10) << "time_s,rpm";
+        for (int bank = 0; bank < 2; ++bank)
+            acousticTrace << ",outlet" << bank << "_kg_s,outlet" << bank << "_m3_s,outlet"
+                          << bank << "_pa,outlet" << bank << "_kg_m3,outlet" << bank << "_k";
+        for (int c = 0; c < engine.state().cylinderCount; ++c)
+            acousticTrace << ",cyl" << c << "_pa,exhaust" << c << "_lift_m,exhaust" << c << "_kg_s";
+        acousticTrace << '\n';
+    }
     const auto before = engine.inventory();
     const auto start = Clock::now();
     double nextTrace{}, peakRpm{}, peakPressure{}, audioSeconds{}, audioPeak{}, squares{};
@@ -800,6 +821,17 @@ int run(int argc, char** argv) {
         if (fixed > 0 && fixed <= remaining) input.fixedStep = fixed;
         engine.step(input, std::min(1.0 / 30000, remaining));
         const auto& state = engine.state();
+        if (acousticTrace.is_open()) {
+            acousticTrace << state.time << ',' << state.rpm();
+            for (int bank = 0; bank < 2; ++bank)
+                acousticTrace << ',' << state.exhaustMassFlow[bank] << ',' << state.exhaustFlow[bank]
+                              << ',' << state.exhaustOutletPressure[bank] << ',' << state.exhaustOutletDensity[bank]
+                              << ',' << state.exhaustOutletTemperature[bank];
+            for (int c = 0; c < state.cylinderCount; ++c)
+                acousticTrace << ',' << state.cylinderPressure[c] << ',' << state.exhaustValveLift[c]
+                              << ',' << state.exhaustValveMassFlow[c];
+            acousticTrace << '\n';
+        }
         peakRpm = std::max(peakRpm, state.rpm());
         peakPressure = std::max(peakPressure, engine.cylinders().front().state().p);
         if (state.limiter) ++limiterSteps;
@@ -829,6 +861,10 @@ int run(int argc, char** argv) {
     if (trace.is_open()) {
         trace.close();
         if (!trace) throw std::runtime_error("trace write failed");
+    }
+    if (acousticTrace.is_open()) {
+        acousticTrace.close();
+        if (!acousticTrace) throw std::runtime_error("acoustic trace write failed");
     }
     const double wall = std::chrono::duration<double>(Clock::now() - start).count();
     engine.refreshFields();

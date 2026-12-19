@@ -4472,6 +4472,7 @@ private:
             << "\naudio_device_queue_drains=" << (player_ ? player_->queueDrains() : 0)
             << "\naudio_mastering=" << audioModeName(options_.audio.mastering)
             << "\naudio_source=" << audioModeName(options_.audio.exhaustSource)
+            << "\naudio_exhaust_input_hz=" << options_.audio.exhaustInputCutoffHz
             << "\naudio_gate=" << audioModeName(options_.audio.startupGate)
             << "\naudio_propagation=" << audioModeName(options_.audio.propagation)
             << "\naudio_noise=" << audioModeName(options_.audio.flowNoise)
@@ -4743,7 +4744,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else throw std::invalid_argument("expected chase, front, orbit or engine camera");
             } else if (option == L"--source") {
                 if (!parseExhaustSource(narrowArg(argv[++i]), options.audio.exhaustSource))
-                    throw std::invalid_argument("expected runner, tailpipe or outlet-radiation exhaust source");
+                    throw std::invalid_argument("expected runner, tailpipe, outlet-radiation or volume-monopole exhaust source");
             } else if (option == L"--mastering") {
                 if (!parseMasteringMode(narrowArg(argv[++i]), options.audio.mastering))
                     throw std::invalid_argument("expected mastering legacy, fixed or raw");
@@ -4767,6 +4768,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 else if (mode == L"first") { options.audio.notchHalfOrder = false; options.audio.notchFirstOrder = true; }
                 else throw std::invalid_argument("expected notches all, none, half or first");
             } else if (option == L"--exhaust-gain") options.audio.exhaustStaticGain = std::stod(argv[++i]);
+            else if (option == L"--exhaust-input-hz") options.audio.exhaustInputCutoffHz = std::stod(argv[++i]);
             else if (option == L"--outlet-gain") options.audio.outletRadiationGain = std::stod(argv[++i]);
             else if (option == L"--jet-gain") options.audio.exhaustJetNoiseGain = std::stod(argv[++i]);
             else if (option == L"--intake-gain") options.audio.intakeNoiseGain = std::stod(argv[++i]);

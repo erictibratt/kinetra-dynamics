@@ -19,7 +19,6 @@ constexpr double exhaustMaxIrSeconds = 0.20;
 constexpr double exhaustLevelTarget = 0.30;
 constexpr double exhaustMinGain = 1e-9;
 constexpr double exhaustMaxGain = 8.0;
-constexpr double engineInputCutoff = 1900.0;
 constexpr double airNoiseCutoff = 2000.0;
 constexpr double jitterCutoff = 10000.0;
 constexpr double jitterScale = 0.6;
@@ -351,6 +350,9 @@ void validateAudioOptions(const AudioOptions& options) {
     };
     finitePositive(options.exhaustStaticGain, "exhaustStaticGain");
     finitePositive(options.outletRadiationGain, "outletRadiationGain");
+    if (!(std::isfinite(options.exhaustInputCutoffHz) && options.exhaustInputCutoffHz >= 100.0
+          && options.exhaustInputCutoffHz <= 10000.0))
+        throw std::invalid_argument("invalid audio option: exhaustInputCutoffHz");
     finitePositive(options.exhaustJetNoiseGain, "exhaustJetNoiseGain");
     finitePositive(options.intakeNoiseGain, "intakeNoiseGain");
     if (!(std::isfinite(options.agcCorrectionWeight)
@@ -484,6 +486,7 @@ bool parseFlowNoiseMode(std::string_view text, FlowNoiseMode& mode) {
 bool parseExhaustSource(std::string_view text, ExhaustSource& source) {
     if (text == "runner") { source = ExhaustSource::runner; return true; }
     if (text == "tailpipe") { source = ExhaustSource::tailpipe; return true; }
+    if (text == "volume-monopole") { source = ExhaustSource::volumeMonopole; return true; }
     if (text == "outlet-radiation" || text == "outlet" || text == "radiation") {
         source = ExhaustSource::outletRadiation; return true;
     }
@@ -516,6 +519,7 @@ std::string_view audioModeName(ExhaustSource source) {
         case ExhaustSource::runner: return "runner";
         case ExhaustSource::tailpipe: return "tailpipe";
         case ExhaustSource::outletRadiation: return "outlet-radiation";
+        case ExhaustSource::volumeMonopole: return "volume-monopole";
     }
     return "runner";
 }
@@ -692,7 +696,7 @@ void Acoustics::initialize(int sampleRate, double listenerDistance, double liste
     exhaust_[0].seed = 0x1f123bb5u;
     exhaust_[1].seed = 0x6a09e667u;
     for (auto& channel : exhaust_) {
-        channel.inputLowpass.setCutoff(engineInputCutoff, sampleRate_);
+        channel.inputLowpass.setCutoff(options_.exhaustInputCutoffHz, sampleRate_);
         channel.jitterNoiseFilter.setCutoff(jitterCutoff, sampleRate_);
         channel.airNoiseFilter.setCutoff(airNoiseCutoff, sampleRate_);
     }
@@ -1241,6 +1245,19 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
             tailpipeRadiation_[bank] += (derivative - tailpipeRadiation_[bank]) * (k / (1 + k));
             bankRaw_[bank] = 0.02 * tailpipeRadiation_[bank];
         }
+    } else if (exhaustSource_ == ExhaustSource::volumeMonopole) {
+        // Sample actual outward volume velocity, then band-limit before differentiating
+        // at the uniform audio clock. Spatial gain supplies rho_air/(4*pi*r).
+        for (int bank = 0; bank < 2; ++bank) {
+            bankRaw_[bank] = state.exhaustFlow[bank];
+            if (previousTime_ == 0.0) {
+                previousBankRaw_[bank] = bankRaw_[bank];
+                auto& channel = exhaust_[bank];
+                channel.fir.fill(static_cast<float>(bankRaw_[bank]));
+                channel.inputLowpass.initializeConstant(bankRaw_[bank]);
+                channel.previousInput = bankRaw_[bank];
+            }
+        }
     } else { // outletRadiation: monopole strength rho_exit/rho_air * dQ/dt
         const bool firstState = previousTime_ == 0.0;
         for (int bank = 0; bank < 2; ++bank) {
@@ -1249,6 +1266,7 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
             bankRaw_[bank] = options_.outletRadiationGain * bankDensityRatio_[bank] * derivative;
         }
     }
+    const bool volumeMonopole = exhaustSource_ == ExhaustSource::volumeMonopole;
     for (int bank = 0; bank < 2; ++bank) {
         double physicalDelay = 0.0;
         if (exhaustSource_ == ExhaustSource::runner) {
@@ -1263,7 +1281,7 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
         exhaustDelaySamples_[bank] = std::max(1.0, physicalDelay * sampleRate_
                                               + bankDelaySeconds_[bank] * sampleRate_);
         travelTimeSeconds_[bank] = (pathResolved && !topology_.bankActive[bank])
-            ? 0.0 : physicalDelay + bankDelaySeconds_[bank];
+            ? 0.0 : physicalDelay + (volumeMonopole ? 0.0 : bankDelaySeconds_[bank]);
     }
     for (int ear = 0; ear < 2; ++ear)
         for (int bank = 0; bank < 2; ++bank)
@@ -1378,15 +1396,20 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
                         [static_cast<std::size_t>(attackSpatialWrite_)] = static_cast<float>(output);
                 }
             }
-            std::array<float, 2> preIrBank{}, postIrBank{};
+            std::array<float, 2> preIrBank{}, postIrBank{}, inputFiltered{};
             for (int bank = 0; bank < 2; ++bank) {
                 auto& channel = exhaust_[bank];
                 const double smoothed = channel.inputLowpass.process(bankFiltered[bank]);
+                inputFiltered[bank] = static_cast<float>(smoothed);
                 channel.staticDelay[channel.staticWrite] = static_cast<float>(smoothed);
                 const double delayed = readRing(channel.staticDelay, channel.staticWrite, exhaustDelaySamples_[bank]);
                 channel.staticWrite = (channel.staticWrite + 1) & (outputDelayLength - 1);
                 double mixed = 0.0;
-                if (!stateNoise) {
+                if (volumeMonopole) {
+                    // Uniform-clock volume derivative, without the runner noise/derivative model.
+                    mixed = (smoothed - channel.previousInput) * sampleRate_;
+                    channel.previousInput = smoothed;
+                } else if (!stateNoise) {
                     channel.jitterHistory[channel.jitterWrite] = static_cast<float>(delayed);
                     channel.jitterWrite = (channel.jitterWrite + 1) % 10;
                     channel.seed ^= channel.seed << 13;
@@ -1445,7 +1468,15 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
                     const auto& channel = exhaust_[bank];
                     const auto& directPath = exhaustDirect_[ear][bank];
                     const auto& groundPath = exhaustGround_[ear][bank];
-                    if (options_.exhaustDirectivity) {
+                    if (volumeMonopole) {
+                        if (!pathResolved || topology_.bankActive[bank]) {
+                            const auto& direct = direct_[ear][bank];
+                            const auto& ground = ground_[ear][bank];
+                            const double directivity = options_.exhaustDirectivity ? exhaustDirectivity_[ear][bank] : 1.0;
+                            signal += directivity * direct.gain * readRing(channel.spatialDelay, channel.spatialWrite, direct.delay * 0.5);
+                            signal += directivity * ground.gain * readRing(channel.spatialDelay, channel.spatialWrite, ground.delay * 0.5);
+                        }
+                    } else if (options_.exhaustDirectivity) {
                         const double directivity = exhaustDirectivity_[ear][bank];
                         signal += directivity * directPath.gain
                                 * readRing(channel.spatialDelay, channel.spatialWrite, directPath.delay);
@@ -1576,8 +1607,16 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
                 stems->rawSource[static_cast<std::size_t>(index)] = {
                     static_cast<float>(std::lerp(previousBankRaw_[0], bankRaw_[0], t)),
                     static_cast<float>(std::lerp(previousBankRaw_[1], bankRaw_[1], t))};
+                stems->inputFiltered[index] = {inputFiltered[0], inputFiltered[1]};
+                stems->outletVolumeFlow[index] = {
+                    static_cast<float>(std::lerp(previousBankFlow_[0], state.exhaustFlow[0], t)),
+                    static_cast<float>(std::lerp(previousBankFlow_[1], state.exhaustFlow[1], t))};
+                stems->outletMassFlow[index] = {
+                    static_cast<float>(std::lerp(previousBankMassFlow_[0], state.exhaustMassFlow[0], t)),
+                    static_cast<float>(std::lerp(previousBankMassFlow_[1], state.exhaustMassFlow[1], t))};
                 stems->preIr[static_cast<std::size_t>(index)] = {preIrBank[0], preIrBank[1]};
                 stems->postIr[static_cast<std::size_t>(index)] = {postIrBank[0], postIrBank[1]};
+                stems->preMastering[index] = exhaustFrame;
                 stems->postMastering[static_cast<std::size_t>(index)] = {
                     static_cast<float>(level[0]), static_cast<float>(level[1])};
                 stems->baseMix[static_cast<std::size_t>(index)] = base;
@@ -1593,7 +1632,10 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
     previousSignal_ = signals;
     previousSpeed_ = speeds;
     previousBankRaw_ = bankRaw_;
-    for (int bank = 0; bank < 2; ++bank) previousBankFlow_[bank] = state.exhaustFlow[bank];
+    for (int bank = 0; bank < 2; ++bank) {
+        previousBankFlow_[bank] = state.exhaustFlow[bank];
+        previousBankMassFlow_[bank] = state.exhaustMassFlow[bank];
+    }
     return result;
 }
 

@@ -720,6 +720,8 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         nextCollectors_[layout_[i].bank].gas += flux(runners_[i][1],false) * (dt * exhaust.area(exhaust.size()));
         auto incoming = flux(runners_[i][0],false) * (dt * intake.area(intake.size()));
         auto outgoing = flux(runners_[i][1],true) * (dt * exhaust.area(0));
+        nextState_.exhaustValveMassFlow[i] = outgoing.mass / dt;
+        nextState_.exhaustValveLift[i] = cyl.exhaustLift;
         const double lost = std::max(0.0, -incoming.mass) + std::max(0.0, outgoing.mass);
         if (lost >= cyl.gas.mass) return false;
         cyl.fuel *= 1 - lost / cyl.gas.mass;
@@ -789,6 +791,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         cyl.gas.energy += heat;
         nextBalance_.cylinderHeat += heat;
         if (!physical(cyl.gas)) return false;
+        nextState_.cylinderPressure[i] = thermodynamic.p;
         nextState_.mechanicalForce += (thermodynamic.p - atmosphere) * config_.pistonArea();
         const auto& prior = cylinders_[i];
         if (cyl.intakeLift < seatLift && prior.intakeLift >= seatLift)
@@ -825,6 +828,10 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         const auto outletFlux=flux(tails_[bank],false);
         nextBalance_.ambient += outletFlux * (-dt * exitArea);
         const auto exit = port(tails_[bank],false);
+        nextState_.exhaustMassFlow[bank] = outletFlux.mass * exitArea;
+        nextState_.exhaustOutletPressure[bank] = exit.p;
+        nextState_.exhaustOutletDensity[bank] = exit.rho;
+        nextState_.exhaustOutletTemperature[bank] = exit.temperature(variable);
         nextState_.exhaustFlow[bank] = outletFlux.mass * exitArea / exit.rho;
         nextState_.exhaustVelocity[bank] = nextState_.exhaustFlow[bank] / exitArea;
         const auto exhaust = tank.state(variable);

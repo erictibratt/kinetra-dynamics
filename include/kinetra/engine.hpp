@@ -39,11 +39,15 @@ struct EngineState {
     double fuelUsed{}, pedal{}, throttle{}, intakePressure{}, exhaustPressure{}, exhaustTemperature{};
     double intakeCamOffset{}, exhaustCamOffset{}; // Positive offsets retard valve events in crank radians.
     double exhaustFlow[2]{}, exhaustVelocity[2]{}, intakeFlow{}, intakeVelocity{};
+    // Accepted boundary flux, kg/s outward; diagnostic only.
+    std::array<double, 2> exhaustMassFlow{}, exhaustOutletPressure{}, exhaustOutletDensity{},
+        exhaustOutletTemperature{};
     std::array<double,2> inletFlow{}, inletVelocity{}, plenumPressure{}; // Mouth flow is positive outwards.
     // Per-cylinder exhaust runner acoustics, updated from the accepted CFD state.
     // Pressure is gauge pressure relative to atmosphere; dynamic is stagnation minus static.
     static constexpr int maxAcousticCylinders = 16;
     std::array<double, maxAcousticCylinders> exhaustRunnerPressure{}, exhaustRunnerDynamic{};
+    std::array<double, maxAcousticCylinders> exhaustValveMassFlow{}, cylinderPressure{}, exhaustValveLift{};
     std::array<int, maxAcousticCylinders> cylinderBank{};
     int cylinderCount{};
     double exhaustRunnerLength{0.48}, exhaustTailLength{1.24};

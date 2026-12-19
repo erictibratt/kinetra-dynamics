@@ -19,7 +19,7 @@ namespace kinetra {
 struct AudioFrame { float left{}, right{}; };
 struct AudioMix { bool exhaust{true}, intake{true}, mechanical{true}, turbulence{true}; };
 
-enum class ExhaustSource { runner, tailpipe, outletRadiation };
+enum class ExhaustSource { runner, tailpipe, outletRadiation, volumeMonopole };
 enum class MasteringMode { legacy, fixedGain, raw };
 enum class StartupGateMode { legacy, stateMachine };
 enum class PropagationMode { legacy, pathResolved };
@@ -69,6 +69,7 @@ struct AudioOptions {
     bool loadDependentMix{true};
     double exhaustStaticGain{defaultExhaustStaticGain};
     double outletRadiationGain{defaultOutletRadiationGain};
+    double exhaustInputCutoffHz{1900.0}; // independent pre-IR source bandwidth
     double exhaustJetNoiseGain{defaultExhaustJetNoiseGain};
     double intakeNoiseGain{defaultIntakeNoiseGain};
     // Dynamics experiment (legacy mastering only): scale the legacy AGC gain
@@ -258,14 +259,20 @@ struct AudioFrames {
 // Optional diagnostic stage/layer capture, filled only when a non-null pointer
 // is passed to Acoustics::update(). rawSource/preIr/postIr carry bank 0 on the
 // left channel and bank 1 on the right channel; postMastering/baseMix/finalMix
-// are the stereo ear signals before/after the final soft limiter.
+// are the stereo ear signals before/after the final soft limiter. inputFiltered
+// is bank-wise after the independent input lowpass; outlet flow stems use
+// m^3/s and kg/s, respectively. preMastering is the stereo ear signal before gain.
+// For volumeMonopole with dry IR, raw/inputFiltered are m^3/s, preIr is m^3/s^2,
+// and preMastering approximates Pa. Export these diagnostics as float WAV.
 struct AudioStemFrames {
     std::array<AudioFrame, 8> rawSource{}, preIr{}, postIr{};
     std::array<AudioFrame, 8> postMastering{}, baseMix{}, finalMix{};
+    std::array<AudioFrame, 8> inputFiltered{}, outletVolumeFlow{}, outletMassFlow{}, preMastering{};
 };
-inline constexpr int audioStemCount = 6;
+inline constexpr int audioStemCount = 10;
 inline constexpr std::array<const char*, audioStemCount> audioStemNames{
-    "raw-exhaust", "pre-ir", "post-ir", "post-mastering", "base-mix", "final-mix"};
+    "raw-exhaust", "pre-ir", "post-ir", "post-mastering", "base-mix", "final-mix",
+    "input-filtered", "outlet-volume-flow", "outlet-mass-flow", "pre-mastering"};
 
 // Inline and boxer even-fire six-cylinder engines use two logical 3-cylinder
 // exhaust groups whose pulses must combine evenly into the 3rd-order tone.
@@ -335,6 +342,7 @@ private:
         double a1{}, a2{}, a3{}, a4{}, gain{};
         double x1{}, x2{}, x3{}, x4{}, y1{}, y2{}, y3{}, y4{};
         void setCutoff(double cutoff, double rate);
+        void initializeConstant(double value) { x1 = x2 = x3 = x4 = y1 = y2 = y3 = y4 = value; }
         double process(double x);
     };
     struct OrderNotch {
@@ -431,6 +439,7 @@ private:
     std::array<std::array<double, 2>, 2> exhaustDirectivity_{};
     std::array<double, 2> bankDelaySeconds_{0.0, 0.00045}, bankGain_{1.0, 0.86};
     std::array<double, 2> previousBankRaw_{}, bankRaw_{}, previousBankFlow_{}, tailpipeRadiation_{};
+    std::array<double, 2> previousBankMassFlow_{};
     std::array<double, 2> exhaustDelaySamples_{};
     std::array<double, 2> travelTimeSeconds_{};
     std::array<double, 2> bankJetAmplitude_{}, bankJetWeight_{}, bankDensityRatio_{}, bankMach_{};
