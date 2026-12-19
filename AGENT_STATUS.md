@@ -1,8 +1,8 @@
 # Agentstatus
 
-Uppdaterad: 2026-12-19 10:24
+Uppdaterad: 2026-12-19 10:38
 
-Master: `087cf66` Integrate opt-in audio fidelity experiments and diagnostics
+Master: `be44e12` Integrate refined vehicle frame and engine-specific exhaust geometry
 
 15 agenter: 15 klara/integrerade, 0 aktiva, 0 ovriga
 
