@@ -2,7 +2,7 @@
 
 Uppdaterad: 2026-12-19 12:31
 
-Master: `8ff853c` Integrate steering, tire, track and suspension physics fixes
+Master: `ca9bd04` Update combined release binary and mark physics fixes integrated
 
 19 agenter: 19 klara/integrerade, 0 aktiva, 0 ovriga
 
