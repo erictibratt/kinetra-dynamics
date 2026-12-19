@@ -809,6 +809,11 @@ int run(int argc, char** argv) {
                           << bank << "_pa,outlet" << bank << "_kg_m3,outlet" << bank << "_k";
         for (int c = 0; c < engine.state().cylinderCount; ++c)
             acousticTrace << ",cyl" << c << "_pa,exhaust" << c << "_lift_m,exhaust" << c << "_kg_s";
+        acousticTrace << ",crank_deg";
+        for (int c = 0; c < engine.state().cylinderCount; ++c)
+            acousticTrace << ",runner" << c << "_in_gauge_pa,runner" << c << "_out_kg_s";
+        for (int bank = 0; bank < 2; ++bank)
+            acousticTrace << ",collector" << bank << "_pa,tail" << bank << "_in_kg_s";
         acousticTrace << '\n';
     }
     const auto before = engine.inventory();
@@ -830,6 +835,12 @@ int run(int argc, char** argv) {
             for (int c = 0; c < state.cylinderCount; ++c)
                 acousticTrace << ',' << state.cylinderPressure[c] << ',' << state.exhaustValveLift[c]
                               << ',' << state.exhaustValveMassFlow[c];
+            const auto path = engine.exhaustPathProbe();
+            acousticTrace << ',' << state.angle / degrees;
+            for (int c = 0; c < state.cylinderCount; ++c)
+                acousticTrace << ',' << state.exhaustRunnerPressure[c] << ',' << path.runnerExitMassFlow[c];
+            for (int bank = 0; bank < 2; ++bank)
+                acousticTrace << ',' << path.collectorPressure[bank] << ',' << path.tailInletMassFlow[bank];
             acousticTrace << '\n';
         }
         peakRpm = std::max(peakRpm, state.rpm());

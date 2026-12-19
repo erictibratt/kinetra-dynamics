@@ -82,6 +82,11 @@ struct PipeLocation {
     int number; // Cylinder index for runners, bank index otherwise.
 };
 
+struct ExhaustPathProbe {
+    std::array<double, EngineState::maxAcousticCylinders> runnerExitMassFlow{};
+    std::array<double, 2> collectorPressure{}, tailInletMassFlow{};
+};
+
 class Engine {
 public:
     explicit Engine(EngineConfig cfg);
@@ -107,6 +112,9 @@ public:
     void refreshFields();
     [[nodiscard]] bool usingCuda() const;
     [[nodiscard]] Primitive pipeProbe(int pipe,double cellFraction) const;
+    // Read accepted interface fluxes (kg/s along the ducts) and tank pressure
+    // (Pa). Computed only when diagnostics request them.
+    [[nodiscard]] ExhaustPathProbe exhaustPathProbe() const;
 
 private:
     struct Tank {

@@ -687,6 +687,58 @@ void acoustics() {
     }
 }
 
+// Measure dissipation and dispersion of the production pipe integrator.
+// One full transit of a periodic, lossless duct returns every integer mode
+// to its initial phase in the linear acoustic solution.
+void acousticBandwidth() {
+    constexpr double length = 1.6;
+    constexpr double soundSpeed = 480.0;
+    constexpr double pressureAmplitude = 0.5;
+    const Primitive background{1.4 * atmosphere / (soundSpeed * soundSpeed),
+                               0, atmosphere, 0};
+    std::cout << "dx_m,frequency_hz,cells_per_wavelength,amplitude_db,phase_deg\n";
+    for (const int cells : {80, 160, 320, 640}) {
+        for (const int mode : {1, 2, 4, 8, 12, 16, 24, 32}) {
+            Pipe pipe(length, cells, 1, background);
+            pipe.left.type = pipe.right.type = BoundaryType::periodic;
+            const double c = background.soundSpeed();
+            const double k = 2 * pi * mode / length;
+            for (int i = 0; i < cells; ++i) {
+                const double p = pressureAmplitude * std::cos(k * (i + 0.5) * pipe.dx());
+                pipe.set(i, {background.rho + p / (c * c),
+                             p / (background.rho * c), background.p + p, 0});
+            }
+            const double duration = length / c;
+            double time = 0;
+            while (time < duration) {
+                const double dt = std::min(duration - time, pipe.stableStep());
+                check(pipe.stage(dt, true, StepLimit::prepareNext), "bandwidth probe stability");
+                pipe.commit();
+                time += dt;
+            }
+            double cosine = 0, sine = 0;
+            for (int i = 0; i < cells; ++i) {
+                const double phase = k * (i + 0.5) * pipe.dx();
+                const double p = (pipe.at(i).p - background.p) / pressureAmplitude;
+                cosine += 2 * p * std::cos(phase) / cells;
+                sine += 2 * p * std::sin(phase) / cells;
+            }
+            const double amplitude = std::hypot(cosine, sine);
+            const double phaseDegrees = std::atan2(sine, cosine) * 180 / pi;
+            check(std::isfinite(amplitude) && std::isfinite(phaseDegrees),
+                  "finite bandwidth probe");
+            if (cells == 640 && mode == 1) {
+                check(amplitude > 0.995 && std::abs(phaseDegrees) < 0.1,
+                      "resolved lossless acoustic mode");
+            }
+            std::cout << pipe.dx() << ',' << c * mode / length << ','
+                      << static_cast<double>(cells) / mode << ','
+                      << 20 * std::log10(std::max(amplitude, 1e-30)) << ','
+                      << phaseDegrees << '\n';
+        }
+    }
+}
+
 void geometryFlow() {
     const double forward = orifice(air, {air.rho * 0.4, 0, air.p * 0.4, 1}, 0.001);
     const double harder = orifice(air, {air.rho * 0.2, 0, air.p * 0.2, 1}, 0.001);
@@ -6192,6 +6244,10 @@ int main(int argc, char** argv) {
         if (argc<2||argc>3) throw std::runtime_error("expected path to V8 configuration and optional test mode");
         if(argc==3) {
             const std::string option=argv[2];
+            if(option=="--acoustic-bandwidth") {
+                acousticBandwidth();
+                return 0;
+            }
             if(option=="--physical-audio") {
                 physicalAudioTest();
                 std::cout << "Validation passed\n";

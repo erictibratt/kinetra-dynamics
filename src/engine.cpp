@@ -460,6 +460,29 @@ Primitive Engine::pipeProbe(int pipe,double cellFraction) const {
     return tube.at(static_cast<int>((tube.size()-1)*cellFraction));
 }
 
+ExhaustPathProbe Engine::exhaustPathProbe() const {
+    const auto acceptedMassFlow = [&](int index, bool left) {
+        const auto& pipe = pipes_[index];
+        const double faceArea = pipe.area(left ? 0 : pipe.size());
+#ifdef KINETRA_HAS_CUDA
+        if (device_) {
+            const auto& report = device_->report(static_cast<std::size_t>(index));
+            return (left ? report.leftFlux.mass : report.rightFlux.mass) * faceArea;
+        }
+#endif
+        return (left ? pipe.fluxLeft().mass : pipe.fluxRight().mass) * faceArea;
+    };
+    ExhaustPathProbe probe;
+    for (std::size_t i = 0; i < runners_.size(); ++i)
+        probe.runnerExitMassFlow[i] = acceptedMassFlow(runners_[i][1], false);
+    for (int bank = 0; bank < 2; ++bank) {
+        if (tails_[bank] < 0) continue;
+        probe.collectorPressure[bank] = collectors_[bank].state(config_.gasModel == 1).p;
+        probe.tailInletMassFlow[bank] = acceptedMassFlow(tails_[bank], true);
+    }
+    return probe;
+}
+
 int Engine::addPipe(PipeRole role, int number, double length, double diameter, Primitive initial) {
     const auto index = static_cast<int>(pipes_.size());
     pipes_.emplace_back(length, std::max(4, static_cast<int>(std::ceil(length / config_.dx))),
