@@ -324,16 +324,25 @@ float vnoise(vec3 p) {
     return mix(a, b, f.z);
 }
 float sampleNearShadow(vec3 p, float bias) {
+    // Rotated Vogel-disk PCF with Gaussian weights: smoother penumbra than an
+    // axis-aligned box grid at the same tap budget (9 low, 25 high/ultra).
+    int taps = (uNearPcfRadius >= 2) ? 25 : 9;
+    float spread = (uNearPcfRadius >= 2) ? 2.0 : 0.85;
+    float rot = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
     float sum = 0.0;
-    float count = 0.0;
-    for (int x = -2; x <= 2; ++x)
-        for (int y = -2; y <= 2; ++y) {
-            if (abs(x) > uNearPcfRadius || abs(y) > uNearPcfRadius) continue;
-            float depth = texture(uShadowMap, p.xy + vec2(float(x), float(y)) * uShadowTexel).r;
-            sum += (p.z - bias <= depth) ? 1.0 : 0.0;
-            count += 1.0;
-        }
-    return sum / max(count, 1.0);
+    float weight = 0.0;
+    for (int i = 0; i < 25; ++i) {
+        if (i >= taps) break;
+        float fi = float(i);
+        float r = sqrt((fi + 0.5) / float(taps));
+        float a = fi * 2.39996323 + rot;
+        vec2 o = vec2(cos(a), sin(a)) * (r * spread);
+        float depth = texture(uShadowMap, p.xy + o * uShadowTexel).r;
+        float w = exp(-2.2 * r * r);
+        sum += ((p.z - bias <= depth) ? 1.0 : 0.0) * w;
+        weight += w;
+    }
+    return sum / max(weight, 0.0001);
 }
 float sampleFarShadow(vec3 p, float bias) {
     float sum = 0.0;
@@ -358,7 +367,7 @@ float shadowVisibility(vec3 n) {
             vec2 edge = min(p.xy, vec2(1.0) - p.xy);
             nearWeight = (uUseFarShadow != 0) ? smoothstep(0.0, 0.16, min(edge.x, edge.y)) : 1.0;
             if (nearWeight > 0.001) {
-                float bias = max(0.00028, 0.00105 * (1.0 - ndl));
+                float bias = max(0.00026, 0.00100 * (1.0 - ndl));
                 nearVis = sampleNearShadow(p, bias);
             }
         }
@@ -377,27 +386,39 @@ float shadowVisibility(vec3 n) {
     }
     return (nearWeight > 0.999) ? nearVis : 1.0;
 }
+vec2 envBRDF(float rough, float nv) {
+    vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = rough * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return vec2(-1.04, 1.04) * a004 + r.zw;
+}
 vec3 environment(vec3 r, float rough) {
-    // Partly desaturated sky dome for reflections keeps metal and paint from
-    // taking on an excessive blue cast while preserving cool sky highlights.
-    vec3 baseSky = mix(uFogColor, vec3(dot(uFogColor, vec3(0.333)) * 1.08), 0.35);
-    vec3 horizonEnv = baseSky * 0.95 + vec3(0.050, 0.046, 0.040);
-    vec3 zenithEnv = mix(uSkyZenith * 2.2, vec3(0.19, 0.27, 0.40), 0.55);
-    float up = smoothstep(-0.12, 0.85, r.z);
+    // Partly desaturated analytical sky dome plus warm ground bounce and a sun
+    // lobe. Reflections stay neutral enough for metal to read clearly instead
+    // of taking on a uniform blue cast while preserving cool sky highlights.
+    float horizonLuma = dot(uFogColor, vec3(0.2126, 0.7152, 0.0722));
+    vec3 baseSky = mix(uFogColor, vec3(horizonLuma) * vec3(1.04, 1.01, 0.96), 0.52);
+    vec3 horizonEnv = baseSky * 0.95 + vec3(0.055, 0.050, 0.044);
+    vec3 zenithEnv = mix(uSkyZenith * 2.4, vec3(0.14, 0.20, 0.30), 0.58);
+    float up = smoothstep(-0.10, 0.85, r.z);
     vec3 sky = mix(horizonEnv, zenithEnv, up);
-    sky += horizonEnv * exp(-abs(r.z) * 5.0) * 0.22;
-    vec3 groundEnv = vec3(0.085, 0.080, 0.068) + baseSky * 0.10;
-    sky = mix(groundEnv, sky, smoothstep(-0.22, 0.02, r.z));
+    sky += horizonEnv * exp(-abs(r.z) * 5.0) * 0.25;
+    vec3 groundEnv = mix(vec3(0.075, 0.068, 0.058), vec3(0.050, 0.048, 0.046), smoothstep(0.0, 0.4, r.z))
+                   + baseSky * 0.10;
+    sky = mix(groundEnv, sky, smoothstep(-0.20, 0.03, r.z));
     float sd = max(dot(r, normalize(uLightDir)), 0.0);
-    float specPow = mix(700.0, 10.0, rough * rough);
-    sky += vec3(1.35, 1.18, 0.92) * pow(sd, specPow) * mix(4.5, 0.5, rough);
+    float specPow = mix(600.0, 8.0, rough * rough);
+    sky += vec3(1.30, 1.15, 0.92) * pow(sd, specPow) * mix(3.4, 0.42, rough);
     return sky;
 }
 vec3 irradiance(vec3 n) {
-    vec3 baseSky = mix(uFogColor, vec3(dot(uFogColor, vec3(0.333)) * 1.12), 0.40);
-    vec3 sky = mix(baseSky + vec3(0.06, 0.055, 0.045), mix(uSkyZenith * 2.4, vec3(0.27, 0.35, 0.48), 0.50),
+    float horizonLuma = dot(uFogColor, vec3(0.2126, 0.7152, 0.0722));
+    vec3 baseSky = mix(uFogColor, vec3(horizonLuma) * vec3(1.05, 1.02, 0.97), 0.50);
+    vec3 sky = mix(baseSky + vec3(0.065, 0.060, 0.050),
+                   mix(uSkyZenith * 2.2, vec3(0.22, 0.29, 0.40), 0.55),
                    smoothstep(0.0, 0.9, n.z));
-    vec3 ground = vec3(0.115, 0.105, 0.088) + uFogColor * 0.05;
+    vec3 ground = vec3(0.115, 0.105, 0.088) + uFogColor * 0.04;
     return mix(ground, sky, smoothstep(-0.25, 0.5, n.z));
 }
 vec3 directLight(vec3 n, vec3 v, vec3 l, vec3 diffuse, vec3 f0, vec3 radiance, float rough) {
@@ -459,25 +480,33 @@ void main() {
     vec3 f0 = mix(vec3(0.04), base, metal);
     vec3 diffuse = base * (1.0 - metal);
     float nv = max(dot(n, v), 0.001);
-    vec3 illuminated = diffuse * irradiance(n) * 0.46;
+    vec3 keyRadiance = vec3(4.8, 4.45, 3.95);
+    vec3 illuminated = diffuse * irradiance(n) * 0.50;
     vec3 r = reflect(-v, n);
-    vec3 envF = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - nv, 0.0, 1.0), 5.0);
-    float specOcc = mix(1.0, clamp(nv + 0.25, 0.0, 1.0), rough);
-    illuminated += environment(r, rough) * envF * mix(0.85, 0.35, rough) * specOcc;
+    vec2 envAb = envBRDF(rough, nv);
+    vec3 envSpec = f0 * envAb.x + vec3(envAb.y);
+    float specOcc = mix(1.0, clamp(nv * 0.55 + 0.45, 0.0, 1.0), rough);
+    illuminated += environment(r, rough) * envSpec * 0.92 * specOcc;
 
     float visibility = shadowVisibility(n);
-    illuminated += directLight(n, v, l, diffuse, f0, vec3(5.4, 5.0, 4.4), rough) * visibility;
-    // Cool fill light from the opposite side to keep dark mechanical parts readable.
-    illuminated += directLight(n, v, normalize(vec3(-0.55, 0.65, 0.35)), diffuse, f0, vec3(0.72, 0.86, 1.0), rough) * 0.38;
+    illuminated += directLight(n, v, l, diffuse, f0, keyRadiance, rough) * visibility;
+    // Cool fill from the opposite side keeps dark castings and the rear-mounted
+    // engine readable from orbit and chase cameras.
+    illuminated += directLight(n, v, normalize(vec3(-0.55, 0.65, 0.35)), diffuse, f0,
+                               vec3(0.72, 0.82, 0.98) * 0.44, rough);
+    // Subtle warm low rim separates frame and engine silhouettes without flattening.
+    illuminated += directLight(n, v, normalize(vec3(-0.62, -0.62, 0.20)), diffuse, f0,
+                               vec3(0.62, 0.44, 0.28) * 0.38, rough);
     if (clearcoat > 0.01) {
         vec3 ccF0 = vec3(0.04);
-        illuminated += directLight(n, v, l, vec3(0.0), ccF0, vec3(5.4, 5.0, 4.4), 0.06) * visibility * clearcoat;
-        illuminated += environment(r, 0.06) * (ccF0 + (vec3(1.0) - ccF0) * pow(1.0 - nv, 5.0)) * clearcoat * 0.8;
+        illuminated += directLight(n, v, l, vec3(0.0), ccF0, keyRadiance, 0.06) * visibility * clearcoat;
+        vec3 ccEnv = environment(r, 0.06) * (ccF0 + (vec3(1.0) - ccF0) * pow(1.0 - nv, 5.0));
+        illuminated += ccEnv * clearcoat * 0.72;
     }
     illuminated += base * emissive * 3.2;
     float fog = clamp(1.0 - exp(-length(uEye - vWorld) * uFogDensity), 0.0, 0.88);
     illuminated = mix(illuminated, uFogColor, fog);
-    if (uDirectOutput != 0) illuminated = srgb(film(illuminated * 0.82));
+    if (uDirectOutput != 0) illuminated = srgb(film(illuminated * 0.88));
     frag = vec4(illuminated, vColor.a * uAlpha);
 }
 )GLSL";
@@ -565,7 +594,7 @@ void main() {
         col = mix(col, cloudCol, wisp * 0.26);
     }
     col = mix(col, uHorizon * 0.55, smoothstep(0.0, -0.18, h));
-    if (uDirect != 0) col = srgb(film(col * 0.82));
+    if (uDirect != 0) col = srgb(film(col * 0.88));
     frag = vec4(col, 1.0);
 }
 )GLSL";
@@ -1222,7 +1251,7 @@ struct CameraSettings {
     int mode{};
     float orbitYaw{2.35f};
     float orbitPitch{0.30f};
-    float orbitDistance{5.8f};
+    float orbitDistance{5.30f};
 };
 
 class Renderer {
@@ -1558,7 +1587,9 @@ public:
         const V3 lightDir = unit(V3{0.45f, -0.55f, 0.78f});
         const V3 shadowCenter = carPosition + V3{0, 0, 0.15f};
         const M4 lightView = M4::lookAt(shadowCenter + lightDir * 26.0f, shadowCenter, V3{0, 0, 1});
-        const M4 lightProjection = M4::ortho3D(-5.0f, 5.0f, -5.0f, 5.0f, 18.0f, 36.0f);
+        // Tighter near cascade around the car: +26% finer shadow texels while
+        // retaining margin for all views, wheel articulation and vehicle roll.
+        const M4 lightProjection = M4::ortho3D(-3.8f, 3.8f, -3.8f, 3.8f, 18.0f, 34.0f);
         const M4 lightVP = lightProjection * lightView;
         const V3 farCenter = carPosition + V3{0, 0, 0.20f};
         const M4 farLightView = M4::lookAt(farCenter + lightDir * 72.0f, farCenter, V3{0, 0, 1});
@@ -2075,8 +2106,8 @@ private:
         }
         // Chase camera with gentle smoothing, framed close enough to read the
         // engine, exhaust, driveline and suspension while driving.
-        const V3 desired = local({-5.4, 0.0, 1.85});
-        const V3 lookTarget = local({0.75, 0.0, 0.30});
+        const V3 desired = local({-4.6, 0.0, 1.62});
+        const V3 lookTarget = local({0.45, 0.0, 0.26});
         if (!cameraInitialized_) {
             smoothedEye_ = desired;
             smoothedTarget_ = lookTarget;
@@ -2088,6 +2119,7 @@ private:
         result.eye = smoothedEye_;
         result.target = smoothedTarget_;
         result.up = {0, 0, 1};
+        result.fov = 0.95f;
         return result;
     }
 
@@ -2107,27 +2139,44 @@ private:
         const float yaw = static_cast<float>(frame.vehicle.yaw);
         const float c = std::cos(yaw), s = std::sin(yaw);
         const V3 n{0, 0, 1};
-        const Color core{0.0f, 0.0f, 0.0f, 0.46f};
+        const Color core{0.0f, 0.0f, 0.0f, 0.36f};
         const Color edge{0.0f, 0.0f, 0.0f, 0.0f};
         const int segments = 28;
         const float rx = 2.62f, ry = 1.30f;
-        auto pt = [&](float radius, float a) {
-            const float lx = rx * radius * std::cos(a), ly = ry * radius * std::sin(a);
-            return V3{x + c * lx - s * ly, y + s * lx + c * ly, z};
+        auto radialPatch = [&](V3 center, float extentX, float extentY, float inner,
+                               const Color& centerColor, int steps) {
+            auto localPoint = [&](float radius, float a) {
+                const float px = extentX * radius * std::cos(a);
+                const float py = extentY * radius * std::sin(a);
+                return V3{center.x + c * px - s * py, center.y + s * px + c * py, z};
+            };
+            for (int i = 0; i < steps; ++i) {
+                const float a0 = 6.2831853f * i / steps;
+                const float a1 = 6.2831853f * (i + 1) / steps;
+                const V3 in0 = localPoint(inner, a0), in1 = localPoint(inner, a1);
+                const V3 out0 = localPoint(1.0f, a0), out1 = localPoint(1.0f, a1);
+                b.vertex(center, n, centerColor);
+                b.vertex(in0, n, centerColor);
+                b.vertex(in1, n, centerColor);
+                b.vertex(in0, n, centerColor);
+                b.vertex(out0, n, edge);
+                b.vertex(out1, n, edge);
+                b.vertex(in0, n, centerColor);
+                b.vertex(out1, n, edge);
+                b.vertex(in1, n, centerColor);
+            }
         };
-        for (int i = 0; i < segments; ++i) {
-            const float a0 = 6.2831853f * i / segments, a1 = 6.2831853f * (i + 1) / segments;
-            const V3 in0 = pt(0.58f, a0), in1 = pt(0.58f, a1);
-            const V3 out0 = pt(1.0f, a0), out1 = pt(1.0f, a1);
-            b.vertex({x, y, z}, n, core);
-            b.vertex(in0, n, core);
-            b.vertex(in1, n, core);
-            b.vertex(in0, n, core);
-            b.vertex(out0, n, edge);
-            b.vertex(out1, n, edge);
-            b.vertex(in0, n, core);
-            b.vertex(out1, n, edge);
-            b.vertex(in1, n, core);
+        radialPatch({x, y, z}, rx, ry, 0.58f, core, segments);
+        // Soft tire contact patches ground each wheel and deepen the shared
+        // ambient shadow directly under the tread footprint.
+        const Color contactColor{0.0f, 0.0f, 0.0f, 0.30f};
+        const float axles[2]{static_cast<float>(config_.cgToFront), -static_cast<float>(config_.cgToRear)};
+        for (float axle : axles) {
+            for (float side : {-1.0f, 1.0f}) {
+                const float ly = side * static_cast<float>(0.5 * config_.trackWidth);
+                const V3 center{x + c * axle - s * ly, y + s * axle + c * ly, z};
+                radialPatch(center, 0.34f, axle > 0.0f ? 0.19f : 0.22f, 0.38f, contactColor, 18);
+            }
         }
     }
 

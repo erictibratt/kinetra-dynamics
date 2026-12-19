@@ -876,3 +876,136 @@ caliper +0.34k) and still held the 60 FPS pacing target on this host; slower
 GPUs should use reduced/minimal LOD or lower quality. The tire mesh was left
 unchanged to preserve its existing continuous tread/sidewall profile and
 budget.
+## Rendering finish, material response and post polish (Phase 5, 2026-12-19)
+
+Phase 5 is a rendering-only finish pass over the existing exposed vehicle
+model: it changes the shared material palette, scene lighting/environment,
+near shadow fit/PCF, contact shading, post/tone-map settings and modest
+orbit/chase camera framing. No geometry contracts, part IDs, header metrics,
+wheel poses, LOD vertex counts, physics/tire/track/engine/ECU/audio behavior,
+HUD layout, camera modes/controls or external assets changed. Only
+`src/vehicle_visual_library.cpp` (palette values), `src/drive_desktop.cpp`
+(shaders, contact patches, near shadow cascade, camera framing) and
+`src/drive_graphics_post.hpp` (quality settings/bias) were edited; no
+`out/` binary was installed or committed.
+
+### Rendering and material changes
+
+- **Shared palette (`vehicleVisualMaterialPalette()`):** satin neutral
+  aluminium frame (`0.52/0.54/0.57`, rough `0.34`, metal `0.90`, clearcoat
+  `0.10`), duller darker cast aluminium (`0.28/0.30/0.32`, rough `0.52`,
+  metal `0.80`), dark gunmetal-like cast iron (`0.085/0.092/0.102`, rough
+  `0.62`, metal `0.72`), neutral machined steel (`0.33/0.355/0.38`, rough
+  `0.30`, metal `0.92`), heat-tinted satin stainless exhaust
+  (`0.50/0.39/0.27`, rough `0.31`, metal `0.91`), titanium, dielectric
+  rubber (`rough 0.90`) and now non-metallic dielectric heat wrap
+  (`0.34/0.30/0.24`, rough `0.86`, metal `0.0`) so wrapped exhaust sections
+  read as cloth rather than metal. Carbon fibre, bronze, chrome, glass,
+  metallic clearcoat paint and ceramic-red caliper values were retuned for
+  controlled highlights. All 14 IDs, order, lookup/fallback behavior and
+  central palette usage across presets are unchanged.
+- **Lighting/environment:** adds a split-sum environment BRDF (`envBRDF`)
+  with a softer roughness-aware specular occlusion; the analytical
+  sky/ground reflection dome is partly desaturated (less uniform blue cast),
+  with a warm ground bounce, horizon band and softened sun lobe. Key sun
+  radiance was reduced from `(5.4,5.0,4.4)` to `(4.8,4.45,3.95)`, a slightly
+  stronger cool fill keeps castings/engine readable from orbit/chase, and a
+  subtle warm low rim separates frame/engine silhouettes. Ambient hemisphere
+  irradiance weight rose `0.46 -> 0.50`; clearcoat uses the same key radiance
+  and a slightly lower environment weight (`0.8 -> 0.72`). Sky/fog colors and
+  procedural sky structure are unchanged.
+- **Shadows/contact:** near cascade half-extent tightened from `+/-5.0 m` to
+  `+/-3.8 m` (depth `18..34 m`), giving ~26% finer shadow texels on the same
+  map; near PCF is a per-pixel rotated Vogel disk with Gaussian weights
+  (25 taps high/ultra, 9 low/medium) and slightly tighter bias. The shared
+  ground shadow ellipse core alpha was eased (`0.46 -> 0.36`) and four soft
+  tire-contact patches (core `0.30`, fading to zero) ground each wheel.
+- **Post/tone mapping:** ACES exposure `0.84 -> 0.88`, saturation slightly
+  eased (`1.02/1.04/1.05/1.07` for low/medium/high/ultra), bloom threshold
+  raised to reduce haze around metal highlights (`1.00/1.02/0.98/0.94`) with
+  slightly lower strength (`0.14/0.20/0.23` medium/high/ultra), SSAO radius
+  reduced and strength raised (`0.40/0.38/0.36` radius,
+  `0.68/0.82/0.88` strength, bias `0.022 -> 0.014`), sharpen/vignette
+  `0.00/0.10/0.12/0.15` and `0.00/0.08/0.12/0.14`. Direct-output fallback
+  filmic exposure was aligned to `0.88`; quality fields, fallbacks and logs
+  are unchanged.
+- **Composition:** orbit default distance tightened `5.8 -> 5.30 m`; chase
+  camera moved closer/lower (`(-5.4,0,1.85)` -> `(-4.6,0,1.62)`, look target
+  `(0.45,0,0.26)`, fov `0.95`) so the whole vehicle, wheels and driveline
+  fill more of the scene region. Front and engine hero camera definitions,
+  all camera modes, controls, smoothing, projection HUD offset and HUD layout
+  are unchanged.
+
+### Validation and measurements
+
+- **CPU build/tests:**
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 199.98 s, `vehicle_physics` 1.39 s,
+  `visual_model` 6.34 s, `engine_operations` 7.08 s; total 214.81 s).
+- **Zero-load parity:** `build/release/kinetra_cli.exe --config configs/v8.json
+  --scenario start --seconds 2.4 --threads 4 --trace captures/phase5-zero-load.csv`
+  produced `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Five-preset engine captures** (3 s, 10 threads, autopilot, engine camera,
+  `--hide-dyno --hide-gauges`) in ignored `captures/phase5-polish/` all pass
+  `python scripts/validate_vehicle_geometry.py captures/phase5-polish`:
+  V8 `60.23 FPS`/physics `0.9968x`; V8 single-intake `59.85`/`0.9993x`;
+  boxer6 `60.36`/`1.000x`; inline4 `60.35`/`1.000x`; inline6
+  `60.36`/`0.9997x`; all zero audio starvation/drains and empty errors.
+  Header metrics and LOD/geometry counts are exact Phase 0-4 values:
+  gaps/bends `9.00/53.35`, `9.00/53.35`, `4.35/55.21`, `11.53/46.34`,
+  `11.43/46.08 mm` (`8/2, 8/2, 6/2, 4/1, 6/2` primaries/collectors);
+  parts `471/468/441/390/441`, materials `14`, static vertices
+  `557964/550884/496908/408732/489324`, wheel `30468`, tire `23184`,
+  caliper `4488`. V8 AWD LOD static remains `557964/283224/184854`, dynamic
+  `149556/83580/62940`; wheel `30468/17934/11904`, caliper
+  `4488/2640/2004`.
+- **V8 views** (4 s, 10 threads) in ignored `captures/phase5-polish-views/`:
+  front `60.19 FPS`/`0.9968x`, orbit `60.04`/`0.9980x`, chase
+  `60.16`/`0.9933x`, engine `60.25`/`0.9975x`; all `visual_lod=full`, zero
+  starvation/drains, empty errors. A medium-quality orbit capture
+  (`--quality medium`) logged `visual_lod=reduced`,
+  `visual_static_vertices=283224`, wheel `17934`, caliper `2640`, render size
+  `1793x1086`, `60.35 FPS`/`1.000x`, zero starvation. All four views plus
+  the five engine views were visually inspected for material contrast,
+  contact grounding, shadow fit, HUD readability and artifacts.
+- **Measured image check:** on the V8 engine-camera scene crop, near-white
+  clipped pixels (`max RGB >= 250`) fell from `0.35%` (Phase 4) to `0.12%`
+  while mean saturation eased `0.29 -> 0.23`; no crushed-black increase
+  (`black 0.10% -> 0.11%`). Cast iron pan/crankcase, satin frame, stainless
+  headers and cloth-like wrap are visibly distinct in engine/orbit/front
+  views; no wheel or exhaust geometry moved.
+
+### Reproduce
+
+    ./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release
+    build/release/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase5-zero-load.csv
+    Get-FileHash captures/phase5-zero-load.csv -Algorithm SHA256
+    $dir = (New-Item -ItemType Directory -Force captures/phase5-polish).FullName
+    $exe = (Resolve-Path 'build/release/kinetra_drive.exe').Path
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $dir "$preset.bmp"),(Join-Path $dir "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $preset" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase5-polish
+
+For the V8 views, repeat the capture loop over `front`, `orbit`, `chase`
+and `engine` at 4 s into `captures/phase5-polish-views/`, plus a medium orbit
+capture with `--quality medium`.
+
+### Caveats
+
+The environment is still an analytical procedural sky/ground dome plus sun
+lobe, not an HDRI, ray-traced reflection or reflection probe; SSAO remains
+half-resolution screen-space occlusion with a depth-aware blur; shadows remain
+two car-following cascades. The tighter near cascade (+/-3.8 m) covers the
+vehicle, wheels, driveline and local track/wall geometry with margin, but
+unseen custom vehicle extensions beyond ~3.8 m from the car center would fall
+outside it. Palette/material changes alter deterministic vertex color/roughness/
+metal/clearcoat fields only, not geometry, part IDs or header metrics. Some
+capture runs on the shared host showed transient scheduling contention
+(reduced FPS/physics or starved audio); the clean sequential reruns reported
+above passed all gates and were the ones inspected.

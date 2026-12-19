@@ -31,18 +31,18 @@ struct GraphicsQualitySettings {
 inline GraphicsQualitySettings graphicsQualitySettings(GraphicsQuality quality) {
     switch (quality) {
     case GraphicsQuality::low:
-        return {"low", 1.0f, false, 8, 0.50f, 0.0f, false, 0.95f, 0.0f, false, 1024, 1, 0,
-                0.0f, 0.0f, 0.84f, 1.05f};
+        return {"low", 1.0f, false, 8, 0.40f, 0.0f, false, 1.00f, 0.0f, false, 1024, 1, 0,
+                0.0f, 0.0f, 0.88f, 1.02f};
     case GraphicsQuality::medium:
-        return {"medium", 1.25f, true, 8, 0.46f, 0.58f, true, 0.95f, 0.16f, true, 2048, 1, 1,
-                0.0f, 0.10f, 0.84f, 1.07f};
+        return {"medium", 1.25f, true, 8, 0.40f, 0.68f, true, 1.02f, 0.14f, true, 2048, 1, 1,
+                0.05f, 0.08f, 0.88f, 1.04f};
     case GraphicsQuality::ultra:
-        return {"ultra", 2.0f, true, 24, 0.42f, 0.76f, true, 0.88f, 0.24f, true, 4096, 2, 2,
-                0.14f, 0.16f, 0.84f, 1.09f};
+        return {"ultra", 2.0f, true, 24, 0.36f, 0.88f, true, 0.94f, 0.23f, true, 4096, 2, 2,
+                0.15f, 0.14f, 0.88f, 1.07f};
     case GraphicsQuality::high:
     default:
-        return {"high", 1.5f, true, 16, 0.44f, 0.70f, true, 0.90f, 0.21f, true, 2048, 2, 1,
-                0.11f, 0.14f, 0.84f, 1.08f};
+        return {"high", 1.5f, true, 16, 0.38f, 0.82f, true, 0.98f, 0.20f, true, 2048, 2, 1,
+                0.12f, 0.12f, 0.88f, 1.05f};
     }
 }
 
@@ -431,7 +431,7 @@ public:
             gl_->UniformMatrix4fv(uSsaoProjection_, 1, GL_FALSE, projection.m);
             gl_->UniformMatrix4fv(uSsaoInvProjection_, 1, GL_FALSE, invProjection.m);
             gl_->Uniform1f(uSsaoRadius_, settings_.aoRadius);
-            gl_->Uniform1f(uSsaoBias_, 0.022f);
+            gl_->Uniform1f(uSsaoBias_, 0.014f);
             gl_->Uniform1i(uSsaoSamples_, settings_.ssaoSamples);
             glDrawArrays(GL_TRIANGLES, 0, 3);
 

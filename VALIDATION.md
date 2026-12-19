@@ -948,3 +948,65 @@ or committed.
   An initial parallel zero-load + capture run overlapped an unrelated leftover
   `out/kinetra_drive.exe` process and logged degraded pacing; clean sequential
   reruns reported above pass all gates. `out/` was not changed or installed.
+
+## Rendering finish, material response and post polish (Phase 5, 2026-12-19)
+
+Phase 5 is renderer-only finish work in `src/vehicle_visual_library.cpp`
+(palette), `src/drive_desktop.cpp` (scene shader/lighting/environment,
+contact patches, near shadow cascade/PCF, orbit/chase framing) and
+`src/drive_graphics_post.hpp` (quality settings/SSAO bias). No geometry,
+part IDs, header metrics, wheel poses, LOD counts, HUD layout, camera
+modes/controls or physics/tire/track/engine/ECU/audio behavior changed, and
+no external assets/textures were added.
+
+- **Rendering changes:** satin neutral aluminium (`0.52/0.54/0.57`, rough
+  `0.34`, metal `0.90`, cc `0.10`), duller cast aluminium
+  (`0.28/0.30/0.32`, rough `0.52`, metal `0.80`), dark gunmetal cast iron
+  (`0.085/0.092/0.102`, rough `0.62`, metal `0.72`), neutral steel, satin
+  heat-tinted stainless exhaust, dielectric rubber/heat wrap (`heat_wrap`
+  metal `0.0`, rough `0.86`), and retuned carbon/bronze/chrome/glass/paint/
+  caliper values in the central 14-ID palette. Scene shader adds split-sum
+  `envBRDF` specular, a less blue partly desaturated analytical sky/ground
+  environment with warm ground bounce, lower key radiance `(4.8,4.45,3.95)`,
+  slightly stronger cool fill, subtle warm low rim, ambient weight `0.50` and
+  clearcoat env weight `0.72`. Near shadow half-extent tightened `±5 -> ±3.8 m`
+  (`18..34 m` depth) with rotated Vogel-disk Gaussian PCF (25 taps
+  high/ultra, 9 low/medium). Ground shadow core alpha eased `0.46 -> 0.36`
+  with four soft tire-contact patches (core `0.30`). Post settings:
+  exposure `0.84 -> 0.88`, saturation `1.02/1.04/1.05/1.07`, bloom threshold
+  `1.00/1.02/0.98/0.94` and strength `0.14/0.20/0.23`, SSAO radius
+  `0.40/0.38/0.36`, strength `0.68/0.82/0.88`, bias `0.022 -> 0.014`,
+  sharpen/vignette `0.00/0.10/0.12/0.15` and `0.00/0.08/0.12/0.14`; fallback
+  direct-output filmic exposure aligned to `0.88`. Orbit distance
+  `5.8 -> 5.30 m`; chase moved closer/lower (`(-4.6,0,1.62)`, target
+  `(0.45,0,0.26)`, fov `0.95`); front/engine cameras, all controls and HUD
+  layout unchanged.
+- **CPU build/tests:** `./scripts/build.ps1 -Test -ToolchainRoot
+  '../Fluid Sim 3D/.tools' -BuildDirectory build/release` passed **4/4**
+  (`validation` 199.98 s, `vehicle_physics` 1.39 s, `visual_model` 6.34 s,
+  `engine_operations` 7.08 s; total 214.81 s).
+- **Zero-load parity:** V8 `start` 2.4 s trace `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Geometry captures:** five three-second engine-camera captures in ignored
+  `captures/phase5-polish/` pass `scripts/validate_vehicle_geometry.py` at
+  `59.85-60.36 FPS`, physics `0.9968-1.000x`, zero starvation/drains, empty
+  errors. Header gaps/bends remain `9.00/53.35`, `9.00/53.35`, `4.35/55.21`,
+  `11.53/46.34`, `11.43/46.08 mm` (`8/2, 8/2, 6/2, 4/1, 6/2`); part counts
+  `471/468/441/390/441`, materials `14`; static vertices
+  `557964/550884/496908/408732/489324`, wheel `30468`, tire `23184`, caliper
+  `4488`; V8 AWD LOD static/dynamic `557964/283224/184854` and
+  `149556/83580/62940`, wheel `30468/17934/11904`, caliper
+  `4488/2640/2004` unchanged. Four-second V8 views in ignored
+  `captures/phase5-polish-views/` logged front `60.19 FPS`/`0.9968x`, orbit
+  `60.04`/`0.9980x`, chase `60.16`/`0.9933x`, engine `60.25`/`0.9975x`, all
+  `visual_lod=full`, zero starvation/drains, empty errors; medium orbit logged
+  `visual_lod=reduced`, `visual_static_vertices=283224`, wheel `17934`,
+  caliper `2640`, `60.35 FPS`/`1.000x`, zero starvation. On the V8 engine scene
+  crop, clipped near-white pixels (`max RGB >= 250`) fell `0.35% -> 0.12%`
+  with mean saturation `0.29 -> 0.23` and black share `0.10% -> 0.11%`.
+- **Caveats:** procedural dome/screen-space AO two-cascade shadows remain
+  approximations (no HDRI/reflection probe/ray tracing); tighter ±3.8 m near
+  cascade assumes vehicle/local geometry within its bounds; shared-host
+  capture retries due to transient scheduling contention were discarded in
+  favor of the clean sequential runs above. `out/` was not changed/installed.

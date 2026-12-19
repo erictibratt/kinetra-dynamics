@@ -12,21 +12,24 @@ Color materialWithAlpha(float r, float g, float b, float rough, float metal, flo
     return material(r, g, b, rough, metal, alpha, clearcoat, emissive);
 }
 
+// Phase 5 palette: satin silica/aluminium frame vs. duller cast aluminium and
+// dark gunmetal cast iron, neutral machined steel, heat-tinted satin stainless,
+// dielectric heat wrap and rubber, and controlled clearcoat highlights.
 const std::array<VehicleVisualMaterialDefinition, 14> kPalette{{
-    {"aluminium",         material(0.50f, 0.55f, 0.61f, 0.29f, 0.92f, 1.0f, 0.20f, 0.0f)},
-    {"cast_aluminium",    material(0.35f, 0.39f, 0.43f, 0.41f, 0.85f)},
-    {"cast_iron",         material(0.18f, 0.20f, 0.22f, 0.50f, 0.80f)},
-    {"steel",             material(0.30f, 0.34f, 0.38f, 0.27f, 0.92f, 1.0f, 0.08f, 0.0f)},
-    {"stainless_exhaust", material(0.50f, 0.36f, 0.22f, 0.32f, 0.90f, 1.0f, 0.12f, 0.0f)},
-    {"titanium",          material(0.46f, 0.45f, 0.42f, 0.28f, 0.93f, 1.0f, 0.15f, 0.0f)},
-    {"rubber",            material(0.018f, 0.020f, 0.023f, 0.94f, 0.0f)},
-    {"carbon_fibre",      material(0.055f, 0.060f, 0.070f, 0.38f, 0.22f, 1.0f, 0.45f, 0.0f)},
-    {"bronze",            material(0.58f, 0.32f, 0.12f, 0.28f, 0.90f, 1.0f, 0.15f, 0.0f)},
-    {"chrome",            material(0.78f, 0.82f, 0.86f, 0.12f, 0.98f, 1.0f, 0.35f, 0.0f)},
-    {"glass",             materialWithAlpha(0.55f, 0.66f, 0.72f, 0.05f, 0.0f, 0.28f, 0.60f, 0.0f)},
-    {"paint_clearcoat",   material(0.34f, 0.37f, 0.41f, 0.18f, 0.65f, 1.0f, 0.80f, 0.0f)},
-    {"ceramic_brake",     material(0.78f, 0.035f, 0.025f, 0.24f, 0.35f, 1.0f, 0.85f, 0.0f)},
-    {"heat_wrap",         material(0.40f, 0.35f, 0.29f, 0.40f, 0.85f)},
+    {"aluminium",         material(0.52f, 0.54f, 0.57f, 0.34f, 0.90f, 1.0f, 0.10f, 0.0f)},
+    {"cast_aluminium",    material(0.28f, 0.30f, 0.32f, 0.52f, 0.80f)},
+    {"cast_iron",         material(0.085f, 0.092f, 0.102f, 0.62f, 0.72f)},
+    {"steel",             material(0.33f, 0.355f, 0.38f, 0.30f, 0.92f, 1.0f, 0.04f, 0.0f)},
+    {"stainless_exhaust", material(0.50f, 0.39f, 0.27f, 0.31f, 0.91f, 1.0f, 0.10f, 0.0f)},
+    {"titanium",          material(0.40f, 0.41f, 0.43f, 0.34f, 0.90f, 1.0f, 0.10f, 0.0f)},
+    {"rubber",            material(0.018f, 0.019f, 0.022f, 0.90f, 0.0f)},
+    {"carbon_fibre",      material(0.045f, 0.050f, 0.060f, 0.40f, 0.18f, 1.0f, 0.35f, 0.0f)},
+    {"bronze",            material(0.55f, 0.31f, 0.13f, 0.32f, 0.88f, 1.0f, 0.10f, 0.0f)},
+    {"chrome",            material(0.78f, 0.81f, 0.84f, 0.10f, 0.98f, 1.0f, 0.22f, 0.0f)},
+    {"glass",             materialWithAlpha(0.52f, 0.64f, 0.70f, 0.05f, 0.0f, 0.28f, 0.55f, 0.0f)},
+    {"paint_clearcoat",   material(0.24f, 0.27f, 0.32f, 0.20f, 0.55f, 1.0f, 0.85f, 0.0f)},
+    {"ceramic_brake",     material(0.62f, 0.028f, 0.020f, 0.27f, 0.28f, 1.0f, 0.80f, 0.0f)},
+    {"heat_wrap",         material(0.34f, 0.30f, 0.24f, 0.86f, 0.0f)},
 }};
 
 constexpr std::array<VehicleVisualLodSettings, 3> kLodSettings{{
