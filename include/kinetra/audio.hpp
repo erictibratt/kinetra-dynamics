@@ -60,6 +60,29 @@ struct AudioOptions {
     double outletRadiationGain{defaultOutletRadiationGain};
     double exhaustJetNoiseGain{defaultExhaustJetNoiseGain};
     double intakeNoiseGain{defaultIntakeNoiseGain};
+    // Dynamics experiment (legacy mastering only): scale the legacy AGC gain
+    // correction in dB around a shared calibrated base gain. 1.0 is exactly the
+    // existing legacy/current-standard AGC; 0.0 is a fixed gain at agcBaseGain.
+    // The effective gain is agcBaseGain * (agcGain / agcBaseGain)^weight.
+    double agcCorrectionWeight{1.0};
+    double agcBaseGain{defaultExhaustStaticGain};
+    // Resonance trial: opt-in gain/Q adjustment of the dominant 430 Hz mode in
+    // the procedural exhaust impulse response (defaults leave the IR identical).
+    double proceduralMode430GainDb{0.0};
+    double proceduralMode430QScale{1.0};
+    // Detail experiments: linear layer gains for the non-exhaust base mix and
+    // the valve-seat impulse component of the mechanical structural layer.
+    double mechanicalLayerGain{1.0};
+    double intakeLayerGain{1.0};
+    double turbulenceLayerGain{1.0};
+    double valveSeatGain{1.0};
+    // Independent load-dependent layer mixing usable with legacy flow noise.
+    bool loadDependentIntakeMix{false};
+    bool loadDependentMechanicalMix{false};
+    // Opt-in gentle shutdown tail: keep the state gate open through the actual
+    // spin-down to 30 RPM and release with a smooth 0.80 s fade so the
+    // mechanical/modal ring-out is not cut abruptly.
+    bool shutdownTail{false};
 };
 
 // Renderer-independent acoustic topology derived from EngineConfig. The legacy
@@ -191,6 +214,18 @@ struct AudioFrames {
     int count{};
 };
 
+// Optional diagnostic stage/layer capture, filled only when a non-null pointer
+// is passed to Acoustics::update(). rawSource/preIr/postIr carry bank 0 on the
+// left channel and bank 1 on the right channel; postMastering/baseMix/finalMix
+// are the stereo ear signals before/after the final soft limiter.
+struct AudioStemFrames {
+    std::array<AudioFrame, 8> rawSource{}, preIr{}, postIr{};
+    std::array<AudioFrame, 8> postMastering{}, baseMix{}, finalMix{};
+};
+inline constexpr int audioStemCount = 6;
+inline constexpr std::array<const char*, audioStemCount> audioStemNames{
+    "raw-exhaust", "pre-ir", "post-ir", "post-mastering", "base-mix", "final-mix"};
+
 // Inline and boxer even-fire six-cylinder engines use two logical 3-cylinder
 // exhaust groups whose pulses must combine evenly into the 3rd-order tone.
 [[nodiscard]] inline bool inlineEvenFireLayout(const EngineConfig& config) {
@@ -219,8 +254,10 @@ public:
     // legacy constructor arguments used by the CLI/desktop applications.
     Acoustics(const EngineConfig& config, int sampleRate = 48000, double listenerDistance = 1.65,
               double listenerOffset = 0, const AudioOptions& options = {});
-    // Sample intervals must not exceed 1 / 30000 s.
-    AudioFrames update(const EngineState& state, AudioMix layers = {});
+    // Sample intervals must not exceed 1 / 30000 s. Passing a non-null stem
+    // capture fills diagnostic stage/layer frames without changing output.
+    AudioFrames update(const EngineState& state, AudioMix layers = {},
+                       AudioStemFrames* stems = nullptr);
     [[nodiscard]] int rate() const { return sampleRate_; }
     void setExhaustSource(ExhaustSource source) { options_.exhaustSource = source; exhaustSource_ = source; }
     [[nodiscard]] ExhaustSource exhaustSource() const { return options_.exhaustSource; }
@@ -235,7 +272,8 @@ public:
     void resetStartupGate();
     [[nodiscard]] StartupGateState startupGateState() const { return gateState_; }
     [[nodiscard]] double startupGateGain() const {
-        return options_.startupGate == StartupGateMode::legacy ? runGate_ : candidateGate_;
+        if (options_.startupGate == StartupGateMode::legacy) return runGate_;
+        return shutdownTailActive_ ? smoothGate(candidateGate_) : candidateGate_;
     }
     // Loads a mono or stereo PCM/float WAV impulse response, resamples it to
     // the output rate, trims trailing silence and peak-normalizes it.
@@ -287,6 +325,10 @@ private:
     static constexpr int firLength = 47;
     static constexpr int delayLength = 4096;
     static constexpr int outputDelayLength = 4096;
+    static double smoothGate(double x) {
+        const double t = std::clamp(x, 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
+    }
     AudioFrame sample(const std::array<double, 5>& values, const std::array<double, 4>& speed, AudioMix layers,
                       double time);
     [[nodiscard]] double gridNoise(int slot, std::uint32_t seed, double time);
@@ -331,11 +373,12 @@ private:
     std::array<double, 6> gridNoisePrev_{}, gridNoiseNext_{};
     std::array<bool, 6> gridNoiseInit_{};
     std::array<std::array<OrderNotch, 2>, 2> exhaustNotch_{};
-    double exhaustLevelPeak_{}, exhaustLevelGain_{};
+    double exhaustLevelPeak_{}, exhaustLevelGain_{}, effectiveGain_{};
     double runGate_{}, runHold_{};
     bool runLatched_{}, firstUpdate_{true};
     StartupGateState gateState_{StartupGateState::off};
     double gateTarget_{}, candidateGate_{};
+    bool shutdownTailActive_{false};
     std::array<Butterworth4, 2> outputLowpass_{};
     // Diagnostic accumulators.
     double diagRawPeak_{}, diagMasteredPeak_{}, diagOutputPeak_{};

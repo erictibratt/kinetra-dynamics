@@ -4492,6 +4492,467 @@ void audioRealismCandidates(const std::filesystem::path& configDir) {
     }
 }
 
+void audioFidelityExperiments(const std::filesystem::path& configDir) {
+    const auto v8 = loadConfig(configDir / "v8.json");
+    const auto inline4 = loadConfig(configDir / "inline4.json");
+    constexpr double dt48 = 1.0 / 48000.0;
+    auto makeState = [](double rpm, double time) {
+        EngineState state;
+        state.cylinderCount = 4;
+        state.cylinderBank.fill(0);
+        state.exhaustRunnerLength = 0.34;
+        state.exhaustTailLength = 1.24;
+        state.exhaustOutletRadius = 0.0355;
+        state.omega = rpm * 2.0 * pi / 60.0;
+        state.time = time;
+        return state;
+    };
+    // Option validation/rejection for the new fidelity experiment controls.
+    {
+        const auto rejected = [](const AudioOptions& options) {
+            try { validateAudioOptions(options); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        AudioOptions bad;
+        bad.agcCorrectionWeight = -0.1;
+        check(rejected(bad), "reject negative AGC correction weight");
+        bad = AudioOptions{}; bad.agcCorrectionWeight = 1.1;
+        check(rejected(bad), "reject AGC correction weight above one");
+        bad = AudioOptions{}; bad.agcCorrectionWeight = std::numeric_limits<double>::quiet_NaN();
+        check(rejected(bad), "reject NaN AGC correction weight");
+        bad = AudioOptions{}; bad.agcBaseGain = 0.0;
+        check(rejected(bad), "reject non-positive AGC base gain");
+        bad = AudioOptions{}; bad.proceduralMode430GainDb = -30.0;
+        check(rejected(bad), "reject out-of-range procedural 430 Hz gain");
+        bad = AudioOptions{}; bad.proceduralMode430GainDb = 20.0;
+        check(rejected(bad), "reject high procedural 430 Hz gain");
+        bad = AudioOptions{}; bad.proceduralMode430QScale = 0.0;
+        check(rejected(bad), "reject non-positive procedural 430 Hz Q scale");
+        bad = AudioOptions{}; bad.proceduralMode430QScale = 5.0;
+        check(rejected(bad), "reject excessive procedural 430 Hz Q scale");
+        bad = AudioOptions{}; bad.mechanicalLayerGain = -1.0;
+        check(rejected(bad), "reject negative mechanical layer gain");
+        bad = AudioOptions{}; bad.intakeLayerGain = std::numeric_limits<double>::infinity();
+        check(rejected(bad), "reject non-finite intake layer gain");
+        bad = AudioOptions{}; bad.turbulenceLayerGain = -0.1;
+        check(rejected(bad), "reject negative turbulence layer gain");
+        bad = AudioOptions{}; bad.valveSeatGain = -0.1;
+        check(rejected(bad), "reject negative valve-seat gain");
+        const auto defaults = audioDefaultOptions();
+        check(defaults.agcCorrectionWeight == 1.0
+              && defaults.agcBaseGain == defaultExhaustStaticGain
+              && defaults.proceduralMode430GainDb == 0.0
+              && defaults.proceduralMode430QScale == 1.0
+              && defaults.mechanicalLayerGain == 1.0
+              && defaults.intakeLayerGain == 1.0
+              && defaults.turbulenceLayerGain == 1.0
+              && defaults.valveSeatGain == 1.0
+              && !defaults.loadDependentIntakeMix && !defaults.loadDependentMechanicalMix
+              && !defaults.shutdownTail,
+              "fidelity experiment options default to neutral values");
+    }
+    // Deterministic synthetic render helper with optional stem capture.
+    auto runSynthetic = [&](const AudioOptions& options, double pressure, int frames,
+                            std::function<void(EngineState&, int)> mutate = {},
+                            AudioStemFrames* stems = nullptr, int* frameCount = nullptr) {
+        Acoustics mixer(v8, 48000, 1.65, 0.0, options);
+        EngineState state = makeState(4000.0, dt48);
+        state.engineFlagsValid = true;
+        state.ignitionOn = true;
+        state.running = true;
+        state.fuelEnabled = true;
+        std::vector<AudioFrame> output;
+        output.reserve(static_cast<std::size_t>(frames));
+        double peak = 0.0, squares = 0.0;
+        int measured = 0;
+        for (int i = 0; i < frames; ++i) {
+            if (mutate) mutate(state, i);
+            for (int c = 0; c < state.cylinderCount; ++c)
+                state.exhaustRunnerPressure[static_cast<std::size_t>(c)] =
+                    pressure * std::sin(2.0 * pi * 100.0 * state.time + 0.5 * c);
+            const auto result = mixer.update(state, AudioMix{true, true, true, true}, stems);
+            for (int f = 0; f < result.count; ++f) {
+                const auto frame = result.values[f];
+                output.push_back(frame);
+                if (i >= frames / 2) {
+                    peak = std::max({peak, double(std::abs(frame.left)), double(std::abs(frame.right))});
+                    squares += 0.5 * (frame.left * frame.left + frame.right * frame.right);
+                    ++measured;
+                }
+            }
+            state.time += dt48;
+            state.angle = wrap(state.angle + state.omega * dt48, cycle);
+        }
+        const double rms = measured > 0 ? std::sqrt(squares / measured) : 0.0;
+        if (frameCount) *frameCount = static_cast<int>(output.size());
+        return std::tuple<std::vector<AudioFrame>, double, double>{std::move(output), peak, rms};
+    };
+    // Stage 1 dynamics: legacy AGC correction weighting and common base gain.
+    {
+        const AudioOptions standard = audioCandidateOptions();
+        const auto [stdFrames, stdPeak, stdRms] = runSynthetic(standard, 3000.0, 2400);
+        const auto [repeatFrames, repeatPeak, repeatRms] = runSynthetic(standard, 3000.0, 2400);
+        bool bitIdentical = stdFrames.size() == repeatFrames.size();
+        if (bitIdentical)
+            for (std::size_t i = 0; i < stdFrames.size(); ++i)
+                bitIdentical = bitIdentical && stdFrames[i].left == repeatFrames[i].left
+                                                   && stdFrames[i].right == repeatFrames[i].right;
+        check(bitIdentical && stdPeak == repeatPeak && stdRms == repeatRms,
+              "fidelity stage deterministic repeat");
+        // Weight 1 ignores agcBaseGain bit-exactly; weight 0 matches fixed gain.
+        AudioOptions weightOneA = standard;
+        weightOneA.agcBaseGain = 0.013;
+        AudioOptions weightOneB = standard;
+        weightOneB.agcBaseGain = 0.05;
+        const auto resultA = runSynthetic(weightOneA, 3000.0, 1200);
+        const auto resultB = runSynthetic(weightOneB, 3000.0, 1200);
+        const auto& framesA = std::get<0>(resultA);
+        const auto& framesB = std::get<0>(resultB);
+        const double rmsA = std::get<2>(resultA), rmsB = std::get<2>(resultB);
+        bool oneIgnoredBase = std::abs(rmsA - rmsB) < 1e-15;
+        if (oneIgnoredBase)
+            for (std::size_t i = 0; i < framesA.size(); ++i)
+                oneIgnoredBase = oneIgnoredBase && framesA[i].left == framesB[i].left
+                                                     && framesA[i].right == framesB[i].right;
+        check(oneIgnoredBase, "AGC weight 1 is independent of common base gain");
+        AudioOptions zeroWeight;
+        zeroWeight.agcCorrectionWeight = 0.0;
+        zeroWeight.agcBaseGain = 0.02;
+        AudioOptions fixedBase;
+        fixedBase.mastering = MasteringMode::fixedGain;
+        fixedBase.exhaustStaticGain = 0.02;
+        const auto zeroResult = runSynthetic(zeroWeight, 3000.0, 1200);
+        const auto fixedResult = runSynthetic(fixedBase, 3000.0, 1200);
+        const auto& zeroFrames = std::get<0>(zeroResult);
+        const auto& fixedFrames = std::get<0>(fixedResult);
+        const double zeroRms = std::get<2>(zeroResult), fixedRms = std::get<2>(fixedResult);
+        bool zeroMatchesFixed = zeroFrames.size() == fixedFrames.size();
+        if (zeroMatchesFixed)
+            for (std::size_t i = 0; i < zeroFrames.size(); ++i)
+                zeroMatchesFixed = zeroMatchesFixed && zeroFrames[i].left == fixedFrames[i].left
+                                                       && zeroFrames[i].right == fixedFrames[i].right;
+        check(zeroMatchesFixed && zeroRms > 0.0 && fixedRms > 0.0,
+              "AGC weight 0 equals calibrated fixed base gain");
+        // Amplitude-step transfer ratio increases as the AGC correction weight
+        // decreases (partial restoration of physical level dynamics).
+        auto stepRatioDb = [&](double weight) {
+            AudioOptions options = standard;
+            options.agcCorrectionWeight = weight;
+            const auto low = runSynthetic(options, 3000.0, 4800);
+            const auto high = runSynthetic(options, 6000.0, 4800);
+            return 20.0 * std::log10(std::max(1e-12, std::get<2>(high))
+                                    / std::max(1e-12, std::get<2>(low)));
+        };
+        const double ratio100 = stepRatioDb(1.0);
+        const double ratio75 = stepRatioDb(0.75);
+        const double ratio50 = stepRatioDb(0.50);
+        const double ratio25 = stepRatioDb(0.25);
+        const double ratio0 = stepRatioDb(0.0);
+        metric("AGC weight 1.0 amplitude step ratio dB", ratio100);
+        metric("AGC weight 0.75 amplitude step ratio dB", ratio75);
+        metric("AGC weight 0.5 amplitude step ratio dB", ratio50);
+        metric("AGC weight 0.25 amplitude step ratio dB", ratio25);
+        metric("AGC weight 0.0 amplitude step ratio dB", ratio0);
+        check(ratio100 < ratio75 && ratio75 < ratio50 && ratio50 < ratio25 && ratio25 < ratio0,
+              "AGC correction weight scales level dynamics monotonically");
+        check(std::abs(ratio0 - 6.0206) < 0.2 && std::abs(ratio50 - 3.0103) < 0.7,
+              "AGC correction weighting follows dB base-gain interpolation");
+        // Safety limiter bounds overload for every dynamics variant.
+        for (const double weight : {1.0, 0.75, 0.5, 0.25, 0.0}) {
+            AudioOptions options = standard;
+            options.agcCorrectionWeight = weight;
+            const auto overload = runSynthetic(options, 1.0e8, 2400);
+            const double peak = std::get<1>(overload);
+            check(std::isfinite(peak) && peak < 0.98, "AGC weighting soft limiter bounds overload");
+            metric(weight == 0.25 ? "AGC weight 0.25 overload peak" : "AGC variant overload peak", peak);
+        }
+    }
+    // Stage 1 resonance trial: opt-in procedural 430 Hz mode gain/Q.
+    {
+        AudioOptions standard = audioCandidateOptions();
+        AudioOptions modalGain = standard;
+        modalGain.proceduralMode430GainDb = -6.0;
+        AudioOptions modalQ = standard;
+        modalQ.proceduralMode430QScale = 0.75;
+        const auto [stdFrames, stdPeak, stdRms] = runSynthetic(standard, 3000.0, 1200);
+        const auto [gainFrames, gainPeak, gainRms] = runSynthetic(modalGain, 3000.0, 1200);
+        const auto gainResult2 = runSynthetic(modalGain, 3000.0, 1200);
+        const auto& gainFrames2 = std::get<0>(gainResult2);
+        const auto [qFrames, qPeak, qRms] = runSynthetic(modalQ, 3000.0, 1200);
+        bool changedGain = false, deterministic = gainFrames.size() == gainFrames2.size();
+        if (deterministic) {
+            for (std::size_t i = 0; i < gainFrames.size(); ++i) {
+                deterministic = deterministic && gainFrames[i].left == gainFrames2[i].left
+                                                && gainFrames[i].right == gainFrames2[i].right;
+                changedGain = changedGain || gainFrames[i].left != stdFrames[i].left
+                                            || gainFrames[i].right != stdFrames[i].right;
+            }
+        }
+        bool changedQ = qFrames.size() == stdFrames.size();
+        bool qDifferent = false;
+        if (changedQ)
+            for (std::size_t i = 0; i < qFrames.size(); ++i)
+                qDifferent = qDifferent || (qFrames[i].left != stdFrames[i].left
+                                            || qFrames[i].right != stdFrames[i].right);
+        changedQ = changedQ && qDifferent;
+        check(deterministic && changedGain && changedQ && stdPeak < 1.0 && gainPeak < 1.0 && qPeak < 1.0
+              && stdRms > 0.0 && gainRms > 0.0 && qRms > 0.0,
+              "procedural 430 Hz modal trial options are deterministic and bounded");
+        // Default neutral modal fields stay bit-identical to the current standard.
+        AudioOptions neutral = standard;
+        neutral.proceduralMode430GainDb = 0.0;
+        neutral.proceduralMode430QScale = 1.0;
+        const auto neutralResult = runSynthetic(neutral, 3000.0, 1200);
+        const auto& neutralFrames = std::get<0>(neutralResult);
+        const double neutralRms = std::get<2>(neutralResult);
+        bool neutralSame = neutralFrames.size() == stdFrames.size();
+        if (neutralSame)
+            for (std::size_t i = 0; i < neutralFrames.size(); ++i)
+                neutralSame = neutralSame && neutralFrames[i].left == stdFrames[i].left
+                                            && neutralFrames[i].right == stdFrames[i].right;
+        check(neutralSame && neutralRms == stdRms, "neutral modal trial options preserve standard output");
+    }
+    // Stage 2 layer gains, valve-seat control and independent load mix.
+    {
+        AudioOptions base;
+        base.mastering = MasteringMode::raw;
+        base.exhaustIr = ExhaustIrMode::dry;
+        base.exhaustStaticGain = 0.013;
+        base.intakeNoiseGain = 0.0025;
+        auto layerRms = [&](const AudioOptions& options, AudioMix mix, double rpm,
+                            std::function<void(EngineState&, int)> mutate) {
+            Acoustics mixer(v8, 48000, 1.65, 0.0, options);
+            EngineState state = makeState(rpm, dt48);
+            state.engineFlagsValid = true;
+            state.ignitionOn = true;
+            state.running = true;
+            double squares = 0.0;
+            int count = 0;
+            for (int i = 0; i < 2400; ++i) {
+                if (mutate) mutate(state, i);
+                const auto result = mixer.update(state, mix);
+                for (int f = 0; f < result.count; ++f) {
+                    if (i >= 1200) {
+                        squares += 0.5 * (result.values[f].left * result.values[f].left
+                                        + result.values[f].right * result.values[f].right);
+                        ++count;
+                    }
+                }
+                state.time += dt48;
+                state.angle = wrap(state.angle + state.omega * dt48, cycle);
+            }
+            return count > 0 ? std::sqrt(squares / count) : 0.0;
+        };
+        const auto mechanicalForcing = [](EngineState& state, int i) {
+            state.mechanicalForce = 20.0 * std::sin(2.0 * pi * 400.0 * state.time)
+                                  + ((i % 200 == 0) ? 50.0 : 0.0);
+            state.valveSeatVelocity = (i % 200 == 0) ? 25.0 : 0.0;
+        };
+        AudioOptions mechDouble = base;
+        mechDouble.mechanicalLayerGain = 2.0;
+        const double mechBase = layerRms(base, AudioMix{false, false, true, false}, 4000.0, mechanicalForcing);
+        const double mechTwice = layerRms(mechDouble, AudioMix{false, false, true, false}, 4000.0, mechanicalForcing);
+        metric("mechanical layer gain 2x RMS ratio", mechTwice / std::max(1e-30, mechBase));
+        check(mechBase > 0.0 && std::abs(mechTwice / std::max(1e-30, mechBase) - 2.0) < 0.02,
+              "mechanical layer gain scales mechanical solo linearly");
+        AudioOptions noValveSeat = base;
+        noValveSeat.valveSeatGain = 0.0;
+        const double mechNoSeat = layerRms(noValveSeat, AudioMix{false, false, true, false},
+                                           4000.0, mechanicalForcing);
+        check(mechNoSeat != mechBase && mechNoSeat > 0.0,
+              "valve-seat gain isolates seat impulse contribution");
+        const auto intakeForcing = [](EngineState& state, int) {
+            state.inletFlow[0] = state.inletFlow[1] = 0.01 * std::sin(2.0 * pi * 137.0 * state.time);
+            state.inletVelocity[0] = state.inletVelocity[1] = 10.0;
+        };
+        AudioOptions intakeDouble = base;
+        intakeDouble.intakeLayerGain = 2.0;
+        const double intakeBase = layerRms(base, AudioMix{false, true, false, false}, 4000.0, intakeForcing);
+        const double intakeTwice = layerRms(intakeDouble, AudioMix{false, true, false, false}, 4000.0, intakeForcing);
+        metric("intake layer gain 2x RMS ratio", intakeTwice / std::max(1e-30, intakeBase));
+        check(intakeBase > 0.0 && std::abs(intakeTwice / std::max(1e-30, intakeBase) - 2.0) < 0.02,
+              "intake layer gain scales intake solo linearly");
+        AudioOptions turbulenceDouble = base;
+        turbulenceDouble.turbulenceLayerGain = 2.0;
+        const auto turbulenceForcing = [](EngineState& state, int) {
+            state.inletVelocity[0] = state.inletVelocity[1] = 10.0;
+        };
+        const double turbulenceBase = layerRms(base, AudioMix{false, false, false, true},
+                                               4000.0, turbulenceForcing);
+        const double turbulenceTwice = layerRms(turbulenceDouble, AudioMix{false, false, false, true},
+                                                4000.0, turbulenceForcing);
+        metric("turbulence layer gain 2x RMS ratio", turbulenceTwice / std::max(1e-30, turbulenceBase));
+        check(turbulenceBase > 0.0
+              && std::abs(turbulenceTwice / std::max(1e-30, turbulenceBase) - 2.0) < 0.02,
+              "turbulence layer gain scales turbulence solo linearly");
+        // Valve-seat-only would require a structural layer; mechanicalLayerGain=0
+        // mutes the structural output entirely.
+        AudioOptions mechMute = base;
+        mechMute.mechanicalLayerGain = 0.0;
+        const double mechSilent = layerRms(mechMute, AudioMix{false, false, true, false},
+                                           4000.0, mechanicalForcing);
+        check(mechSilent == 0.0, "zero mechanical layer gain mutes structural layer");
+        // Independent load-dependent layer mixes with legacy flow noise.
+        auto layerGainsAtPedal = [&](double pedal, const AudioOptions& options) {
+            Acoustics mixer(v8, 48000, 1.65, 0.0, options);
+            EngineState state = makeState(4000.0, dt48);
+            state.pedal = pedal;
+            state.throttle = pedal;
+            for (int i = 0; i < 4800; ++i) {
+                (void)mixer.update(state, AudioMix{false, true, true, false});
+                state.time += dt48;
+            }
+            return mixer.diagnostics().layerGain;
+        };
+        AudioOptions intakeMix = audioCandidateOptions();
+        intakeMix.loadDependentIntakeMix = true;
+        AudioOptions mechanicalMix = audioCandidateOptions();
+        mechanicalMix.loadDependentMechanicalMix = true;
+        const auto lowIntake = layerGainsAtPedal(0.0, intakeMix);
+        const auto highIntake = layerGainsAtPedal(1.0, intakeMix);
+        const auto lowMechanical = layerGainsAtPedal(0.0, mechanicalMix);
+        const auto highMechanical = layerGainsAtPedal(1.0, mechanicalMix);
+        metric("independent intake load-mix low gain", lowIntake[1]);
+        metric("independent intake load-mix high gain", highIntake[1]);
+        metric("independent mechanical load-mix low gain", lowMechanical[2]);
+        metric("independent mechanical load-mix high gain", highMechanical[2]);
+        check(std::abs(lowIntake[1] - 0.35) < 0.01 && std::abs(highIntake[1] - 1.0) < 0.01
+              && std::abs(lowIntake[2] - 1.0) < 0.01,
+              "independent intake load mix follows pedal with legacy noise");
+        check(std::abs(lowMechanical[2] - 0.75) < 0.01 && std::abs(highMechanical[2] - 1.0) < 0.01
+              && std::abs(lowMechanical[1] - 1.0) < 0.01,
+              "independent mechanical load mix follows pedal with legacy noise");
+        AudioOptions legacyMix = audioCandidateOptions();
+        legacyMix.loadDependentMix = true; // still inert without state-driven noise
+        const auto legacyLow = layerGainsAtPedal(0.0, legacyMix);
+        check(std::abs(legacyLow[1] - 1.0) < 0.01 && std::abs(legacyLow[2] - 1.0) < 0.01,
+              "legacy load-mix coupling remains unchanged without state noise");
+    }
+    // Stage 1 stem capture and Stage 3 shutdown tail.
+    {
+        AudioOptions standard = audioCandidateOptions();
+        Acoustics withStems(v8, 48000, 1.65, 0.0, standard);
+        Acoustics plain(v8, 48000, 1.65, 0.0, standard);
+        EngineState state = makeState(4000.0, dt48);
+        state.engineFlagsValid = true;
+        state.ignitionOn = state.running = state.fuelEnabled = true;
+        EngineState plainState = state;
+        AudioStemFrames stems;
+        bool sameOutput = true, finalMatches = true;
+        double maxRaw = 0, maxPre = 0, maxPost = 0, maxMastered = 0, maxBase = 0;
+        std::size_t frameTotal = 0;
+        for (int i = 0; i < 1200; ++i) {
+            for (int c = 0; c < state.cylinderCount; ++c) {
+                state.exhaustRunnerPressure[static_cast<std::size_t>(c)] =
+                    3000.0 * std::sin(2.0 * pi * 100.0 * state.time + 0.5 * c);
+                plainState.exhaustRunnerPressure[static_cast<std::size_t>(c)] =
+                    state.exhaustRunnerPressure[static_cast<std::size_t>(c)];
+            }
+            const double mechanicalForce = 50.0 * std::sin(2.0 * pi * 400.0 * state.time);
+            state.mechanicalForce = plainState.mechanicalForce = mechanicalForce;
+            const auto withResult = withStems.update(state, AudioMix{true, true, true, true}, &stems);
+            const auto plainResult = plain.update(plainState, AudioMix{true, true, true, true});
+            sameOutput = sameOutput && withResult.count == plainResult.count;
+            for (int f = 0; f < withResult.count && f < plainResult.count; ++f) {
+                const auto a = withResult.values[static_cast<std::size_t>(f)];
+                const auto b = plainResult.values[static_cast<std::size_t>(f)];
+                sameOutput = sameOutput && a.left == b.left && a.right == b.right;
+                finalMatches = finalMatches && stems.finalMix[static_cast<std::size_t>(f)].left == a.left
+                                             && stems.finalMix[static_cast<std::size_t>(f)].right == a.right;
+                const auto index = static_cast<std::size_t>(f);
+                maxRaw = std::max({maxRaw, std::abs(double(stems.rawSource[index].left)),
+                                   std::abs(double(stems.rawSource[index].right))});
+                maxPre = std::max({maxPre, std::abs(double(stems.preIr[index].left)),
+                                   std::abs(double(stems.preIr[index].right))});
+                maxPost = std::max({maxPost, std::abs(double(stems.postIr[index].left)),
+                                    std::abs(double(stems.postIr[index].right))});
+                maxMastered = std::max({maxMastered, std::abs(double(stems.postMastering[index].left)),
+                                        std::abs(double(stems.postMastering[index].right))});
+                maxBase = std::max({maxBase, std::abs(double(stems.baseMix[index].left)),
+                                    std::abs(double(stems.baseMix[index].right))});
+                ++frameTotal;
+            }
+            state.time += dt48;
+            plainState.time += dt48;
+            state.angle = wrap(state.angle + state.omega * dt48, cycle);
+            plainState.angle = state.angle;
+        }
+        check(sameOutput && frameTotal > 0, "stem capture does not alter final audio");
+        check(finalMatches && maxRaw > 0.0 && maxPre > 0.0 && maxPost > 0.0 && maxMastered > 0.0
+              && maxBase > 0.0,
+              "stem capture exposes finite stage/layer signals");
+        // Shutdown tail: opt-in slower smooth gate release through spin-down.
+        auto runShutdown = [&](const AudioOptions& options) {
+            Acoustics mixer(v8, 48000, 1.65, 0.0, options);
+            EngineState state = makeState(900.0, dt48);
+            state.engineFlagsValid = true;
+            state.ignitionOn = true;
+            state.running = true;
+            state.fuelEnabled = true;
+            double maxGateDelta = 0.0, peak = 0.0;
+            double gateAt1p9 = 0.0, gateAt2p5 = 0.0, gateEnd = 0.0;
+            double tailEnergy = 0.0;
+            int tailFrames = 0;
+            const int totalFrames = 4 * 48000;
+            for (int i = 0; i < totalFrames; ++i) {
+                const double t = i * dt48;
+                if (t >= 1.0) {
+                    state.ignitionOn = false;
+                    state.running = false;
+                    state.fuelEnabled = false;
+                    const double rpm = std::max(0.0, 900.0 * (1.0 - (t - 1.0) / 0.5));
+                    state.omega = rpm * 2.0 * pi / 60.0;
+                }
+                state.exhaustRunnerPressure[0] = 1.0e4 * std::sin(20.0 * state.angle);
+                state.exhaustRunnerPressure[1] = 1.0e4 * std::sin(20.0 * state.angle + 0.7);
+                state.time = (i + 1) * dt48;
+                const double before = mixer.startupGateGain();
+                const auto result = mixer.update(state, AudioMix{true, true, true, false});
+                if (i > 0)
+                    maxGateDelta = std::max(maxGateDelta, std::abs(mixer.startupGateGain() - before));
+                for (int f = 0; f < result.count; ++f) {
+                    peak = std::max({peak, double(std::abs(result.values[f].left)),
+                                     double(std::abs(result.values[f].right))});
+                    if (t >= 1.55 && t < 2.6) {
+                        tailEnergy += 0.5 * (result.values[f].left * result.values[f].left
+                                           + result.values[f].right * result.values[f].right);
+                        ++tailFrames;
+                    }
+                }
+                if (std::abs(t - 1.9) < dt48 * 0.5) gateAt1p9 = mixer.startupGateGain();
+                if (std::abs(t - 2.5) < dt48 * 0.5) gateAt2p5 = mixer.startupGateGain();
+                if (i == totalFrames - 1) gateEnd = mixer.startupGateGain();
+                state.angle = wrap(state.angle + state.omega * dt48, cycle);
+            }
+            return std::tuple<double, double, double, double, double, double>{
+                maxGateDelta, peak, gateAt1p9, gateAt2p5, gateEnd,
+                tailFrames > 0 ? std::sqrt(tailEnergy / tailFrames) : 0.0};
+        };
+        AudioOptions tail = standard;
+        tail.shutdownTail = true;
+        const auto [deltaDefault, peakDefault, g19Default, g25Default, gEndDefault, tailDefault] =
+            runShutdown(standard);
+        const auto [deltaTail, peakTail, g19Tail, g25Tail, gEndTail, tailTail] =
+            runShutdown(tail);
+        metric("shutdown tail gate at 1.9 s", g19Tail);
+        metric("shutdown default gate at 1.9 s", g19Default);
+        metric("shutdown tail gate at 2.5 s", g25Tail);
+        metric("shutdown default gate at 2.5 s", g25Default);
+        metric("shutdown tail RMS 1.55-2.6 s", tailTail);
+        metric("shutdown default RMS 1.55-2.6 s", tailDefault);
+        check(deltaDefault <= 0.01 && deltaTail <= 0.01 && peakDefault < 1.0 && peakTail < 1.0,
+              "shutdown tail gate stays continuous and bounded");
+        check(g19Tail > g19Default && g19Tail > 0.05 && tailTail > tailDefault
+              && gEndTail <= 1e-6 && gEndDefault <= 1e-6,
+              "opt-in shutdown tail extends smooth release without changing default");
+        // Repeat determinism for the tail option.
+        const auto [deltaTail2, peakTail2, g19Tail2, g25Tail2, gEndTail2, tailTail2] = runShutdown(tail);
+        check(deltaTail == deltaTail2 && peakTail == peakTail2 && g19Tail == g19Tail2
+              && g25Tail == g25Tail2 && gEndTail == gEndTail2 && tailTail == tailTail2,
+              "shutdown tail repeat deterministic");
+    }
+}
+
 void engineEventFlags(const std::filesystem::path& configDir) {
     const auto cfg = loadConfig(configDir / "v8.json");
     Engine engine(cfg);
@@ -4729,6 +5190,7 @@ int main(int argc, char** argv) {
             tireAudioTest();
             startupAudioGateTest();
             audioRealismCandidates(std::filesystem::path(argv[1]).parent_path());
+            audioFidelityExperiments(std::filesystem::path(argv[1]).parent_path());
             engineEventFlags(std::filesystem::path(argv[1]).parent_path());
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");
