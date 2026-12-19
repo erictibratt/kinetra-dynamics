@@ -164,19 +164,20 @@ def render(exe, args, wav, trace=None, threads=4, extra=""):
     return parse_diagnostics(result.stdout), " ".join(cmd)
 
 
-def run_sweep(exe, output, threads, reuse):
+def run_sweep(exe, output, threads, reuse, audio_args=None):
     directory = output / "sweep"
     directory.mkdir(parents=True, exist_ok=True)
     wav = directory / "final.wav"
     stems_dir = directory / "stems"
     trace = directory / "sweep.csv"
     metadata = {}
+    flags = list(audio_args) if audio_args else ["--audio-candidate"]
     if not (reuse and wav.exists() and trace.exists() and (stems_dir / "raw-exhaust.wav").exists()):
         cmd = [str(exe.resolve())] + SWEEP_ARGS + [
-            "--threads", str(threads), "--rate", "48000", "--audio", "--audio-candidate",
+            "--threads", str(threads), "--rate", "48000", "--audio",
             "--wav", str(wav), "--wav-f32", "--stem-dir", str(stems_dir), "--trace", str(trace),
             "--audio-diagnostics",
-        ]
+        ] + flags
         result = subprocess.run(cmd, check=True, capture_output=True, text=True)
         (directory / "render.log").write_text(" ".join(cmd) + "\n" + result.stdout, encoding="utf-8")
         metadata = parse_diagnostics(result.stdout)
@@ -615,6 +616,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--reuse", action="store_true")
     parser.add_argument("--scenario", action="append", choices=sorted(MATRIX))
+    parser.add_argument("--audio-args", default="--audio-candidate",
+                        help="audio options forwarded to the sweep render")
     args = parser.parse_args()
     modes = args.mode or ["sweep"]
     if "all" in modes:
@@ -623,7 +626,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     for mode in modes:
         if mode == "sweep":
-            run_sweep(exe, args.output, args.threads, args.reuse)
+            run_sweep(exe, args.output, args.threads, args.reuse, args.audio_args.split())
         elif mode == "layers":
             run_layers(exe, args.output, args.threads, args.reuse,
                        args.scenario or LAYER_SCENARIOS, args.jobs)

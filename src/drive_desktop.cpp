@@ -4485,6 +4485,8 @@ private:
             << "\naudio_turbulence_layer=" << options_.audio.turbulenceLayerGain
             << "\naudio_valve_seat=" << options_.audio.valveSeatGain
             << "\naudio_shutdown_tail=" << (options_.audio.shutdownTail ? 1 : 0)
+            << "\naudio_attack_gain=" << options_.audio.exhaustAttackGain
+            << "\naudio_agc_limiter_stabilize=" << (options_.audio.agcLimiterStabilize ? 1 : 0)
             << "\nframes=" << frameCounter_
             << "\nwindow_width=" << width_ << "\nwindow_height=" << height_
             << "\nrenderer=" << (renderer_ ? renderer_->driver() : std::string("unavailable"))
@@ -4586,6 +4588,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (flag == L"--audio-legacy") options.audio = AudioOptions{};
             else if (flag == L"--audio-candidate") options.audio = audioCandidateOptions();
             else if (flag == L"--audio-candidate-full") options.audio = audioCandidateFullOptions();
+            else if (flag == L"--audio-candidate-resonance") options.audio = audioCandidateResonanceOptions();
+            else if (flag == L"--audio-candidate-attack") options.audio = audioCandidateAttackOptions();
+            else if (flag == L"--audio-candidate-dynamics") options.audio = audioCandidateDynamicsOptions();
         }
         auto applyAssistFlag = [&](const std::wstring& option) {
             for (const auto& info : driveAssistPresets) {
@@ -4609,7 +4614,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             const std::wstring option = argv[i];
             if (applyAssistFlag(option)) continue;
             if (option == L"--autopilot") { options.autopilot = true; continue; }
-            if (option == L"--audio-legacy" || option == L"--audio-candidate" || option == L"--audio-candidate-full") { continue; }
+            if (option == L"--audio-legacy" || option == L"--audio-candidate" || option == L"--audio-candidate-full"
+                || option == L"--audio-candidate-resonance" || option == L"--audio-candidate-attack"
+                || option == L"--audio-candidate-dynamics") { continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
             if (option == L"--dct") { options.gearbox = GearboxType::dct; options.gearboxExplicit = true; continue; }
             if (option == L"--manual") { options.gearbox = GearboxType::manual; options.gearboxExplicit = true; continue; }
@@ -4622,6 +4629,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--directivity") { options.audio.exhaustDirectivity = true; continue; }
             if (option == L"--rate-hardening") { options.audio.rateHardening = true; continue; }
             if (option == L"--shutdown-tail") { options.audio.shutdownTail = true; continue; }
+            if (option == L"--agc-limiter-stabilize") { options.audio.agcLimiterStabilize = true; continue; }
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
             else if (option == L"--engine") {
@@ -4766,6 +4774,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             else if (option == L"--valve-seat-gain") options.audio.valveSeatGain = std::stod(argv[++i]);
             else if (option == L"--valve-seat-db")
                 options.audio.valveSeatGain = std::pow(10.0, std::stod(argv[++i]) / 20.0);
+            else if (option == L"--attack-gain" || option == L"--exhaust-attack-gain")
+                options.audio.exhaustAttackGain = std::stod(argv[++i]);
             else if (option == L"--load-mix") {
                 const std::wstring mode = argv[++i];
                 if (mode == L"on") options.audio.loadDependentMix = true;

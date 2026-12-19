@@ -193,6 +193,11 @@ void printAudioDiagnostics(const Acoustics& mixer, const AudioOptions& options) 
               << " load_mix_intake=" << (options.loadDependentIntakeMix ? 1 : 0)
               << " load_mix_mechanical=" << (options.loadDependentMechanicalMix ? 1 : 0)
               << " shutdown_tail=" << (options.shutdownTail ? 1 : 0)
+              << " attack_gain=" << options.exhaustAttackGain
+              << " agc_limiter_stabilize=" << (options.agcLimiterStabilize ? 1 : 0)
+              << " attack_events=" << d.attackEvents
+              << " attack_rms=" << d.attackRms
+              << " agc_eff_weight=" << d.effectiveAgcWeight
               << " raw_peak=" << d.rawExhaustPeak << " raw_rms=" << d.rawExhaustRms
               << " mastered_peak=" << d.masteredExhaustPeak
               << " mastered_rms=" << d.masteredExhaustRms
@@ -393,6 +398,9 @@ int run(int argc, char** argv) {
         if (flag == "--audio-legacy") audioOptions = AudioOptions{};
         else if (flag == "--audio-candidate") audioOptions = audioCandidateOptions();
         else if (flag == "--audio-candidate-full") audioOptions = audioCandidateFullOptions();
+        else if (flag == "--audio-candidate-resonance") audioOptions = audioCandidateResonanceOptions();
+        else if (flag == "--audio-candidate-attack") audioOptions = audioCandidateAttackOptions();
+        else if (flag == "--audio-candidate-dynamics") audioOptions = audioCandidateDynamicsOptions();
     }
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
@@ -404,7 +412,8 @@ int run(int argc, char** argv) {
                          "            [--ir FILE.wav] [--source runner|tailpipe|outlet-radiation]\n"
                          "            [--mastering legacy|fixed|raw] [--gate legacy|state] [--propagation legacy|path]\n"
                          "            [--noise legacy|state] [--exhaust-ir procedural|dry] [--notches all|none|half|first]\n"
-                         "            [--directivity] [--rate-hardening] [--audio-legacy|--audio-candidate|--audio-candidate-full]\n"
+                         "            [--directivity] [--rate-hardening]\n"
+                         "            [--audio-legacy|--audio-candidate|--audio-candidate-full|--audio-candidate-resonance|--audio-candidate-attack|--audio-candidate-dynamics]\n"
                          "            [--audio-diagnostics]\n"
                          "            [--exhaust-gain G] [--outlet-gain G] [--jet-gain G] [--intake-gain G]\n"
                          "            [--agc-correction W] [--agc-base-gain G]\n"
@@ -412,6 +421,7 @@ int run(int argc, char** argv) {
                          "            [--mechanical-gain G|--mechanical-db DB] [--intake-layer-gain G|--intake-layer-db DB]\n"
                          "            [--turbulence-layer-gain G|--turbulence-layer-db DB] [--valve-seat-gain G|--valve-seat-db DB]\n"
                          "            [--intake-load-mix on|off] [--mechanical-load-mix on|off] [--shutdown-tail]\n"
+                         "            [--attack-gain G] [--agc-limiter-stabilize]\n"
                          "            [--load-mix on|off] [--stem-dir DIR] [--wav-f32]\n"
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--track oval|gp|drag]\n"
@@ -446,7 +456,10 @@ int run(int argc, char** argv) {
         if (key == "--directivity") { audioOptions.exhaustDirectivity = true; continue; }
         if (key == "--rate-hardening") { audioOptions.rateHardening = true; continue; }
         if (key == "--shutdown-tail") { audioOptions.shutdownTail = true; continue; }
-        if (key == "--audio-legacy" || key == "--audio-candidate" || key == "--audio-candidate-full") { continue; }
+        if (key == "--agc-limiter-stabilize") { audioOptions.agcLimiterStabilize = true; continue; }
+        if (key == "--audio-legacy" || key == "--audio-candidate" || key == "--audio-candidate-full"
+            || key == "--audio-candidate-resonance" || key == "--audio-candidate-attack"
+            || key == "--audio-candidate-dynamics") { continue; }
         if (key == "--audio-diagnostics") { audioDiagnostics = true; continue; }
         if (key == "--wav-f32") { wavFloat = true; continue; }
         {
@@ -588,6 +601,8 @@ int run(int argc, char** argv) {
         else if (key == "--valve-seat-gain") audioOptions.valveSeatGain = number(value);
         else if (key == "--valve-seat-db")
             audioOptions.valveSeatGain = std::pow(10.0, number(value) / 20.0);
+        else if (key == "--attack-gain" || key == "--exhaust-attack-gain")
+            audioOptions.exhaustAttackGain = number(value);
         else if (key == "--load-mix") {
             if (std::string_view(value) == "on") audioOptions.loadDependentMix = true;
             else if (std::string_view(value) == "off") audioOptions.loadDependentMix = false;

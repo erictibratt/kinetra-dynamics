@@ -367,6 +367,9 @@ void validateAudioOptions(const AudioOptions& options) {
     finiteNonnegative(options.intakeLayerGain, "intakeLayerGain");
     finiteNonnegative(options.turbulenceLayerGain, "turbulenceLayerGain");
     finiteNonnegative(options.valveSeatGain, "valveSeatGain");
+    if (!(std::isfinite(options.exhaustAttackGain)
+          && options.exhaustAttackGain >= 0.0 && options.exhaustAttackGain <= 64.0))
+        throw std::invalid_argument("invalid audio option: exhaustAttackGain");
 }
 
 AudioOptions audioCandidateOptions() {
@@ -403,6 +406,26 @@ AudioOptions audioCandidateFullOptions() {
     options.outletRadiationGain = candidateOutletRadiationGain;
     options.loadDependentMix = true;
     options.rateHardening = true;
+    return options;
+}
+
+AudioOptions audioCandidateResonanceOptions() {
+    AudioOptions options = audioDefaultOptions();
+    options.proceduralMode430GainDb = candidateResonanceMode430GainDb;
+    options.proceduralMode430QScale = candidateResonanceMode430QScale;
+    return options;
+}
+
+AudioOptions audioCandidateAttackOptions() {
+    AudioOptions options = audioDefaultOptions();
+    options.exhaustAttackGain = candidateAttackGain;
+    return options;
+}
+
+AudioOptions audioCandidateDynamicsOptions() {
+    AudioOptions options = audioDefaultOptions();
+    options.agcCorrectionWeight = candidateDynamicsAgcWeight;
+    options.agcLimiterStabilize = true;
     return options;
 }
 
@@ -644,6 +667,39 @@ void Acoustics::initialize(int sampleRate, double listenerDistance, double liste
         channel.jitterNoiseFilter.setCutoff(jitterCutoff, sampleRate_);
         channel.airNoiseFilter.setCutoff(airNoiseCutoff, sampleRate_);
     }
+    // Firing-event attack detail filter: deterministic 1-4 kHz band-pass for
+    // short combustion/valve noise bursts, specified in physical Hz/Q so 48 and
+    // 96 kHz renders share the same analog response.
+    constexpr double attackCenterHz = 1450.0;
+    constexpr double attackQ = 0.90;
+    const auto setBandPass = [this](AttackFilter& filter, double centerHz, double quality) {
+        const double omega = pi2 * centerHz / sampleRate_;
+        const double alpha = std::sin(omega) / (2.0 * quality);
+        const double a0 = 1.0 + alpha;
+        filter.b0 = alpha / a0;
+        filter.b1 = 0.0;
+        filter.b2 = -alpha / a0;
+        filter.a1 = -2.0 * std::cos(omega) / a0;
+        filter.a2 = (1.0 - alpha) / a0;
+    };
+    setBandPass(attackFilter_, attackCenterHz, attackQ);
+    // Broad 1-4 kHz detector used to schedule the attack detail relative to
+    // the existing exhaust presence band (keeps the relative boost consistent
+    // across engines and operating points rather than fixed to total loudness).
+    setBandPass(attackDetector_, 2000.0, 0.5);
+    attackChannels_ = {};
+    for (auto& filter : attackLowpass_) filter.setCutoff(2600.0, sampleRate_);
+    attackSpatialDelay_ = {};
+    attackReference_.fill(0.0);
+    attackDetectorX1_.fill(0.0); attackDetectorX2_.fill(0.0);
+    attackDetectorY1_.fill(0.0); attackDetectorY2_.fill(0.0);
+    attackSpatialReferenceGain_ = std::max(
+        1e-6, exhaustDirect_[0][0].gain + exhaustGround_[0][0].gain);
+    attackSpatialWrite_ = 0;
+    previousBurning_.fill(false);
+    attackAngleValid_ = false;
+    limiterActivity_ = 0.0;
+    effectiveAgcWeight_ = options_.agcCorrectionWeight;
     buildProceduralImpulseResponse();
 }
 
@@ -678,13 +734,18 @@ AudioDiagnostics Acoustics::diagnostics() const {
     result.layerGain = gain_;
     result.outputFrames = diagFrames_;
     result.finite = diagFinite_;
+    result.attackRms = diagFrames_ > 0 ? std::sqrt(diagAttackSquares_ / diagFrames_) : 0.0;
+    result.attackEvents = diagAttackEvents_;
+    result.effectiveAgcWeight = effectiveAgcWeight_;
     return result;
 }
 
 void Acoustics::resetDiagnostics() {
     diagRawPeak_ = diagMasteredPeak_ = diagOutputPeak_ = 0.0;
     diagRawSquares_ = diagMasteredSquares_ = diagOutputSquares_ = 0.0;
+    diagAttackSquares_ = 0.0;
     diagMinGain_ = diagMaxGain_ = 0.0;
+    diagAttackEvents_ = 0;
     diagFrames_ = 0;
     diagFinite_ = true;
 }
@@ -1077,6 +1138,21 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
         updateStartupGate(state, dt, rpmNow);
     }
 
+    // Phase A dynamics candidate: blend the weighted AGC correction toward
+    // the legacy full-correction path while the engine limiter is active so
+    // limiter cycling stays bounded. Neutral unless explicitly enabled.
+    double effectiveWeight = options_.agcCorrectionWeight;
+    if (legacyMastering && options_.agcLimiterStabilize) {
+        const double target = state.limiter ? 1.0 : 0.0;
+        const double smoothing = 1.0 - std::exp(-dt / 0.25);
+        limiterActivity_ += (target - limiterActivity_) * smoothing;
+        effectiveWeight = std::clamp(
+            options_.agcCorrectionWeight
+                + (1.0 - options_.agcCorrectionWeight) * limiterActivity_,
+            0.0, 1.0);
+    }
+    effectiveAgcWeight_ = effectiveWeight;
+
     // State-driven load mix: intake/mechanical layers follow pedal/throttle
     // demand in the candidate; turbulence/exhaust are flow-driven already.
     // The independent intake/mechanical flags expose the same curves for
@@ -1165,6 +1241,54 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
             exhaustDirectivity_[ear][bank] = options_.exhaustDirectivity
                 ? radiationDirectivity(exhaustCosTheta_[ear][bank], bankMach_[bank]) : 1.0;
 
+    // Phase A attack candidate: detect per-cylinder combustion-start events and
+    // queue short valve/combustion impulse energy for each exhaust bank. The
+    // event amplitude follows the smoothed local runner-pressure level and the
+    // current load, so it stays level-consistent across engines and RPM/load
+    // conditions instead of relying on a new fixed master gain.
+    const bool attackEnabled = options_.exhaustAttackGain > 0.0;
+    if (attackEnabled) {
+        const double load = std::clamp(std::max(state.pedal, state.throttle), 0.0, 1.0);
+        const double loadScale = 0.65 + 0.35 * load;
+        std::array<int, 2> bankCylinders{};
+        for (int i = 0; i < cylinderCount; ++i)
+            ++bankCylinders[static_cast<std::size_t>(std::clamp(state.cylinderBank[i], 0, 1))];
+        const double rpmReference = std::max(20.0, std::abs(state.rpm()));
+        std::array<double, 2> rateNormalization{};
+        for (int bank = 0; bank < 2; ++bank) {
+            const double eventsPerSecond = rpmReference * std::max(1, bankCylinders[bank]) / 120.0;
+            rateNormalization[static_cast<std::size_t>(bank)] =
+                std::sqrt(100.0 / std::clamp(eventsPerSecond, 20.0, 500.0));
+        }
+        const bool flags = state.engineFlagsValid;
+        for (int i = 0; i < cylinderCount; ++i) {
+            const int bank = std::clamp(state.cylinderBank[i], 0, 1);
+            bool event{};
+            if (flags) {
+                const bool burning = state.cylinderBurning[static_cast<std::size_t>(i)];
+                event = burning && !previousBurning_[static_cast<std::size_t>(i)];
+                previousBurning_[static_cast<std::size_t>(i)] = burning;
+            } else if (attackAngleValid_ && angleDelta > 0.0) {
+                const double offset = cycle * i / cylinderCount;
+                const auto phase = [offset](double value) {
+                    double phase = std::fmod(value - offset, cycle);
+                    return phase < 0.0 ? phase + cycle : phase;
+                };
+                const double before = phase(previousAngle_);
+                const double after = phase(state.angle);
+                event = after < before && (before - after) < 0.5 * cycle;
+            }
+            if (!event) continue;
+            const double hashed = std::sin((i + 1) * 12.9898 + cylinderCount * 4.1414) * 43758.5453;
+            const double variation = 0.82 + 0.36 * (hashed - std::floor(hashed));
+            attackChannels_[static_cast<std::size_t>(bank)].pendingImpulse +=
+                loadScale * variation * rateNormalization[static_cast<std::size_t>(bank)];
+            ++attackChannels_[static_cast<std::size_t>(bank)].events;
+            ++diagAttackEvents_;
+        }
+    }
+    attackAngleValid_ = true;
+
     AudioFrames result;
     while ((tick_ + 1) / static_cast<double>(oversampleRate_) <= state.time) {
         ++tick_;
@@ -1203,6 +1327,28 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
                 bankFiltered[bank] = static_cast<float>(sum);
             }
             const double dcCoefficient = 1.0 / (1.0 + pi2 * 10.0 / sampleRate_);
+            const double attackLevelSmoothing = 1.0 - std::exp(-1.0 / (sampleRate_ * 0.15));
+            if (attackEnabled) {
+                const double attackEnvelopeDecay = std::exp(-1.0 / (sampleRate_ * 0.00070));
+                static constexpr std::array<std::uint32_t, 2> attackSeeds{0x94d049bbu, 0xbf58476du};
+                for (int bank = 0; bank < 2; ++bank) {
+                    auto& attack = attackChannels_[static_cast<std::size_t>(bank)];
+                    attack.envelope = attack.envelope * attackEnvelopeDecay + attack.pendingImpulse;
+                    attack.pendingImpulse = 0.0;
+                    const double noise = gridNoise(6 + bank, attackSeeds[static_cast<std::size_t>(bank)], tickTime);
+                    const double drive = noise * attack.envelope;
+                    const double bandpassed = attackFilter_.b0 * drive
+                                        + attackFilter_.b1 * attack.x1
+                                        + attackFilter_.b2 * attack.x2
+                                        - attackFilter_.a1 * attack.y1
+                                        - attackFilter_.a2 * attack.y2;
+                    attack.x2 = attack.x1; attack.x1 = drive;
+                    attack.y2 = attack.y1; attack.y1 = bandpassed;
+                    const double output = attackLowpass_[static_cast<std::size_t>(bank)].process(bandpassed);
+                    attackSpatialDelay_[static_cast<std::size_t>(bank)]
+                        [static_cast<std::size_t>(attackSpatialWrite_)] = static_cast<float>(output);
+                }
+            }
             std::array<float, 2> preIrBank{}, postIrBank{};
             for (int bank = 0; bank < 2; ++bank) {
                 auto& channel = exhaust_[bank];
@@ -1263,6 +1409,7 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
             const double carrier1 = std::cos(angle), carrier1Sin = std::sin(angle);
             const double carrierHalf = std::cos(0.5 * angle), carrierHalfSin = std::sin(0.5 * angle);
             AudioFrame exhaustFrame{};
+            std::array<double, 2> attackContribution{};
             for (int ear = 0; ear < 2; ++ear) {
                 double signal = 0;
                 for (int bank = 0; bank < 2; ++bank) {
@@ -1280,9 +1427,48 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
                         signal += groundPath.gain * readRing(channel.spatialDelay, channel.spatialWrite, groundPath.delay);
                     }
                 }
+                if (attackEnabled) {
+                    const std::size_t slot = static_cast<std::size_t>(ear);
+                    const double detected =
+                        attackDetector_.b0 * signal
+                        + attackDetector_.b1 * attackDetectorX1_[slot]
+                        + attackDetector_.b2 * attackDetectorX2_[slot]
+                        - attackDetector_.a1 * attackDetectorY1_[slot]
+                        - attackDetector_.a2 * attackDetectorY2_[slot];
+                    attackDetectorX2_[slot] = attackDetectorX1_[slot];
+                    attackDetectorX1_[slot] = signal;
+                    attackDetectorY2_[slot] = attackDetectorY1_[slot];
+                    attackDetectorY1_[slot] = detected;
+                    attackReference_[slot] += (detected * detected - attackReference_[slot])
+                                            * attackLevelSmoothing;
+                    if (!(attackReference_[slot] > 0.0)) attackReference_[slot] = 0.0;
+                    const double scale = options_.exhaustAttackGain
+                        * std::sqrt(attackReference_[slot]) / attackSpatialReferenceGain_;
+                    double attackSignal = 0;
+                    for (int bank = 0; bank < 2; ++bank) {
+                        const auto& directPath = exhaustDirect_[ear][bank];
+                        const auto& groundPath = exhaustGround_[ear][bank];
+                        const double directivity = options_.exhaustDirectivity ? exhaustDirectivity_[ear][bank] : 1.0;
+                        const double ductDelay = exhaustDelaySamples_[bank];
+                        attackSignal += directivity * directPath.gain
+                            * readRing(attackSpatialDelay_[static_cast<std::size_t>(bank)], attackSpatialWrite_,
+                                       directPath.delay + ductDelay);
+                        attackSignal += directivity * groundPath.gain
+                            * readRing(attackSpatialDelay_[static_cast<std::size_t>(bank)], attackSpatialWrite_,
+                                       groundPath.delay + ductDelay);
+                    }
+                    const double contribution = scale * attackSignal;
+                    signal += contribution;
+                    attackContribution[slot] = contribution;
+                }
                 signal = outputLowpass_[ear].process(signal);
                 if (ear == 0) exhaustFrame.left = static_cast<float>(signal);
                 else exhaustFrame.right = static_cast<float>(signal);
+            }
+            if (attackEnabled) {
+                attackSpatialWrite_ = (attackSpatialWrite_ + 1) & (outputDelayLength - 1);
+                diagAttackSquares_ += 0.5 * (attackContribution[0] * attackContribution[0]
+                                           + attackContribution[1] * attackContribution[1]);
             }
             for (int bank = 0; bank < 2; ++bank)
                 exhaust_[bank].spatialWrite = (exhaust_[bank].spatialWrite + 1) & (outputDelayLength - 1);
@@ -1299,16 +1485,16 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
                     const double attack = rawGain < exhaustLevelGain_ ? 0.35 : 0.05;
                     exhaustLevelGain_ += (rawGain - exhaustLevelGain_) * attack;
                 }
-                if (options_.agcCorrectionWeight == 1.0) {
+                if (effectiveWeight == 1.0) {
                     appliedGain = exhaustLevelGain_;
-                } else if (options_.agcCorrectionWeight == 0.0) {
+                } else if (effectiveWeight == 0.0) {
                     appliedGain = options_.agcBaseGain;
                 } else if (!(exhaustLevelGain_ > 0.0)) {
                     appliedGain = 0.0;
                 } else {
                     appliedGain = options_.agcBaseGain
                         * std::pow(exhaustLevelGain_ / options_.agcBaseGain,
-                                   options_.agcCorrectionWeight);
+                                   effectiveWeight);
                 }
             } else {
                 appliedGain = options_.exhaustStaticGain;

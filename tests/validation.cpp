@@ -5340,6 +5340,269 @@ void audioFidelityExperiments(const std::filesystem::path& configDir) {
     }
 }
 
+void audioPhaseACandidates(const std::filesystem::path& configDir) {
+    const auto v8 = loadConfig(configDir / "v8.json");
+    const auto inline4 = loadConfig(configDir / "inline4.json");
+    const auto inline6 = loadConfig(configDir / "inline6.json");
+    const auto boxer6 = loadConfig(configDir / "boxer6.json");
+    constexpr double dt48 = 1.0 / 48000.0;
+    auto makeState = [](double rpm, double time, int cylinders) {
+        EngineState state;
+        state.cylinderCount = cylinders;
+        for (int i = 0; i < cylinders; ++i)
+            state.cylinderBank[static_cast<std::size_t>(i)] = (cylinders <= 4) ? 0 : (i < cylinders / 2 ? 0 : 1);
+        state.exhaustRunnerLength = 0.48;
+        state.exhaustTailLength = 1.24;
+        state.exhaustOutletRadius = 0.031;
+        state.omega = rpm * 2.0 * pi / 60.0;
+        state.time = time;
+        return state;
+    };
+    // Option validation/rejection and preset composition.
+    {
+        const auto rejected = [](const AudioOptions& options) {
+            try { validateAudioOptions(options); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        AudioOptions bad;
+        bad.exhaustAttackGain = -0.1;
+        check(rejected(bad), "reject negative attack detail gain");
+        bad = AudioOptions{}; bad.exhaustAttackGain = 65.0;
+        check(rejected(bad), "reject excessive attack detail gain");
+        bad = AudioOptions{}; bad.exhaustAttackGain = std::numeric_limits<double>::quiet_NaN();
+        check(rejected(bad), "reject NaN attack detail gain");
+        AudioOptions maximumAttack;
+        maximumAttack.exhaustAttackGain = 64.0;
+        bool acceptedMaximum = true;
+        try { validateAudioOptions(maximumAttack); } catch (...) { acceptedMaximum = false; }
+        check(acceptedMaximum, "accept bounded maximum attack detail gain");
+        const auto defaults = audioDefaultOptions();
+        check(defaults.exhaustAttackGain == 0.0 && !defaults.agcLimiterStabilize
+              && defaults.proceduralMode430GainDb == 0.0
+              && defaults.proceduralMode430QScale == 1.0
+              && defaults.agcCorrectionWeight == 1.0
+              && defaults.startupGate == StartupGateMode::stateMachine
+              && defaults.propagation == PropagationMode::pathResolved
+              && defaults.mastering == MasteringMode::legacy
+              && defaults.flowNoise == FlowNoiseMode::legacy
+              && defaults.exhaustSource == ExhaustSource::runner
+              && defaults.exhaustIr == ExhaustIrMode::procedural,
+              "Phase A options default to neutral values");
+        const auto resonance = audioCandidateResonanceOptions();
+        check(resonance.proceduralMode430GainDb == candidateResonanceMode430GainDb
+              && resonance.proceduralMode430QScale == candidateResonanceMode430QScale
+              && resonance.exhaustAttackGain == 0.0 && !resonance.agcLimiterStabilize
+              && resonance.agcCorrectionWeight == 1.0
+              && resonance.startupGate == defaults.startupGate
+              && resonance.propagation == defaults.propagation
+              && resonance.mastering == defaults.mastering
+              && resonance.exhaustIr == defaults.exhaustIr,
+              "resonance candidate composes only the 430 Hz modal balance controls");
+        const auto attack = audioCandidateAttackOptions();
+        check(attack.exhaustAttackGain == candidateAttackGain
+              && attack.proceduralMode430GainDb == 0.0
+              && !attack.agcLimiterStabilize && attack.agcCorrectionWeight == 1.0
+              && attack.startupGate == defaults.startupGate
+              && attack.propagation == defaults.propagation
+              && attack.mastering == defaults.mastering,
+              "attack candidate composes only the firing-event detail layer");
+        const auto dynamics = audioCandidateDynamicsOptions();
+        check(dynamics.agcCorrectionWeight == candidateDynamicsAgcWeight
+              && dynamics.agcLimiterStabilize
+              && dynamics.exhaustAttackGain == 0.0
+              && dynamics.proceduralMode430GainDb == 0.0
+              && dynamics.mastering == defaults.mastering
+              && dynamics.startupGate == defaults.startupGate,
+              "dynamics candidate composes weighted AGC with limiter stabilization");
+    }
+    // Synthetic deterministic render helper for the Phase A candidates.
+    struct RenderResult {
+        std::vector<AudioFrame> frames;
+        double peak{};
+        double rms{};
+        double hfRatio{};
+        AudioDiagnostics diagnostics;
+    };
+    auto runAudio = [&](const EngineConfig& cfg, const AudioOptions& options, int frames, int cylinders,
+                        bool burningEvents, double pressureScale = 1.0, bool limiterActive = false) {
+        Acoustics mixer(cfg, 48000, 1.65, 0.0, options);
+        EngineState state = makeState(4000.0, dt48, cylinders);
+        state.engineFlagsValid = true;
+        state.ignitionOn = true;
+        state.running = true;
+        state.fuelEnabled = true;
+        state.pedal = 0.55;
+        state.throttle = 0.55;
+        RenderResult result;
+        result.frames.reserve(static_cast<std::size_t>(frames));
+        double peak = 0.0, squares = 0.0, hfEnergy = 0.0, totalEnergy = 0.0;
+        int measured = 0;
+        double previousMono = 0.0;
+        bool hasPrevious = false;
+        for (int i = 0; i < frames; ++i) {
+            for (int c = 0; c < cylinders; ++c) {
+                const double phaseValue = 0.5 * c;
+                state.exhaustRunnerPressure[static_cast<std::size_t>(c)] = pressureScale * (
+                    1800.0 * std::sin(2.0 * pi * 100.0 * state.time + phaseValue)
+                    + 1200.0 * std::sin(2.0 * pi * 400.0 * state.time + 1.5 * phaseValue)
+                    + 800.0 * std::sin(2.0 * pi * 1200.0 * state.time + 0.5 * phaseValue));
+            }
+            if (burningEvents) {
+                for (int c = 0; c < cylinders; ++c) {
+                    const int offset = c * 17;
+                    state.cylinderBurning[static_cast<std::size_t>(c)] = ((i + offset) % 240) < 24;
+                }
+            }
+            state.limiter = limiterActive;
+            const auto output = mixer.update(state, AudioMix{true, true, true, true});
+            for (int f = 0; f < output.count; ++f) {
+                const auto& frame = output.values[static_cast<std::size_t>(f)];
+                result.frames.push_back(frame);
+                if (i >= frames / 2) {
+                    peak = std::max({peak, double(std::abs(frame.left)), double(std::abs(frame.right))});
+                    squares += 0.5 * (frame.left * frame.left + frame.right * frame.right);
+                    ++measured;
+                    const double mono = 0.5 * (frame.left + frame.right);
+                    if (hasPrevious) {
+                        const double diff = mono - previousMono;
+                        hfEnergy += diff * diff;
+                        totalEnergy += mono * mono;
+                    }
+                    previousMono = mono;
+                    hasPrevious = true;
+                }
+            }
+            state.time += dt48;
+            state.angle = wrap(state.angle + state.omega * dt48, cycle);
+        }
+        result.peak = peak;
+        result.rms = measured > 0 ? std::sqrt(squares / measured) : 0.0;
+        result.hfRatio = hfEnergy / std::max(1e-30, totalEnergy);
+        result.diagnostics = mixer.diagnostics();
+        return result;
+    };
+    const auto sameFrames = [](const std::vector<AudioFrame>& a, const std::vector<AudioFrame>& b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (a[i].left != b[i].left || a[i].right != b[i].right) return false;
+        return true;
+    };
+    // Default preset equals the low-level candidate options and preserves the
+    // approved standard chain bit-for-bit (neutral Phase A fields).
+    {
+        const auto standard = audioCandidateOptions();
+        const auto neutral = audioDefaultOptions();
+        const auto first = runAudio(v8, standard, 1200, 8, true);
+        const auto second = runAudio(v8, neutral, 1200, 8, true);
+        check(sameFrames(first.frames, second.frames)
+              && first.peak == second.peak && first.rms == second.rms,
+              "default audio remains bit-identical with neutral Phase A options");
+        AudioOptions attackOff = neutral;
+        attackOff.exhaustAttackGain = 0.0;
+        const auto third = runAudio(v8, attackOff, 1200, 8, true);
+        check(sameFrames(first.frames, third.frames),
+              "zero attack detail gain is bit-identical to default");
+    }
+    // Resonance candidate: deterministic, distinct and bounded.
+    {
+        const auto standard = audioCandidateOptions();
+        const auto candidate = audioCandidateResonanceOptions();
+        const auto baseRun = runAudio(v8, standard, 1200, 8, false);
+        const auto first = runAudio(v8, candidate, 1200, 8, false);
+        const auto second = runAudio(v8, candidate, 1200, 8, false);
+        bool changed = false;
+        if (first.frames.size() == baseRun.frames.size()) {
+            for (std::size_t i = 0; i < first.frames.size(); ++i)
+                changed = changed || first.frames[i].left != baseRun.frames[i].left
+                                    || first.frames[i].right != baseRun.frames[i].right;
+        }
+        check(changed && sameFrames(first.frames, second.frames)
+              && std::isfinite(first.peak) && first.peak < 1.0 && first.rms > 0.0,
+              "resonance candidate is deterministic, distinct and bounded");
+    }
+    // Attack candidate: firing-event detail adds deterministic bounded high
+    // frequency energy that scales with the gain, and stays silent without events.
+    {
+        const auto standard = audioCandidateOptions();
+        const auto baseRun = runAudio(v8, standard, 2400, 8, true);
+        const auto candidate = audioCandidateAttackOptions();
+        const auto first = runAudio(v8, candidate, 2400, 8, true);
+        const auto second = runAudio(v8, candidate, 2400, 8, true);
+        bool changed = false;
+        if (first.frames.size() == baseRun.frames.size()) {
+            for (std::size_t i = 0; i < first.frames.size(); ++i)
+                changed = changed || first.frames[i].left != baseRun.frames[i].left
+                                    || first.frames[i].right != baseRun.frames[i].right;
+        }
+        metric("attack candidate events", double(first.diagnostics.attackEvents));
+        metric("attack candidate hf ratio", first.hfRatio);
+        metric("default hf ratio", baseRun.hfRatio);
+        metric("attack candidate peak", first.peak);
+        check(changed && sameFrames(first.frames, second.frames)
+              && first.diagnostics.attackEvents > 0 && first.diagnostics.attackRms > 0.0
+              && std::isfinite(first.peak) && first.peak < 1.0
+              && first.hfRatio > baseRun.hfRatio,
+              "attack candidate adds deterministic bounded firing-event detail");
+        AudioOptions low = candidate;
+        low.exhaustAttackGain = 4.0;
+        AudioOptions high = candidate;
+        high.exhaustAttackGain = 8.0;
+        const auto lowRun = runAudio(v8, low, 2400, 8, true);
+        const auto highRun = runAudio(v8, high, 2400, 8, true);
+        check(lowRun.diagnostics.attackRms > 0.0
+              && highRun.diagnostics.attackRms > lowRun.diagnostics.attackRms
+              && highRun.hfRatio > lowRun.hfRatio
+              && highRun.peak < 1.0,
+              "attack detail level scales monotonically with its gain");
+        const auto noEvents = runAudio(v8, candidate, 1200, 8, false);
+        check(noEvents.diagnostics.attackEvents == 0 && noEvents.diagnostics.attackRms == 0.0
+              && sameFrames(noEvents.frames, runAudio(v8, standard, 1200, 8, false).frames),
+              "attack detail stays silent without firing events");
+        // All engine topologies accept the attack candidate and stay bounded.
+        for (const auto& [config, cylinders] : std::array<std::pair<EngineConfig, int>, 4>{
+                 std::pair{v8, 8}, std::pair{inline4, 4}, std::pair{inline6, 6}, std::pair{boxer6, 6}}) {
+            const auto result = runAudio(config, candidate, 1200, cylinders, true);
+            check(std::isfinite(result.peak) && result.peak > 0.0 && result.peak < 1.0
+                  && result.diagnostics.attackEvents > 0 && result.diagnostics.finite,
+                  "attack candidate works across engine topologies");
+        }
+    }
+    // Dynamics candidate: limiter stabilization is inert without the limiter,
+    // converges toward legacy correction under sustained limiter activity, and
+    // remains bounded; all candidates bound an overload.
+    {
+        const auto candidate = audioCandidateDynamicsOptions();
+        AudioOptions plain = audioCandidateOptions();
+        plain.agcCorrectionWeight = candidateDynamicsAgcWeight;
+        const auto plainRun = runAudio(v8, plain, 1200, 8, false);
+        const auto candidateRun = runAudio(v8, candidate, 1200, 8, false);
+        check(sameFrames(plainRun.frames, candidateRun.frames)
+              && candidateRun.diagnostics.effectiveAgcWeight == candidateDynamicsAgcWeight,
+              "limiter stabilization is inert while the limiter is inactive");
+        const auto stabilized = runAudio(v8, candidate, 24000, 8, false, 1.0, true);
+        const auto plainLimiter = runAudio(v8, plain, 24000, 8, false, 1.0, true);
+        bool differs = false;
+        for (std::size_t i = 0; i < stabilized.frames.size() && i < plainLimiter.frames.size(); ++i)
+            differs = differs || stabilized.frames[i].left != plainLimiter.frames[i].left
+                                || stabilized.frames[i].right != plainLimiter.frames[i].right;
+        metric("dynamics stabilized effective AGC weight", stabilized.diagnostics.effectiveAgcWeight);
+        check(differs && stabilized.diagnostics.effectiveAgcWeight > 0.9
+              && stabilized.diagnostics.effectiveAgcWeight <= 1.0
+              && std::isfinite(stabilized.peak) && stabilized.peak < 1.0,
+              "limiter stabilization blends toward legacy AGC under sustained limiter activity");
+        const auto repeat = runAudio(v8, candidate, 24000, 8, false, 1.0, true);
+        check(sameFrames(stabilized.frames, repeat.frames),
+              "dynamics limiter stabilization is deterministic");
+        for (const auto& options : {audioCandidateResonanceOptions(), audioCandidateAttackOptions(),
+                                    audioCandidateDynamicsOptions()}) {
+            const auto overload = runAudio(v8, options, 600, 8, true, 1.0e6);
+            check(std::isfinite(overload.peak) && overload.peak < 0.98
+                  && overload.diagnostics.finite,
+                  "Phase A candidate soft limiter bounds overload");
+        }
+    }
+}
+
 void engineEventFlags(const std::filesystem::path& configDir) {
     const auto cfg = loadConfig(configDir / "v8.json");
     Engine engine(cfg);
@@ -5583,6 +5846,7 @@ int main(int argc, char** argv) {
             startupAudioGateTest();
             audioRealismCandidates(std::filesystem::path(argv[1]).parent_path());
             audioFidelityExperiments(std::filesystem::path(argv[1]).parent_path());
+            audioPhaseACandidates(std::filesystem::path(argv[1]).parent_path());
             engineEventFlags(std::filesystem::path(argv[1]).parent_path());
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");

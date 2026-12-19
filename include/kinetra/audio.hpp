@@ -39,6 +39,11 @@ inline constexpr double candidateOutletRadiationGain = 0.02;
 // State-driven flow-noise calibration (amplitude at the reference velocity).
 inline constexpr double defaultExhaustJetNoiseGain = 0.02;
 inline constexpr double defaultIntakeNoiseGain = 0.0025;
+// Phase A candidate defaults (all opt-in; default AudioOptions{} is neutral).
+inline constexpr double candidateResonanceMode430GainDb = -4.5;
+inline constexpr double candidateResonanceMode430QScale = 0.75;
+inline constexpr double candidateDynamicsAgcWeight = 0.5;
+inline constexpr double candidateAttackGain = 10.0;
 
 struct AudioOptions {
     MasteringMode mastering{MasteringMode::legacy};
@@ -83,6 +88,16 @@ struct AudioOptions {
     // spin-down to 30 RPM and release with a smooth 0.80 s fade so the
     // mechanical/modal ring-out is not cut abruptly.
     bool shutdownTail{false};
+    // Phase A candidate A/C controls. All default neutral so the approved
+    // standard chain and AudioOptions{} remain bit-identical.
+    // Combustion/valve firing-event attack detail layer (1-4 kHz): linear
+    // calibration relative to the smoothed local 1-4 kHz exhaust presence
+    // level. 0 disables.
+    double exhaustAttackGain{0.0};
+    // Weighted-AGC limiter stabilization: while the engine limiter is active,
+    // blend the effective AGC correction weight toward legacy (1.0) so limiter
+    // pulsing stays bounded while normal operation keeps the base weighting.
+    bool agcLimiterStabilize{false};
 };
 
 // Renderer-independent acoustic topology derived from EngineConfig. The legacy
@@ -115,6 +130,13 @@ void validateAudioOptions(const AudioOptions& options);
 // Original phase-1 experimental composite, kept explicitly reproducible for
 // diagnosis/A-B comparison (fixed gain, dry IR, outlet radiation, etc.).
 [[nodiscard]] AudioOptions audioCandidateFullOptions();
+// Phase A opt-in candidate presets (each starts from audioDefaultOptions()):
+//  - resonance: tames the dominant 430 Hz procedural IR mode (gain/Q).
+//  - attack: adds the deterministic firing-event 1-4 kHz detail layer.
+//  - dynamics: weighted AGC (0.5) with limiter stabilization.
+[[nodiscard]] AudioOptions audioCandidateResonanceOptions();
+[[nodiscard]] AudioOptions audioCandidateAttackOptions();
+[[nodiscard]] AudioOptions audioCandidateDynamicsOptions();
 
 // Read-only diagnostics for A/B measurements and validation.
 struct AudioDiagnostics {
@@ -135,6 +157,9 @@ struct AudioDiagnostics {
     std::array<double, 4> layerGain{};
     std::uint64_t outputFrames{};
     bool finite{true};
+    double attackRms{};
+    std::uint64_t attackEvents{};
+    double effectiveAgcWeight{1.0};
 };
 
 bool parseMasteringMode(std::string_view text, MasteringMode& mode);
@@ -322,6 +347,18 @@ private:
         double noiseGridPrev{}, noiseGridNext{};
         bool noiseGridInit{};
     };
+    // Reduced-order combustion/valve firing-event exhaust attack detail:
+    // deterministic 1-4 kHz broadband noise bursts excited at per-cylinder
+    // burn-start events (phase-incoherent with the tonal exhaust body).
+    struct AttackChannel {
+        double envelope{};
+        double x1{}, x2{}, y1{}, y2{};
+        double pendingImpulse{};
+        std::uint64_t events{};
+    };
+    struct AttackFilter {
+        double b0{}, b1{}, b2{}, a1{}, a2{};
+    };
     static constexpr int firLength = 47;
     static constexpr int delayLength = 4096;
     static constexpr int outputDelayLength = 4096;
@@ -360,6 +397,19 @@ private:
     std::array<AudioFrame, firLength> fir_{};
     std::array<double, firLength> taps_{};
     std::array<ExhaustChannel, 2> exhaust_{};
+    AttackFilter attackFilter_{};
+    AttackFilter attackDetector_{};
+    std::array<AttackChannel, 2> attackChannels_{};
+    std::array<Butterworth4, 2> attackLowpass_{};
+    std::array<double, 2> attackDetectorX1_{}, attackDetectorX2_{}, attackDetectorY1_{}, attackDetectorY2_{};
+    std::array<std::array<float, outputDelayLength>, 2> attackSpatialDelay_{};
+    std::array<double, 2> attackReference_{};
+    double attackSpatialReferenceGain_{0.07};
+    int attackSpatialWrite_{};
+    std::array<bool, EngineState::maxAcousticCylinders> previousBurning_{};
+    bool attackAngleValid_{false};
+    double limiterActivity_{};
+    double effectiveAgcWeight_{1.0};
     std::array<std::array<Path, 2>, 2> exhaustDirect_{}, exhaustGround_{};
     std::array<std::array<double, 2>, 2> exhaustCosTheta_{};
     std::array<std::array<double, 2>, 2> exhaustDirectivity_{};
@@ -369,9 +419,9 @@ private:
     std::array<double, 2> travelTimeSeconds_{};
     std::array<double, 2> bankJetAmplitude_{}, bankJetWeight_{}, bankDensityRatio_{}, bankMach_{};
     std::array<double, 4> mixScale_{1.0, 1.0, 1.0, 1.0};
-    std::array<std::uint64_t, 6> gridNoiseIndex_{};
-    std::array<double, 6> gridNoisePrev_{}, gridNoiseNext_{};
-    std::array<bool, 6> gridNoiseInit_{};
+    std::array<std::uint64_t, 8> gridNoiseIndex_{};
+    std::array<double, 8> gridNoisePrev_{}, gridNoiseNext_{};
+    std::array<bool, 8> gridNoiseInit_{};
     std::array<std::array<OrderNotch, 2>, 2> exhaustNotch_{};
     double exhaustLevelPeak_{}, exhaustLevelGain_{}, effectiveGain_{};
     double runGate_{}, runHold_{};
@@ -383,7 +433,9 @@ private:
     // Diagnostic accumulators.
     double diagRawPeak_{}, diagMasteredPeak_{}, diagOutputPeak_{};
     double diagRawSquares_{}, diagMasteredSquares_{}, diagOutputSquares_{};
+    double diagAttackSquares_{};
     double diagMinGain_{}, diagMaxGain_{};
+    std::uint64_t diagAttackEvents_{};
     std::uint64_t diagFrames_{};
     bool diagFinite_{true};
 };
