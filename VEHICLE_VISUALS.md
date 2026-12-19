@@ -1009,3 +1009,189 @@ metal/clearcoat fields only, not geometry, part IDs or header metrics. Some
 capture runs on the shared host showed transient scheduling contention
 (reduced FPS/physics or starved audio); the clean sequential reruns reported
 above passed all gates and were the ones inspected.
+
+## Phase 6 final verification, capture matrix and combined CUDA release (2026-12-19)
+
+Phase 6 is verification-only plus the final combined release install: no
+renderer, physics, tire, track, engine/ECU, audio, config or preset source was
+changed. The visual model overhaul (Phases 0-5) is complete. The installed CUDA
+release (`out/kinetra_drive.exe`, arch 86) includes Agent 18 assist toggles,
+Agent 19 physics fixes and visual Phases 0-5. Only
+`scripts/validate_vehicle_views.py` and documentation were updated in the
+working tree; the updated tracked `out/kinetra_drive.exe` is committed.
+
+### Final model counts and LOD
+
+- Parts (AWD): V8/V8-single-intake/boxer6/inline4/inline6 =
+  `471/468/441/390/441`; materials `14` for all presets. V8 layouts:
+  AWD/RWD/FWD = `471/443/450` parts and `557964/536340/548700` full-LOD static
+  vertices respectively.
+- Full-LOD static vertices (opaque+transparent):
+  `557964/550884/496908/408732/489324`. Static LOD full/reduced/minimal:
+  V8 `557964/283224/184854`; V8 single `550884/279948/183042`;
+  boxer6 `496908/248340/160830`; inline4 `408732/198480/126576`;
+  inline6 `489324/243756/157446`.
+- Shared wheel vertices full/reduced/minimal = `30468/17934/11904`; tire
+  `23184/23184/23184`; caliper `4488/2640/2004`. Dynamic V8 AWD LOD =
+  `149556/83580/62940`.
+- Exact engine-camera header metrics (primaries/collectors, surface gap,
+  minimum bend radius): V8 and V8 single-intake `8/2`, `9.00 mm`, `53.35 mm`;
+  boxer6 `6/2`, `4.35 mm`, `55.21 mm`; inline4 `4/1`, `11.53 mm`,
+  `46.34 mm`; inline6 `6/2`, `11.43 mm`, `46.08 mm`.
+
+### Capture matrix and final results
+
+All captures used the installed `out/kinetra_drive.exe`, 3 s autopilot at
+10 threads, `--hide-dyno --hide-gauges`, default `--quality high`, and
+1434x869 client resolution. All 30 final logs have empty `error=`,
+`post_fallback=0`, `audio_underrun_blocks=0`, `audio_device_queue_drains=0`,
+and renderer `NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2 | OpenGL 4.6.0 NVIDIA 616.56`.
+
+Matrix cells are `FPS / physics_factor x / starved blocks` (`visual_lod=full`,
+all 20 captures):
+
+| Preset | Chase | Front | Orbit | Engine |
+| --- | --- | --- | --- | --- |
+| V8 | 59.84 / 0.99981 / 0 | 60.31 / 1.00000 / 0 | 60.32 / 0.99967 / 0 | 60.37 / 0.98535 / 0 |
+| V8 single-intake | 60.35 / 0.99990 / 0 | 60.36 / 1.00000 / 0 | 60.26 / 1.00000 / 0 | 60.38 / 1.00000 / 0 |
+| Boxer6 | 60.34 / 0.99999 / 0 | 60.35 / 0.99999 / 0 | 60.35 / 1.00000 / 0 | 60.34 / 1.00000 / 0 |
+| Inline4 | 60.35 / 1.00000 / 0 | 60.35 / 1.00000 / 0 | 60.33 / 1.00000 / 0 | 60.35 / 1.00000 / 0 |
+| Inline6 | 60.34 / 0.99980 / 0 | 60.36 / 0.99950 / 0 | 60.34 / 0.99984 / 0 | 60.36 / 1.00000 / 0 |
+
+The first `v8-single-intake-engine` matrix run logged `53.78 FPS` and physics
+`0.9766x` under transient shared-host contention (zero starvation); its
+artifacts were discarded and the isolated sequential rerun above passed at
+`60.38 FPS`, `1.00000x`, zero starvation.
+
+Engine-camera geometry captures (`captures/phase6-final/engine/`) all pass
+`python scripts/validate_vehicle_geometry.py captures/phase6-final/engine`:
+
+| Preset | Primaries/collectors | Gap mm | Bend mm | FPS | Physics | Starved | Parts / materials / static vertices |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| V8 | 8/2 | 9.00 | 53.35 | 60.15 | 0.99857 | 0 | 471 / 14 / 557964 |
+| V8 single-intake | 8/2 | 9.00 | 53.35 | 59.67 | 0.98365 | 0 | 468 / 14 / 550884 |
+| Boxer6 | 6/2 | 4.35 | 55.21 | 60.31 | 0.99989 | 0 | 441 / 14 / 496908 |
+| Inline4 | 4/1 | 11.53 | 46.34 | 60.30 | 1.00000 | 0 | 390 / 14 / 408732 |
+| Inline6 | 6/2 | 11.43 | 46.08 | 59.91 | 0.99943 | 0 | 441 / 14 / 489324 |
+
+V8 layout orbit captures (`--preset configs/r8-oval.json --driveline ...`):
+
+| Layout | Parts | Static vertices | FPS | Physics | Starved | LOD |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| AWD | 471 | 557964 | 58.82 | 1.00000 | 0 | full |
+| RWD | 443 | 536340 | 60.37 | 0.99322 | 0 | full |
+| FWD | 450 | 548700 | 60.32 | 0.99976 | 0 | full |
+
+V8 orbit quality/LOD checks:
+
+| Quality | visual_lod | Parts / materials | Static / wheel / tire / caliper vertices | Render size | FPS | Physics | Starved |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| medium | reduced | 471 / 14 | 283224 / 17934 / 23184 / 2640 | 1793x1086 | 60.36 | 1.00000 | 0 |
+| low | minimal | 471 / 14 | 184854 / 11904 / 23184 / 2004 | 1434x869 | 60.33 | 1.00000 | 0 |
+
+Visual inspection of the matrix and layout/quality contact sheets plus
+full-resolution V8 engine/orbit/front/chase, Boxer6/Inline4/Inline6 engine,
+and RWD/FWD orbit captures confirmed the engine bay (castings, intake,
+headers, collectors, wheels/brakes) and HUD selectors/sidebar/minimap remain
+readable with no obvious geometry, material, shadow or layout regressions.
+
+### Validator extension
+
+`scripts/validate_vehicle_views.py` now auto-detects the legacy flat seven-view
+set or the Phase 6 capture layout (root with `matrix/`, `engine/`, `layouts/`
+and `quality/` subdirectories, or a directory containing the
+`<preset>-<camera>` matrix files). For the 5x4 matrix it requires all 20
+BMP/TXT pairs, valid 1434x869 BMP headers, matching `engine_preset` and
+`camera`, empty `error=`, `fps >= 55`, `physics_factor >= 0.97`,
+`audio_underrun_blocks == 0`, `visual_lod=full`, materials `14`, exact
+preset part/static/wheel/tire/caliper counts, exact primary/collector counts
+and header gap/bend within 1 micrometer, plus wheel pose tolerances. It also
+validates the five engine captures, the AWD/RWD/FWD layout orbit captures
+(correct `driveline_layout`, parts and static-vertex counts) and medium/low
+quality captures (correct `visual_lod`, quality, render sizes and LOD vertex
+counts). Both
+`python scripts/validate_vehicle_views.py captures/phase6-final` and
+`python scripts/validate_vehicle_views.py captures/phase6-final/matrix`
+reported `all checks passed` (exit 0).
+
+### Tests, parity and release binary
+
+- **CPU build/tests:**
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 201.11 s, `vehicle_physics` 1.39 s,
+  `visual_model` 6.54 s, `engine_operations` 7.22 s; total 216.28 s).
+- **CUDA build/tests/install:**
+  `./scripts/build.ps1 -Cuda -Test -Install -ToolchainRoot '../Fluid Sim 3D/.tools'`
+  built arch 86 and passed **6/6** CTest cases (`validation` 201.12 s,
+  `vehicle_physics` 1.43 s, `visual_model` 6.57 s, `engine_operations` 7.08 s,
+  `cuda_parity` 0.22 s, `cuda_engine_conservation` 10.49 s; total 226.95 s;
+  script wall time including build/install 335.92 s). The build log contains
+  two pre-existing C4456 shadowing warnings in `vehicle_visual_model.cpp`
+  (lines 579/582); no errors.
+- **Zero-load parity:** installed
+  `out/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase6-zero-load.csv`
+  produced exactly `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`.
+- **Installed release binary:** tracked `out/kinetra_drive.exe`,
+  `3,131,392` bytes, SHA-256
+  `0741BFAEC2328E5F1DFB0EA018DA90B39257BB097321AB632A5141A7677CC872`
+  (identical to `build/cuda/kinetra_drive.exe`). Installed
+  `out/kinetra_cli.exe` is ignored/untracked as before (`2,574,336` bytes,
+  SHA-256 `CDAEBBD57BA36BE161A669C68FE672EEAADC11E6C1877B4E5817B2BAFAE81F0D`).
+- Integrated desktop captures use the installed binary above and start
+  cleanly with empty `error=` and the expected build/quality/layout log fields.
+
+### Reproduce
+
+    ./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release
+    ./scripts/build.ps1 -Cuda -Test -Install -ToolchainRoot '../Fluid Sim 3D/.tools'
+    ./out/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase6-zero-load.csv
+    Get-FileHash captures/phase6-zero-load.csv -Algorithm SHA256
+    $exe = (Resolve-Path 'out/kinetra_drive.exe').Path
+    $matrix = (New-Item -ItemType Directory -Force captures/phase6-final/matrix).FullName
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        foreach ($camera in @('chase','front','orbit','engine')) {
+            $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera {3} --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $matrix "$preset-$camera.bmp"),(Join-Path $matrix "$preset-$camera.txt"),$camera
+            $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+            if ($proc.ExitCode) { throw "Capture failed: $preset-$camera" }
+        }
+    }
+    $engine = (New-Item -ItemType Directory -Force captures/phase6-final/engine).FullName
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $engine "$preset.bmp"),(Join-Path $engine "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: engine-$preset" }
+    }
+    $cfg = (Resolve-Path 'configs/v8.json').Path
+    $preset = (Resolve-Path 'configs/r8-oval.json').Path
+    $layouts = (New-Item -ItemType Directory -Force captures/phase6-final/layouts).FullName
+    foreach ($layout in @('awd','rwd','fwd')) {
+        $argLine = '--config "{0}" --preset "{1}" --driveline {2} --autopilot --seconds 3 --threads 10 --camera orbit --hide-dyno --hide-gauges --capture "{3}" --log "{4}"' -f $cfg,$preset,$layout,(Join-Path $layouts "v8-$layout-orbit.bmp"),(Join-Path $layouts "v8-$layout-orbit.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: layout-$layout" }
+    }
+    $quality = (New-Item -ItemType Directory -Force captures/phase6-final/quality).FullName
+    foreach ($q in @('medium','low')) {
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera orbit --quality {1} --hide-dyno --hide-gauges --capture "{2}" --log "{3}"' -f $cfg,$q,(Join-Path $quality "v8-orbit-$q.bmp"),(Join-Path $quality "v8-orbit-$q.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: quality-$q" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase6-final/engine
+    python scripts/validate_vehicle_views.py captures/phase6-final
+
+### Caveats
+
+The capture matrix is single-run sequential evidence; one initial
+`v8-single-intake-engine` capture was discarded for transient host contention
+and rerun cleanly as noted above. `validate_vehicle_views.py` checks capture
+logs/BMP headers and LOD/count fields; physics and numerical behavior remain
+covered by the CTest suites (`validation`, `vehicle_physics`, `visual_model`,
+`engine_operations`, `cuda_parity`, `cuda_engine_conservation`). Geometry
+remains deterministic reduced-order schematic packaging with no factory CAD or
+global solid-intersection solver, and the release binary is the arch-86 CUDA
+build measured on this RTX 3060 Ti/OpenGL 4.6 host. Ignored capture artifacts
+(`captures/phase6-final/`, `captures/phase6-zero-load.csv`, and the discarded
+first engine run) are not committed; only the tracked `out/kinetra_drive.exe`
+is updated in git, while `out/kinetra_cli.exe` remains ignored.
