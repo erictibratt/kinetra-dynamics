@@ -1326,6 +1326,10 @@ constexpr float drivelineButtonX = 18.0f;
 constexpr float drivelineButtonY = 360.0f;
 constexpr float drivelineButtonWidth = 282.0f;
 constexpr float drivelineButtonHeight = 46.0f;
+constexpr float assistButtonX = 18.0f;
+constexpr float assistButtonY = 416.0f;
+constexpr float assistButtonWidth = 282.0f;
+constexpr float assistButtonHeight = 46.0f;
 
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
@@ -1344,6 +1348,7 @@ struct Options {
     bool trackExplicit{};
     DriveLayout driveline{DriveLayout::allWheelDrive};
     bool drivelineExplicit{};
+    DriveAssistSettings assists{};
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
     AudioOptions audio = audioDefaultOptions();
 };
@@ -1353,6 +1358,8 @@ struct SharedInput {
     double throttle{}, brake{}, steer{}, handbrake{};
     double clutch{1.0}; // 0 pressed/disengaged .. 1 released
     bool shiftUp{}, shiftDown{}, reset{}, reverse{};
+    DriveAssistSettings assists{};
+    bool assistsDirty{};
 };
 
 struct SharedOutput {
@@ -1444,6 +1451,12 @@ private:
             driveOptions.threads = options_.threads;
             driveOptions.cuda = options_.cuda;
             driveOptions.seededBestLap = ghost.lapTime;
+            driveOptions.tractionControl = options_.assists.tractionControl;
+            driveOptions.antiLockBrakes = options_.assists.antiLockBrakes;
+            driveOptions.stabilityAssist = options_.assists.stabilityAssist;
+            driveOptions.steeringYawRateAssist = options_.assists.steeringYawRateAssist;
+            driveOptions.autoHold = options_.assists.autoHold;
+            driveOptions.idleAssist = options_.assists.idleAssist;
             DriveSession session(std::move(config), std::move(preset_.driveline), std::move(preset_.vehicle),
                                  std::move(preset_.track), driveOptions);
             LapGhostRecorder ghostRecorder(ghost);
@@ -1531,6 +1544,8 @@ private:
             });
             while (!stop.stop_requested()) {
                 DriverInput input;
+                bool applyAssists = false;
+                DriveAssistSettings requestedAssists;
                 {
                     std::lock_guard lock(input_->mutex);
                     input.throttle = input_->throttle;
@@ -1543,7 +1558,13 @@ private:
                     input.reset = input_->reset;
                     input.reverse = input_->reverse;
                     input_->shiftUp = input_->shiftDown = input_->reset = input_->reverse = false;
+                    if (input_->assistsDirty) {
+                        requestedAssists = input_->assists;
+                        input_->assistsDirty = false;
+                        applyAssists = true;
+                    }
                 }
+                if (applyAssists) session.setAssists(requestedAssists);
                 if (options_.autopilot) input = autopilotInput(session);
                 const auto now = Clock::now();
                 const double elapsed = std::chrono::duration<double>(now - begin).count();
@@ -1786,6 +1807,7 @@ public:
     }
     void setTrackChoiceLabel(std::string label) { trackChoiceLabel_ = std::move(label); }
     void setDrivelineChoiceLabel(std::string label) { drivelineChoiceLabel_ = std::move(label); }
+    void setAssists(const DriveAssistSettings& settings) { assistSettings_ = settings; }
     void setGhost(LapGhost ghost) {
         ghost_ = std::move(ghost);
         ghostAvailable_ = !ghost_.samples.empty();
@@ -3392,12 +3414,17 @@ private:
         const float sx = width - sidebarWidth;
         const auto minimapLayout = minimapPanelLayout(width, height, !minimap_.empty());
         const bool minimapDrawn = minimapLayout.visible;
-        const float panelX = minimapDrawn ? minimapLayout.x + minimapLayout.w + 16.0f : 18.0f;
+        const float panelH = std::clamp(height * 0.36f, 236.0f, 360.0f);
+        const float panelY = height - panelH - 16.0f;
+        float panelX = minimapDrawn ? minimapLayout.x + minimapLayout.w + 16.0f : 18.0f;
+        // At short window heights the chart's top edge overlaps the stacked
+        // left selector column; keep the same 16 px clearance used by the
+        // gauge cluster so the new ASSISTS button never overlaps the chart.
+        if (panelY < assistButtonY + assistButtonHeight + 8.0f)
+            panelX = std::max(panelX, assistButtonX + assistButtonWidth + 16.0f);
         const float panelRight = sx - 16.0f;
         const float panelW = panelRight - panelX;
         if (panelW < 320.0f || height < 480.0f) return;
-        const float panelH = std::clamp(height * 0.36f, 236.0f, 360.0f);
-        const float panelY = height - panelH - 16.0f;
         const Color panel{0.028f, 0.040f, 0.054f, 0.90f};
         const Color edge = rgba(0.22f, 0.31f, 0.38f, 0.9f);
         const Color white{0.91f, 0.95f, 0.98f, 1.0f};
@@ -3904,7 +3931,9 @@ private:
         const float sx = width - sidebar;
         // Scale sidebar content vertically for shorter windows so the controls
         // guide (anchored above the fixed status block) never overlaps it.
-        const float layoutK = std::clamp((height - 208.0f) / 684.0f, 0.60f, 1.0f);
+        // 730 units include the existing 684-unit content block plus the two
+        // compact ASSISTS status rows.
+        const float layoutK = std::clamp((height - 208.0f) / 730.0f, 0.60f, 1.0f);
         const float s = 1.90f * layoutK; // HUD font scale
         const float hudSmall = 1.50f;
         const Color panel{0.035f, 0.048f, 0.062f, 0.88f};
@@ -3966,6 +3995,20 @@ private:
         const std::string drivelineHint = "CLICK / F4";
         addText(b, fontInfo_, drivelineButtonX + drivelineButtonWidth - 10.0f - textWidth(fontInfo_, drivelineHint, 1.25f),
                 drivelineButtonY + 25.0f, 1.25f, drivelineHint, muted);
+        // Clickable live assist on/off selector beneath the driveline selector.
+        addRect(b, assistButtonX, assistButtonY, assistButtonWidth, assistButtonHeight, panel);
+        addRect(b, assistButtonX, assistButtonY, assistButtonWidth, 1.0f, rgba(0.22f, 0.31f, 0.38f, 0.9f));
+        addText(b, fontInfo_, assistButtonX + 12.0f, assistButtonY + 7.0f, 1.25f, "ASSISTS", muted);
+        int assistOnCount = 0;
+        for (const auto& info : driveAssistPresets)
+            if (driveAssistEnabled(assistSettings_, info.assist)) ++assistOnCount;
+        const std::string assistSummary = assistOnCount == static_cast<int>(driveAssistPresets.size())
+            ? "ALL ON" : assistOnCount == 0 ? "ALL OFF" : std::to_string(assistOnCount) + "/6 ON";
+        addText(b, fontInfo_, assistButtonX + 12.0f, assistButtonY + 23.0f, 1.75f, assistSummary,
+                assistOnCount == static_cast<int>(driveAssistPresets.size()) ? accent : amber);
+        const std::string assistHint = "CLICK / F5";
+        addText(b, fontInfo_, assistButtonX + assistButtonWidth - 10.0f - textWidth(fontInfo_, assistHint, 1.25f),
+                assistButtonY + 25.0f, 1.25f, assistHint, muted);
         if (dynoVisible_) drawDynoChart(frame, b);
         if (gaugesVisible_) drawGaugeCluster(frame, b);
         // Modern glass HUD track map in the lower-left corner of the main viewport.
@@ -4047,6 +4090,28 @@ private:
         if (frame.telemetry.autoHolding) { addText(b, fontInfo_, sx + 18, y, s, "AUTO HOLD", accent); y += 23.0f * layoutK; }
         else if (frame.telemetry.stabilityActive) { addText(b, fontInfo_, sx + 18, y, s, "STABILITY ASSIST ACTIVE", blue); y += 23.0f * layoutK; }
         else if (frame.telemetry.barrierContact) { addText(b, fontInfo_, sx + 18, y, s, "BARRIER CONTACT", amber); y += 23.0f * layoutK; }
+        // Compact live ASSISTS status: two rows of three tokens with ON/OFF and
+        // active highlights for ESC / AUTO-HOLD. Disabled systems are amber.
+        {
+            const auto& telemetry = frame.telemetry;
+            auto drawAssistToken = [&](float tx, float ty, const DriveAssistInfo& info, bool enabled, bool active) {
+                const std::string state = enabled ? (active ? "ACT" : "ON") : "OFF";
+                const Color color = !enabled ? amber : (active ? blue : accent);
+                addText(b, fontInfo_, tx, ty, s, std::string(info.shortLabel) + " " + state, color);
+            };
+            const float colW = (sidebar - 36.0f) / 3.0f;
+            const float row1 = y;
+            const float row2 = y + 23.0f * layoutK;
+            for (std::size_t i = 0; i < driveAssistPresets.size(); ++i) {
+                const auto& info = driveAssistPresets[i];
+                const bool enabled = driveAssistEnabled(assistSettings_, info.assist);
+                const bool active = (info.assist == DriveAssist::stabilityAssist && telemetry.stabilityActive)
+                    || (info.assist == DriveAssist::autoHold && telemetry.autoHolding);
+                drawAssistToken(sx + 18.0f + colW * static_cast<float>(i % 3),
+                                (i < 3 ? row1 : row2), info, enabled, active);
+            }
+            y += 46.0f * layoutK;
+        }
         // Physics debug panel: body attitude and per-wheel loads/suspension.
         heading("PHYSICS", muted);
         line("ROLL/PITCH", fixed(frame.vehicle.roll / degrees, 1) + " / " + fixed(frame.vehicle.pitch / degrees, 1) + " DEG", white);
@@ -4078,7 +4143,7 @@ private:
         else if (gearboxType_ == GearboxType::automatic) shiftGuide = "AUTO SHIFT";
         addText(b, fontInfo_, sx + 18, guideLine, hudSmall, shiftGuide, muted); guideLine += 19.0f;
         addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "SPACE HANDBRAKE  R REV  BKSP RESET", muted); guideLine += 19.0f;
-        addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "G DYNO  H GAUGES  F1-F4 SELECT", muted);
+        addText(b, fontInfo_, sx + 18, guideLine, hudSmall, "G DYNO  H GAUGES  F1-F5 SELECT", muted);
         // Bottom status.
         const float bottom = height - 88.0f;
         addText(b, fontInfo_, sx + 18, bottom, hudSmall,
@@ -4151,6 +4216,7 @@ private:
     std::string drivelineChoiceLabel_{"AWD"};
     GearboxType gearboxType_{GearboxType::dct};
     std::string gearboxChoiceLabel_{"DCT"};
+    DriveAssistSettings assistSettings_{};
     DynoView dynoView_;
     bool dynoVisible_{true};
     bool gaugesVisible_{true};
@@ -4392,6 +4458,7 @@ public:
             gaugeButtonPressed_ = false;
             trackButtonPressed_ = false;
             drivelineButtonPressed_ = false;
+            assistButtonPressed_ = false;
             syncInput();
             return 0;
         case WM_LBUTTONDOWN: {
@@ -4428,8 +4495,13 @@ public:
                     drivelineButtonPressed_ = true;
                     return 0;
                 }
+                if (mx >= static_cast<int>(assistButtonX) && mx <= static_cast<int>(assistButtonX + assistButtonWidth)
+                    && my >= static_cast<int>(assistButtonY) && my <= static_cast<int>(assistButtonY + assistButtonHeight)) {
+                    assistButtonPressed_ = true;
+                    return 0;
+                }
             }
-            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = trackButtonPressed_ = drivelineButtonPressed_ = false;
+            engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_ = gaugeButtonPressed_ = trackButtonPressed_ = drivelineButtonPressed_ = assistButtonPressed_ = false;
             dragging_ = true;
             lastMouseX_ = mx;
             lastMouseY_ = my;
@@ -4438,15 +4510,18 @@ public:
         }
         case WM_LBUTTONUP: {
             if (engineButtonPressed_ || gearboxButtonPressed_ || dynoButtonPressed_
-                || gaugeButtonPressed_ || trackButtonPressed_ || drivelineButtonPressed_) {
+                || gaugeButtonPressed_ || trackButtonPressed_ || drivelineButtonPressed_
+                || assistButtonPressed_) {
                 const bool enginePressed = engineButtonPressed_;
                 const bool gearboxPressed = gearboxButtonPressed_;
                 const bool dynoPressed = dynoButtonPressed_;
                 const bool gaugePressed = gaugeButtonPressed_;
                 const bool trackPressed = trackButtonPressed_;
                 const bool drivelinePressed = drivelineButtonPressed_;
+                const bool assistPressed = assistButtonPressed_;
                 engineButtonPressed_ = gearboxButtonPressed_ = dynoButtonPressed_
-                    = gaugeButtonPressed_ = trackButtonPressed_ = drivelineButtonPressed_ = false;
+                    = gaugeButtonPressed_ = trackButtonPressed_ = drivelineButtonPressed_
+                    = assistButtonPressed_ = false;
                 const int mx = static_cast<int>(GET_X_LPARAM(lp));
                 const int my = static_cast<int>(GET_Y_LPARAM(lp));
                 if (enginePressed
@@ -4473,6 +4548,10 @@ public:
                     && mx >= static_cast<int>(drivelineButtonX) && mx <= static_cast<int>(drivelineButtonX + drivelineButtonWidth)
                     && my >= static_cast<int>(drivelineButtonY) && my <= static_cast<int>(drivelineButtonY + drivelineButtonHeight))
                     openDrivelineMenu(mx, my);
+                else if (assistPressed
+                    && mx >= static_cast<int>(assistButtonX) && mx <= static_cast<int>(assistButtonX + assistButtonWidth)
+                    && my >= static_cast<int>(assistButtonY) && my <= static_cast<int>(assistButtonY + assistButtonHeight))
+                    openAssistMenu(mx, my);
                 return 0;
             }
             dragging_ = false;
@@ -4533,6 +4612,7 @@ private:
                 renderer_->setTrackChoiceLabel(trackChoiceName_);
                 renderer_->setDrivelineChoiceLabel(std::string(driveLayoutLabel(drivePreset_.driveline.layout)));
                 renderer_->setGearboxChoice(options_.gearbox);
+                renderer_->setAssists(options_.assists);
                 renderer_->setDynoVisible(dynoVisible_);
                 renderer_->setGaugesVisible(gaugesVisible_);
                 renderer_->setDynoView(dynoView_);
@@ -4560,9 +4640,11 @@ private:
         player_.reset();
         audio_.reset();
         input_ = std::make_shared<SharedInput>();
+        input_->assists = options_.assists;
         output_ = std::make_shared<SharedOutput>();
         audio_ = std::make_unique<AudioQueue>();
         worker_ = std::make_unique<Worker>(options_, drivePreset_, *audio_, input_, output_);
+        if (renderer_) renderer_->setAssists(options_.assists);
         const auto primeDeadline = Clock::now() + std::chrono::milliseconds(1500);
         while (audio_->size() < idleRingFrames && Clock::now() < primeDeadline) {
             bool failed{};
@@ -4874,6 +4956,47 @@ private:
         if (chosen > 0) chooseDriveLayout(chosen - 1);
     }
 
+    // Live assist toggles: update the configured state, notify the renderer for
+    // immediate HUD feedback and hand the new state to the worker through
+    // SharedInput without restarting the DriveSession.
+    void applyLiveAssists() {
+        if (input_) {
+            std::lock_guard lock(input_->mutex);
+            input_->assists = options_.assists;
+            input_->assistsDirty = true;
+        }
+        if (renderer_) renderer_->setAssists(options_.assists);
+    }
+
+    void toggleAssist(int index) {
+        if (finished_) return;
+        if (index < 0 || index >= static_cast<int>(driveAssistPresets.size())) return;
+        const auto& info = driveAssistPresets[static_cast<std::size_t>(index)];
+        const bool currentlyEnabled = driveAssistEnabled(options_.assists, info.assist);
+        setDriveAssistEnabled(options_.assists, info.assist, !currentlyEnabled);
+        applyLiveAssists();
+    }
+
+    void openAssistMenu(int clientX, int clientY) {
+        if (!options_.capture.empty() || finished_) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        for (std::size_t i = 0; i < driveAssistPresets.size(); ++i) {
+            const auto& info = driveAssistPresets[i];
+            std::wstring name(info.label.begin(), info.label.end());
+            if (info.assist == DriveAssist::steeringYawRateAssist) name += L" (FEEDFORWARD ON)";
+            const UINT flags = MF_STRING
+                | (driveAssistEnabled(options_.assists, info.assist) ? MF_CHECKED : MF_UNCHECKED);
+            AppendMenuW(menu, flags, static_cast<UINT>(i + 1), name.c_str());
+        }
+        POINT at{clientX, clientY};
+        ClientToScreen(window_, &at);
+        SetForegroundWindow(window_);
+        const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, window_, nullptr);
+        DestroyMenu(menu);
+        if (chosen > 0) toggleAssist(chosen - 1);
+    }
+
     void chooseTrack(int index) {
         if (!options_.capture.empty() || finished_) return;
         if (index < 0 || index >= static_cast<int>(trackPresets.size())) return;
@@ -4985,6 +5108,18 @@ private:
         if (first && key == VK_F4) {
             keys_[static_cast<std::size_t>(key)] = false;
             cycleDriveLayout();
+            return;
+        }
+        if (first && key == VK_F5) {
+            keys_[static_cast<std::size_t>(key)] = false;
+            openAssistMenu(static_cast<int>(assistButtonX),
+                           static_cast<int>(assistButtonY + assistButtonHeight));
+            return;
+        }
+        if (first && (keys_[VK_CONTROL] || (GetKeyState(VK_CONTROL) & 0x8000))
+            && key >= '1' && key <= '6') {
+            keys_[static_cast<std::size_t>(key)] = false;
+            toggleAssist(key - '1');
             return;
         }
         if (first && key == 'G') {
@@ -5357,6 +5492,12 @@ private:
             << "\nvsync=" << (renderer_ ? (renderer_->vsyncEnabled() ? 1 : 0) : 0)
             << "\nauto_hold=" << (frame_.telemetry.autoHolding ? 1 : 0)
             << "\nstability_active=" << (frame_.telemetry.stabilityActive ? 1 : 0)
+            << "\nassist_tc=" << (options_.assists.tractionControl ? 1 : 0)
+            << "\nassist_abs=" << (options_.assists.antiLockBrakes ? 1 : 0)
+            << "\nassist_esc=" << (options_.assists.stabilityAssist ? 1 : 0)
+            << "\nassist_steering=" << (options_.assists.steeringYawRateAssist ? 1 : 0)
+            << "\nassist_auto_hold=" << (options_.assists.autoHold ? 1 : 0)
+            << "\nassist_idle=" << (options_.assists.idleAssist ? 1 : 0)
             << "\nbarrier_contact=" << (frame_.telemetry.barrierContact ? 1 : 0)
             << "\ncamera=" << camera_.mode
             << "\ngauges_visible=" << (gaugesVisible_ ? 1 : 0)
@@ -5476,6 +5617,7 @@ private:
     bool gaugeButtonPressed_{};
     bool trackButtonPressed_{};
     bool drivelineButtonPressed_{};
+    bool assistButtonPressed_{};
     bool dynoVisible_{true};
     bool gaugesVisible_{true};
     std::mutex dynoMutex_;
@@ -5515,8 +5657,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             else if (flag == L"--audio-candidate") options.audio = audioCandidateOptions();
             else if (flag == L"--audio-candidate-full") options.audio = audioCandidateFullOptions();
         }
+        auto applyAssistFlag = [&](const std::wstring& option) {
+            for (const auto& info : driveAssistPresets) {
+                std::wstring id(info.id.begin(), info.id.end());
+                if (option == L"--no-" + id) {
+                    setDriveAssistEnabled(options.assists, info.assist, false);
+                    return true;
+                }
+                if (option == L"--" + id) {
+                    setDriveAssistEnabled(options.assists, info.assist, true);
+                    return true;
+                }
+            }
+            return false;
+        };
         for (int i = 1; i < argc; ++i) {
             const std::wstring option = argv[i];
+            if (applyAssistFlag(option)) continue;
             if (option == L"--autopilot") { options.autopilot = true; continue; }
             if (option == L"--audio-legacy" || option == L"--audio-candidate" || option == L"--audio-candidate-full") { continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
@@ -5567,6 +5724,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 if (!parseDriveLayout(narrow, options.driveline))
                     throw std::invalid_argument("expected driveline awd, rwd or fwd");
                 options.drivelineExplicit = true;
+            }
+            else if (option == L"--assist") {
+                std::string narrow;
+                const std::wstring value = argv[++i];
+                narrow.reserve(value.size());
+                for (wchar_t ch : value) narrow.push_back(static_cast<char>(ch));
+                DriveAssist assist{};
+                bool enabled = true;
+                if (!parseDriveAssistToggle(narrow, assist, enabled))
+                    throw std::invalid_argument(
+                        "expected --assist NAME=on|off with NAME tc, abs, esc, steering-assist, auto-hold or idle-assist");
+                setDriveAssistEnabled(options.assists, assist, enabled);
             }
             else if (option == L"--quality" || option == L"--graphics-quality") {
                 const std::wstring value = argv[++i];

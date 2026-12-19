@@ -6,6 +6,8 @@
 #include "kinetra/vehicle.hpp"
 
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string_view>
@@ -30,6 +32,62 @@ inline constexpr std::array<GearboxPresetInfo, 4> gearboxPresets{{
 [[nodiscard]] std::string_view gearboxId(GearboxType type);
 [[nodiscard]] std::string_view gearboxLabel(GearboxType type);
 [[nodiscard]] bool parseGearbox(std::string_view id, GearboxType& result);
+
+// Existing driver-assistance systems that can be toggled at runtime without
+// restarting a DriveSession. Toggles affect only the existing branches in
+// DriveSession::advance; no new assistance logic is introduced.
+enum class DriveAssist : std::size_t {
+    tractionControl = 0,
+    antiLockBrakes,
+    stabilityAssist,
+    steeringYawRateAssist,
+    autoHold,
+    idleAssist,
+};
+
+inline constexpr std::size_t driveAssistCount = 6;
+
+struct DriveAssistInfo {
+    DriveAssist assist;
+    std::string_view id;          // canonical CLI/JSON-style id
+    std::string_view label;       // menu/HUD label
+    std::string_view shortLabel;  // compact sidebar token
+    std::string_view description;
+};
+
+// Ordered for the interactive ASSISTS menu and CLI --assist NAME=on|off.
+inline constexpr std::array<DriveAssistInfo, driveAssistCount> driveAssistPresets{{
+    {DriveAssist::tractionControl, "tc", "TRACTION CONTROL", "TC",
+     "Driven-wheel spin throttle reduction"},
+    {DriveAssist::antiLockBrakes, "abs", "ANTI-LOCK BRAKES", "ABS",
+     "Brake release when wheel slip indicates lockup"},
+    {DriveAssist::stabilityAssist, "esc", "STABILITY ASSIST (ESC)", "ESC",
+     "Yaw-error brake torque vectoring (85/15 rear/front)"},
+    {DriveAssist::steeringYawRateAssist, "steering-assist", "STEERING YAW ASSIST", "STEER",
+     "Yaw-rate target PI trim with countersteer; speed-sensitive steering feedforward remains active"},
+    {DriveAssist::autoHold, "auto-hold", "AUTO-HOLD", "HOLD",
+     "Hold stationary car when throttle is released"},
+    {DriveAssist::idleAssist, "idle-assist", "IDLE ASSIST", "IDLE",
+     "Drive-mode idle governor target (standalone idle target remains when off)"},
+}};
+
+struct DriveAssistSettings {
+    bool tractionControl{true};
+    bool antiLockBrakes{true};
+    bool stabilityAssist{true};
+    bool steeringYawRateAssist{true};
+    bool autoHold{true};
+    bool idleAssist{true};
+    bool operator==(const DriveAssistSettings&) const noexcept = default;
+};
+
+[[nodiscard]] bool parseDriveAssist(std::string_view id, DriveAssist& result);
+// Parses one NAME=on|off declaration (canonical ids plus common aliases,
+// case-insensitive). Returns false for unknown names or any value other than
+// on/off.
+[[nodiscard]] bool parseDriveAssistToggle(std::string_view text, DriveAssist& assist, bool& enabled);
+[[nodiscard]] bool driveAssistEnabled(const DriveAssistSettings& settings, DriveAssist assist) noexcept;
+void setDriveAssistEnabled(DriveAssistSettings& settings, DriveAssist assist, bool enabled) noexcept;
 
 struct DriveOptions {
     GearboxType gearbox{GearboxType::automatic};
@@ -128,6 +186,11 @@ struct DriveTelemetry {
     int gear{}, targetGear{}, laps{};
     bool shifting{}, offTrack{}, wrongWay{}, barrierContact{}, engineRunning{}, stalled{};
     bool autoHolding{}, stabilityActive{};
+    // Enabled state of the six existing driver-assistance systems. The
+    // steering flag covers only the yaw-rate target/trim; speed-sensitive
+    // steering feedforward remains active when it is false.
+    bool assistTractionControl{true}, assistAntiLockBrakes{true}, assistStability{true};
+    bool assistSteeringYawRate{true}, assistAutoHold{true}, assistIdle{true};
 };
 
 [[nodiscard]] TrackConfig defaultTrackConfig();
@@ -155,6 +218,13 @@ public:
     [[nodiscard]] const Track::Projection& projection() const { return projection_; }
     [[nodiscard]] const LapTimer& lapTimer() const { return lapTimer_; }
     [[nodiscard]] const DriveOptions& options() const { return options_; }
+    // Runtime assist toggles are atomic and take effect at the next vehicle
+    // substep inside advance() without resetting time, position or drivetrain
+    // state. Defaults come from DriveOptions at construction.
+    void setAssistEnabled(DriveAssist assist, bool enabled) noexcept;
+    [[nodiscard]] bool assistEnabled(DriveAssist assist) const noexcept;
+    void setAssists(const DriveAssistSettings& settings) noexcept;
+    [[nodiscard]] DriveAssistSettings assists() const noexcept;
     [[nodiscard]] DriveTelemetry telemetry() const;
     [[nodiscard]] double time() const { return engine_->state().time; }
     [[nodiscard]] int gear() const { return gear_; }
@@ -212,6 +282,7 @@ private:
     bool revMatchCut_{};
     bool autoHolding_{};
     bool stabilityActive_{};
+    std::array<std::atomic<bool>, driveAssistCount> assist_{};
 };
 
 // Simple pure-pursuit autopilot used by scripted tests and the drive demo.
