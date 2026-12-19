@@ -1,10 +1,10 @@
 # Agentstatus
 
-Uppdaterad: 2026-12-19 10:38
+Uppdaterad: 2026-12-19 10:56
 
-Master: `b109f5c` Verify vehicle geometry integration and update combined release binary
+Master: `8757d7c` Record vehicle geometry integration verification and steering audit status
 
-17 agenter: 16 klara/integrerade, 1 aktiva, 0 ovriga
+18 agenter: 17 klara/integrerade, 1 aktiva, 0 ovriga
 
 | # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
 |---:|---|---|---|---|---|---|---|
@@ -24,6 +24,7 @@ Master: `b109f5c` Verify vehicle geometry integration and update combined releas
 | 14 | Audio candidate isolation and repair | Diagnose rejected audio candidate, fix A/B export/gate/coupling defects, preserve legacy default and build legacy-anchored conservative candidate with stereo float A/B isolation matrix | Klar - integrerad | agent14/audio-candidate-isolation | cb4cbce Diagnose audio candidate, preserve legacy-anchored repair and float A/B export | audio-candidate |  |
 | 15 | Audio fidelity experiments | Stage opt-in dynamics (AGC correction), 430 Hz modal trials, layer/stem diagnostics, shutdown tail and sweep/events analysis on the new standard | Klar - integrerad | agent15/audio-dynamics-detail | f5c3f15 Add staged opt-in audio fidelity experiments and diagnostics | audio-fidelity |  |
 | 16 | Vehicle geometry phase 1 (Codex) | Refine connected exposed vehicle frame and engine-specific exhaust visual geometry with geometry validation script | Klar - integrerad | codex/vehicle-geometry-phase1 | 4998ab1 Refine connected vehicle frame and engine-specific exhaust geometry | vehicle-geometry-phase1 |  |
-| 17 | Steering and 3D vehicle physics audit | Read-only analysis of steering, suspension/damping/roll, tire slip/peak grip, Ackermann, input system and validation gaps with prioritized improvement proposals | Aktiv - read-only | - | - | - |  |
+| 17 | Steering and 3D vehicle physics audit | Read-only analysis of steering, suspension/damping/roll, tire slip/peak grip, Ackermann, input system and validation gaps with prioritized improvement proposals | Klar - read-only | - | - | - |  |
+| 18 | Assist toggles UI and CLI | Add live HUD selector/menu and CLI options to toggle TC/ABS/ESC/steering assist/auto-hold/idle assist while preserving defaults and existing behavior | Aktiv - vantar pa commit | agent18/assist-toggles | 8757d7c Record vehicle geometry integration verification and steering audit status | assist-toggles |  |
 
 Genereras med `./scripts/agent_status.ps1 -WriteMarkdown`; manifestet finns i `agents-status.json`.
