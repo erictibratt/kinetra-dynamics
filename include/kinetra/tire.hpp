@@ -12,9 +12,9 @@ struct TireConfig {
     double peakFriction{1.15};        // dimensionless dry-asphalt friction coefficient
     double peakSlipRatio{0.12};       // dimensionless
     double peakSlipAngle{0.14};       // rad
-    double shapeB{2.30};
-    double shapeC{1.50};
-    double shapeE{0.50};
+    double shapeB{2.30};              // normalized-slip scale (> 0)
+    double shapeC{1.50};              // peak/falloff shape, validated in (1, 2] to prevent sign inversion
+    double shapeE{0.50};              // curvature modifier in [0, 1)
     double loadReference{4000.0};     // N
     double loadSensitivity{0.06};     // relative friction change per (Fz/ref - 1)
     double relaxationLength{0.50};    // m

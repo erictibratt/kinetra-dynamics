@@ -70,11 +70,4 @@ struct Quat {
     Vec3 inverseRotate(const Vec3& v) const { return conjugate().rotate(v); }
 };
 
-// Rigid-body inertia tensor in the body frame (principal axes).
-struct BodyInertia {
-    double roll{520.0};   // kg m^2 about body x
-    double pitch{1750.0}; // kg m^2 about body y
-    double yaw{2300.0};   // kg m^2 about body z
-};
-
 } // namespace kinetra

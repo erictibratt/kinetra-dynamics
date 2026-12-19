@@ -58,7 +58,16 @@ public:
     [[nodiscard]] double width() const { return config_.width; }
     [[nodiscard]] Sample sample(double s) const;
     [[nodiscard]] Projection project(double x, double y) const;
+    // Localized closest-segment query for continuous vehicle-substep surface
+    // updates. Searches a small segment window around hintSegment and falls
+    // back to the exact global projection if the optimum is at the window edge
+    // or the hint is invalid. Result is identical to project().
+    [[nodiscard]] Projection projectNear(double x, double y, std::size_t hintSegment,
+                                         std::size_t& usedSegment) const;
     [[nodiscard]] Surface surface(double x, double y) const;
+    // Build the local road plane surface from an existing projection,
+    // including both longitudinal centerline grade and lateral banking.
+    [[nodiscard]] Surface surface(const Projection& projection, double x, double y) const;
     [[nodiscard]] bool onTrack(double lateralOffset) const;
     [[nodiscard]] bool beyondBarrier(double lateralOffset) const;
     [[nodiscard]] double barrierLimit() const { return 0.5 * config_.width + config_.barrierRunoff; }
@@ -68,6 +77,11 @@ private:
     TrackConfig config_;
     std::vector<double> cumulative_; // segment start arc lengths, size == segments
     std::vector<double> segmentLength_;
+    // C1 cubic-Hermite elevation/banking tangents at centerline vertices
+    // (derivative with respect to 3D arc length), making longitudinal
+    // grade and banking continuous across segment boundaries.
+    std::vector<double> elevationSlope_;
+    std::vector<double> bankingSlope_;
     double length_{};
 };
 

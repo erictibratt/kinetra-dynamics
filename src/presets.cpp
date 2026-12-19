@@ -187,6 +187,14 @@ void setNumber(const Json::Object& object, std::string_view section, std::string
         target = it->second.number(std::string(section) + "." + std::string(key));
 }
 
+void setBool(const Json::Object& object, std::string_view section, std::string_view key, bool& target) {
+    if (const auto it = object.find(key); it != object.end()) {
+        const auto* value = std::get_if<bool>(&it->second.value);
+        if (!value) throw std::invalid_argument(std::string(section) + "." + std::string(key) + " must be a boolean");
+        target = *value;
+    }
+}
+
 std::string formatNumber(double value) {
     if (!std::isfinite(value)) throw std::invalid_argument("drive preset values must be finite");
     char buffer[64]{};
@@ -248,15 +256,21 @@ void parseTire(const Json::Object& o, TireConfig& c) {
 
 void parseSuspension(const Json::Object& o, VehicleConfig& c) {
     rejectUnknown(o, {"unsprung_mass_kg", "spring_rate_front_n_m", "spring_rate_rear_n_m",
-                      "damper_front_n_s_m", "damper_rear_n_s_m", "anti_roll_front_n_m", "anti_roll_rear_n_m",
+                      "damper_front_n_s_m", "damper_rear_n_s_m", "damper_compression_fraction",
+                      "damper_blowoff_velocity_m_s", "damper_blowoff_factor",
+                      "anti_roll_front_n_m", "anti_roll_rear_n_m",
                       "tire_vertical_stiffness_n_m", "tire_vertical_damping_n_s_m",
                       "max_compression_m", "max_rebound_m", "bump_stop_rate_n_m", "rebound_stop_rate_n_m",
+                      "bump_stop_damping_n_s_m", "rebound_stop_damping_n_s_m",
                       "camber_gain_rad_m", "bump_steer_gain_rad_m"}, "suspension");
     setNumber(o, "suspension", "unsprung_mass_kg", c.unsprungMass);
     setNumber(o, "suspension", "spring_rate_front_n_m", c.suspensionStiffnessFront);
     setNumber(o, "suspension", "spring_rate_rear_n_m", c.suspensionStiffnessRear);
     setNumber(o, "suspension", "damper_front_n_s_m", c.suspensionDampingFront);
     setNumber(o, "suspension", "damper_rear_n_s_m", c.suspensionDampingRear);
+    setNumber(o, "suspension", "damper_compression_fraction", c.damperCompressionFraction);
+    setNumber(o, "suspension", "damper_blowoff_velocity_m_s", c.damperBlowoffVelocity);
+    setNumber(o, "suspension", "damper_blowoff_factor", c.damperBlowoffFactor);
     setNumber(o, "suspension", "anti_roll_front_n_m", c.antiRollStiffnessFront);
     setNumber(o, "suspension", "anti_roll_rear_n_m", c.antiRollStiffnessRear);
     setNumber(o, "suspension", "tire_vertical_stiffness_n_m", c.tireVerticalStiffness);
@@ -265,6 +279,8 @@ void parseSuspension(const Json::Object& o, VehicleConfig& c) {
     setNumber(o, "suspension", "max_rebound_m", c.maxSuspensionRebound);
     setNumber(o, "suspension", "bump_stop_rate_n_m", c.bumpStopStiffness);
     setNumber(o, "suspension", "rebound_stop_rate_n_m", c.reboundStopStiffness);
+    setNumber(o, "suspension", "bump_stop_damping_n_s_m", c.bumpStopDamping);
+    setNumber(o, "suspension", "rebound_stop_damping_n_s_m", c.reboundStopDamping);
     setNumber(o, "suspension", "camber_gain_rad_m", c.suspensionCamberGain);
     setNumber(o, "suspension", "bump_steer_gain_rad_m", c.bumpSteerGain);
 }
@@ -300,6 +316,26 @@ void parseDriveline(const Json::Object& o, DrivelineConfig& c) {
     setNumber(o, "driveline", "front_lsd_torque_capacity_nm", c.frontLsdTorqueCapacity);
     setNumber(o, "driveline", "centre_lsd_stiffness_nm_s_rad", c.centreLsdStiffness);
     setNumber(o, "driveline", "centre_lsd_torque_capacity_nm", c.centreLsdTorqueCapacity);
+}
+
+void parseSteering(const Json::Object& o, SteeringOptions& c) {
+    rejectUnknown(o, {"mode", "smoothing_s", "assist_limit_m_s2", "grip_margin",
+                      "understeer_gradient", "yaw_rate_assist", "yaw_rate_gain",
+                      "yaw_integral_gain", "yaw_trim_limit_rad"}, "steering");
+    if (const auto it = o.find("mode"); it != o.end()) {
+        const auto mode = it->second.string("steering.mode");
+        if (mode == "raw") c.raw = true;
+        else if (mode == "assisted") c.raw = false;
+        else throw std::invalid_argument("steering.mode must be assisted or raw");
+    }
+    setNumber(o, "steering", "smoothing_s", c.smoothing);
+    setNumber(o, "steering", "assist_limit_m_s2", c.assistLimit);
+    setNumber(o, "steering", "grip_margin", c.gripMargin);
+    setNumber(o, "steering", "understeer_gradient", c.understeerGradient);
+    setBool(o, "steering", "yaw_rate_assist", c.yawRateAssist);
+    setNumber(o, "steering", "yaw_rate_gain", c.yawRateGain);
+    setNumber(o, "steering", "yaw_integral_gain", c.yawIntegralGain);
+    setNumber(o, "steering", "yaw_trim_limit_rad", c.yawTrimLimit);
 }
 
 void parseTrack(const Json::Object& o, TrackConfig& c) {
@@ -347,6 +383,7 @@ void DrivePreset::validate() const {
     vehicle.validate();
     driveline.validate();
     track.validate();
+    steering.validate();
 }
 
 DrivePreset defaultDrivePreset() {
@@ -357,7 +394,7 @@ DrivePreset defaultDrivePreset() {
 
 DrivePreset parseDrivePreset(std::string_view document) {
     const auto root = Parser(document).parse().object("preset root");
-    rejectUnknown(root, {"vehicle", "tire", "suspension", "driveline", "track"}, "preset");
+    rejectUnknown(root, {"vehicle", "tire", "suspension", "driveline", "track", "steering"}, "preset");
     DrivePreset preset = defaultDrivePreset();
     if (const auto it = root.find("vehicle"); it != root.end())
         parseVehicle(it->second.object("vehicle"), preset.vehicle);
@@ -369,6 +406,8 @@ DrivePreset parseDrivePreset(std::string_view document) {
         parseDriveline(it->second.object("driveline"), preset.driveline);
     if (const auto it = root.find("track"); it != root.end())
         parseTrack(it->second.object("track"), preset.track);
+    if (const auto it = root.find("steering"); it != root.end())
+        parseSteering(it->second.object("steering"), preset.steering);
     preset.validate();
     return preset;
 }
@@ -418,6 +457,9 @@ std::string drivePresetJson(const DrivePreset& preset) {
     writeNumber(out, "spring_rate_rear_n_m", v.suspensionStiffnessRear);
     writeNumber(out, "damper_front_n_s_m", v.suspensionDampingFront);
     writeNumber(out, "damper_rear_n_s_m", v.suspensionDampingRear);
+    writeNumber(out, "damper_compression_fraction", v.damperCompressionFraction);
+    writeNumber(out, "damper_blowoff_velocity_m_s", v.damperBlowoffVelocity);
+    writeNumber(out, "damper_blowoff_factor", v.damperBlowoffFactor);
     writeNumber(out, "anti_roll_front_n_m", v.antiRollStiffnessFront);
     writeNumber(out, "anti_roll_rear_n_m", v.antiRollStiffnessRear);
     writeNumber(out, "tire_vertical_stiffness_n_m", v.tireVerticalStiffness);
@@ -426,6 +468,8 @@ std::string drivePresetJson(const DrivePreset& preset) {
     writeNumber(out, "max_rebound_m", v.maxSuspensionRebound);
     writeNumber(out, "bump_stop_rate_n_m", v.bumpStopStiffness);
     writeNumber(out, "rebound_stop_rate_n_m", v.reboundStopStiffness);
+    writeNumber(out, "bump_stop_damping_n_s_m", v.bumpStopDamping);
+    writeNumber(out, "rebound_stop_damping_n_s_m", v.reboundStopDamping);
     writeNumber(out, "camber_gain_rad_m", v.suspensionCamberGain);
     writeNumber(out, "bump_steer_gain_rad_m", v.bumpSteerGain, false);
     out << "  },\n  \"driveline\": {\n";
@@ -449,6 +493,16 @@ std::string drivePresetJson(const DrivePreset& preset) {
     writeNumber(out, "front_lsd_torque_capacity_nm", preset.driveline.frontLsdTorqueCapacity);
     writeNumber(out, "centre_lsd_stiffness_nm_s_rad", preset.driveline.centreLsdStiffness);
     writeNumber(out, "centre_lsd_torque_capacity_nm", preset.driveline.centreLsdTorqueCapacity, false);
+    out << "  },\n  \"steering\": {\n";
+    out << "    \"mode\": \"" << (preset.steering.raw ? "raw" : "assisted") << "\",\n";
+    writeNumber(out, "smoothing_s", preset.steering.smoothing);
+    writeNumber(out, "assist_limit_m_s2", preset.steering.assistLimit);
+    writeNumber(out, "grip_margin", preset.steering.gripMargin);
+    writeNumber(out, "understeer_gradient", preset.steering.understeerGradient);
+    out << "    \"yaw_rate_assist\": " << (preset.steering.yawRateAssist ? "true" : "false") << ",\n";
+    writeNumber(out, "yaw_rate_gain", preset.steering.yawRateGain);
+    writeNumber(out, "yaw_integral_gain", preset.steering.yawIntegralGain);
+    writeNumber(out, "yaw_trim_limit_rad", preset.steering.yawTrimLimit, false);
     out << "  },\n  \"track\": {\n";
     writeNumber(out, "width_m", preset.track.width);
     writeNumber(out, "surface_grip", preset.track.surfaceGrip);

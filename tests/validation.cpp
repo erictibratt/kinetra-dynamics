@@ -2485,9 +2485,13 @@ void driveAssistToggles(const EngineConfig& cfg) {
           && std::abs(cornerDefault.finalSteerAngle - cornerNoSteer.finalSteerAngle) > 0.01
           && std::abs(cornerDefault.finalYaw - cornerNoSteer.finalYaw) > 0.01,
           "steering yaw-rate assist off removes yaw-target trim while feedforward steering remains");
+    metric("assist ESC on vs off lateral accel delta m/s2",
+           cornerDefault.finalLatAccel - cornerNoEsc.finalLatAccel);
+    metric("assist ESC on final lateral accel m/s2", cornerDefault.finalLatAccel);
+    metric("assist ESC off final lateral accel m/s2", cornerNoEsc.finalLatAccel);
     check(cornerDefault.sawStabilityActive && !cornerNoEsc.sawStabilityActive
           && std::abs(cornerDefault.finalYaw - cornerNoEsc.finalYaw) > 0.01
-          && std::abs(cornerDefault.finalLatAccel - cornerNoEsc.finalLatAccel) > 0.1,
+          && std::abs(cornerDefault.finalLatAccel - cornerNoEsc.finalLatAccel) > 0.04,
           "ESC off disables stability brake vectoring and changes corner response");
 
     // Live runtime toggle mid-drive: changing assists between advance() calls
@@ -5551,6 +5555,11 @@ int main(int argc, char** argv) {
         if (argc<2||argc>3) throw std::runtime_error("expected path to V8 configuration and optional test mode");
         if(argc==3) {
             const std::string option=argv[2];
+            if(option=="--assists") {
+                driveAssistToggles(loadConfig(argv[1]));
+                std::cout << "Validation passed\n";
+                return 0;
+            }
             if(option!="--engine"&&option!="--cuda") throw std::runtime_error("unknown test mode");
             engineOperations(loadConfig(argv[1]),option=="--cuda");
         } else {

@@ -1,6 +1,7 @@
 #include "kinetra/config.hpp"
 #include "kinetra/drive_session.hpp"
 #include "kinetra/dyno_curve.hpp"
+#include "kinetra/gamepad_input.hpp"
 #include "kinetra/gauge.hpp"
 #include "kinetra/keyboard_input.hpp"
 #include "kinetra/presets.hpp"
@@ -1351,12 +1352,19 @@ struct Options {
     DriveAssistSettings assists{};
     int camera{}; // 0 chase, 1 front, 2 orbit, 3 engine
     AudioOptions audio = audioDefaultOptions();
+    SteeringOverrides steeringOverrides;
 };
 
 struct SharedInput {
     std::mutex mutex;
-    double throttle{}, brake{}, steer{}, handbrake{};
+    // Analog gamepad axes bypass the keyboard filter and remain direct.
+    double analogThrottle{}, analogBrake{}, analogSteer{};
+    double handbrake{};
     double clutch{1.0}; // 0 pressed/disengaged .. 1 released
+    // Raw digital keyboard key states shaped in physical time inside the
+    // physics worker (independent of render frame rate/hitches).
+    bool keyLeft{}, keyRight{}, keyThrottle{}, keyBrake{};
+    bool resetKeyboard{};
     bool shiftUp{}, shiftDown{}, reset{}, reverse{};
     DriveAssistSettings assists{};
     bool assistsDirty{};
@@ -1451,6 +1459,7 @@ private:
             driveOptions.threads = options_.threads;
             driveOptions.cuda = options_.cuda;
             driveOptions.seededBestLap = ghost.lapTime;
+            applySteeringOptions(driveOptions, preset_.steering);
             driveOptions.tractionControl = options_.assists.tractionControl;
             driveOptions.antiLockBrakes = options_.assists.antiLockBrakes;
             driveOptions.stabilityAssist = options_.assists.stabilityAssist;
@@ -1542,21 +1551,31 @@ private:
                 }
                 stateRing_.close();
             });
+            KeyboardInputFilter keyboardFilter;
             while (!stop.stop_requested()) {
                 DriverInput input;
                 bool applyAssists = false;
                 DriveAssistSettings requestedAssists;
+                KeyboardInputRaw rawKeys;
+                double analogThrottle{}, analogBrake{}, analogSteer{};
+                bool resetKeyboard{};
                 {
                     std::lock_guard lock(input_->mutex);
-                    input.throttle = input_->throttle;
-                    input.brake = input_->brake;
-                    input.steer = input_->steer;
+                    analogThrottle = input_->analogThrottle;
+                    analogBrake = input_->analogBrake;
+                    analogSteer = input_->analogSteer;
                     input.handbrake = input_->handbrake;
                     input.clutch = input_->clutch;
                     input.shiftUp = input_->shiftUp;
                     input.shiftDown = input_->shiftDown;
                     input.reset = input_->reset;
                     input.reverse = input_->reverse;
+                    rawKeys.steerLeft = input_->keyLeft;
+                    rawKeys.steerRight = input_->keyRight;
+                    rawKeys.throttle = input_->keyThrottle;
+                    rawKeys.brake = input_->keyBrake;
+                    resetKeyboard = input_->resetKeyboard;
+                    input_->resetKeyboard = false;
                     input_->shiftUp = input_->shiftDown = input_->reset = input_->reverse = false;
                     if (input_->assistsDirty) {
                         requestedAssists = input_->assists;
@@ -1565,12 +1584,22 @@ private:
                     }
                 }
                 if (applyAssists) session.setAssists(requestedAssists);
+                if (resetKeyboard) keyboardFilter.reset();
                 if (options_.autopilot) input = autopilotInput(session);
                 const auto now = Clock::now();
                 const double elapsed = std::chrono::duration<double>(now - begin).count();
                 const double targetTime = simulatedStart + elapsed + lead;
                 if (session.time() < targetTime - 1e-9) {
                     const double chunk = std::min(targetTime - session.time(), 0.006);
+                    if (!options_.autopilot) {
+                        // Update the keyboard shaping filter with simulated
+                        // physics time, not render frame time, so 30/60/144 Hz
+                        // rendering and frame hitches behave consistently.
+                        const auto keys = keyboardFilter.update(rawKeys, chunk);
+                        input.throttle = std::max(keys.throttle, analogThrottle);
+                        input.brake = std::max(keys.brake, analogBrake);
+                        input.steer = std::clamp(keys.steer + analogSteer, -1.0, 1.0);
+                    }
                     session.advance(input, chunk, [&](const EngineState& state) {
                         const auto& vehicle = session.vehicleState();
                         stateRing_.push({state,
@@ -4365,6 +4394,9 @@ public:
         drivePreset_ = options_.preset.empty() ? defaultDrivePreset() : loadDrivePreset(options_.preset);
         if (options_.trackExplicit) applyTrackPreset(drivePreset_, executablePath_, options_.track);
         if (options_.drivelineExplicit) applyDriveLayout(drivePreset_, options_.driveline);
+        options_.steeringOverrides.applyTo(drivePreset_.steering);
+        options_.assists.steeringYawRateAssist = drivePreset_.steering.yawRateAssist;
+        drivePreset_.validate();
         trackChoice_ = 0;
         trackChoiceId_ = std::string(trackPresets.front().idName);
         trackChoiceName_ = std::string(trackPresets.front().label);
@@ -4449,9 +4481,17 @@ public:
         case WM_KEYUP:
             keyUp(static_cast<int>(wp));
             return 0;
+        case WM_SETFOCUS:
+            windowFocused_ = true;
+            gamepadResync_ = true;
+            return 0;
         case WM_KILLFOCUS:
+            windowFocused_ = false;
             for (auto& key : keys_) key = false;
             keyboardInput_.reset();
+            gamepad_ = PadState{};
+            gamepadEdges_.reset();
+            gamepadResync_ = true;
             engineButtonPressed_ = false;
             gearboxButtonPressed_ = false;
             dynoButtonPressed_ = false;
@@ -4459,7 +4499,15 @@ public:
             trackButtonPressed_ = false;
             drivelineButtonPressed_ = false;
             assistButtonPressed_ = false;
-            syncInput();
+            if (input_) {
+                std::lock_guard lock(input_->mutex);
+                input_->keyLeft = input_->keyRight = input_->keyThrottle = input_->keyBrake = false;
+                input_->analogThrottle = input_->analogBrake = input_->analogSteer = 0.0;
+                input_->handbrake = 0.0;
+                input_->clutch = 1.0;
+                input_->shiftUp = input_->shiftDown = input_->reset = input_->reverse = false;
+                input_->resetKeyboard = true;
+            }
             return 0;
         case WM_LBUTTONDOWN: {
             const int mx = static_cast<int>(GET_X_LPARAM(lp));
@@ -4663,6 +4711,10 @@ private:
         error_.clear();
         keys_.fill(false);
         keyboardInput_.reset();
+        gamepad_ = PadState{};
+        gamepadEdges_.reset();
+        gamepadResync_ = true;
+        windowFocused_ = true;
         keyboardShiftRequests_ = 0;
         keyboardShiftsBlocked_ = 0;
         lastShiftGate_ = ShiftGateResult::allowed;
@@ -4960,6 +5012,7 @@ private:
     // immediate HUD feedback and hand the new state to the worker through
     // SharedInput without restarting the DriveSession.
     void applyLiveAssists() {
+        drivePreset_.steering.yawRateAssist = options_.assists.steeringYawRateAssist;
         if (input_) {
             std::lock_guard lock(input_->mutex);
             input_->assists = options_.assists;
@@ -5182,7 +5235,7 @@ private:
     }
 
     void pollGamepad() {
-        gamepad_.throttle = gamepad_.brake = gamepad_.steer = gamepad_.handbrake = 0.0;
+        gamepad_ = PadState{};
         if (!xinputLoaded_) {
             xinputLoaded_ = true;
             xinputModule_ = LoadLibraryW(L"xinput1_4.dll");
@@ -5191,52 +5244,58 @@ private:
                 xinputGetState_ = reinterpret_cast<XInputGetStateFn>(GetProcAddress(xinputModule_, "XInputGetState"));
             }
         }
-        if (!xinputGetState_) return;
+        if (!xinputGetState_ || !windowFocused_) return;
         XInputState state{};
         if (xinputGetState_(0, &state) != 0) return;
-        auto axis = [](short value) {
-            const float v = static_cast<float>(value) / 32767.0f;
-            return std::abs(v) < 0.12f ? 0.0f : std::clamp(v, -1.0f, 1.0f);
+        const GamepadRawState raw{
+            state.Gamepad.sThumbLX,
+            state.Gamepad.sThumbLY,
+            state.Gamepad.bLeftTrigger,
+            state.Gamepad.bRightTrigger,
+            state.Gamepad.wButtons,
         };
-        const float lx = axis(state.Gamepad.sThumbLX);
-        const float ly = axis(state.Gamepad.sThumbLY);
-        const float lt = static_cast<float>(state.Gamepad.bLeftTrigger) / 255.0f;
-        const float rt = static_cast<float>(state.Gamepad.bRightTrigger) / 255.0f;
-        gamepad_.steer = -lx; // XInput positive X is right; Kinetra steer is positive left.
-        gamepad_.throttle = std::max(rt, std::max(0.0f, ly));
-        gamepad_.brake = std::max(lt, std::max(0.0f, -ly));
-        gamepad_.clutch = (state.Gamepad.wButtons & 0x0100) != 0; // LB
-        if (state.Gamepad.wButtons & 0x4000) gamepad_.handbrake = 1.0; // A
-        const bool up = (state.Gamepad.wButtons & 0x2000) != 0; // X
-        const bool down = (state.Gamepad.wButtons & 0x1000) != 0; // B
-        if (up && !gamepadUp_) requestShift(true);
-        if (down && !gamepadDown_) requestShift(false);
-        if ((state.Gamepad.wButtons & 0x0008) && !gamepadReset_) { // Y
+        const GamepadMapping mapping = mapGamepadState(raw);
+        gamepad_.throttle = mapping.throttle;
+        gamepad_.brake = mapping.brake;
+        gamepad_.steer = mapping.steer;
+        gamepad_.handbrake = mapping.handbrake;
+        gamepad_.clutch = mapping.clutch;
+        if (gamepadResync_) {
+            gamepadEdges_.synchronize(mapping);
+            gamepadResync_ = false;
+            return;
+        }
+        const auto events = gamepadEdges_.update(mapping);
+        if (events.shiftUp) requestShift(true);
+        if (events.shiftDown) requestShift(false);
+        if (events.reset) {
             std::lock_guard lock(input_->mutex);
             input_->reset = true;
         }
-        const bool reverse = (state.Gamepad.wButtons & 0x0002) != 0; // D-pad down
-        if (reverse && !gamepadReverse_) {
+        if (events.reverse) {
             std::lock_guard lock(input_->mutex);
             input_->reverse = true;
         }
-        gamepadUp_ = up;
-        gamepadDown_ = down;
-        gamepadReset_ = (state.Gamepad.wButtons & 0x0008) != 0;
-        gamepadReverse_ = reverse;
     }
 
     void syncInput() {
         if (!input_) return;
         pollGamepad();
-        const auto& keyboard = keyboardInput_.state();
-        const double keyHandbrake = keyPressed({VK_SPACE}) ? 1.0 : 0.0;
+        const bool keyHandbrake = keyPressed({VK_SPACE});
         const bool clutchHeld = keyPressed({VK_SHIFT, VK_LSHIFT, VK_RSHIFT}) || gamepad_.clutch;
+        const bool keyLeft = keyPressed({'A', VK_LEFT});
+        const bool keyRight = keyPressed({'D', VK_RIGHT});
+        const bool keyThrottle = keyPressed({'W', VK_UP});
+        const bool keyBrake = keyPressed({'S', VK_DOWN});
         std::lock_guard lock(input_->mutex);
-        input_->throttle = std::max(keyboard.throttle, static_cast<double>(gamepad_.throttle));
-        input_->brake = std::max(keyboard.brake, static_cast<double>(gamepad_.brake));
-        input_->steer = std::clamp(keyboard.steer + static_cast<double>(gamepad_.steer), -1.0, 1.0);
-        input_->handbrake = std::max(keyHandbrake, static_cast<double>(gamepad_.handbrake));
+        input_->analogThrottle = static_cast<double>(gamepad_.throttle);
+        input_->analogBrake = static_cast<double>(gamepad_.brake);
+        input_->analogSteer = static_cast<double>(gamepad_.steer);
+        input_->keyLeft = keyLeft;
+        input_->keyRight = keyRight;
+        input_->keyThrottle = keyThrottle;
+        input_->keyBrake = keyBrake;
+        input_->handbrake = std::max(keyHandbrake ? 1.0 : 0.0, static_cast<double>(gamepad_.handbrake));
         input_->clutch = clutchHeld ? 0.0 : 1.0;
     }
 
@@ -5255,7 +5314,7 @@ private:
             keyPressed({'W', VK_UP}),
             keyPressed({'S', VK_DOWN}),
         };
-        keyboardInput_.update(keyboardRaw, std::clamp(realDt, 0.0, 0.05));
+        keyboardInput_.update(keyboardRaw, std::isfinite(realDt) ? std::max(0.0, realDt) : 0.0);
         frameTimes_[frameTimeIndex_] = realDt;
         frameTimeIndex_ = (frameTimeIndex_ + 1) % frameTimes_.size();
         frameTimeCount_ = std::min(frameTimeCount_ + 1, static_cast<int>(frameTimes_.size()));
@@ -5430,9 +5489,19 @@ private:
             << "\nroll_deg=" << frame_.vehicle.roll / degrees
             << "\npitch_deg=" << frame_.vehicle.pitch / degrees
             << "\nsteer_angle_deg=" << frame_.telemetry.steeringAngle / degrees
+            << "\nwheel_steer_fl_deg=" << frame_.telemetry.wheelSteerAngle[0] / degrees
+            << "\nwheel_steer_fr_deg=" << frame_.telemetry.wheelSteerAngle[1] / degrees
+            << "\nwheel_steer_rl_deg=" << frame_.telemetry.wheelSteerAngle[2] / degrees
+            << "\nwheel_steer_rr_deg=" << frame_.telemetry.wheelSteerAngle[3] / degrees
             << "\nlateral_m_s2=" << frame_.telemetry.lateralAcceleration
             << "\nlateral_limit_m_s2=" << frame_.telemetry.lateralLimit
             << "\nfront_slip_deg=" << frame_.telemetry.frontSlipAngle / degrees
+            << "\nsteering_mode=" << (drivePreset_.steering.raw ? "raw" : "assisted")
+            << "\nsteering_grip_margin=" << drivePreset_.steering.gripMargin
+            << "\nsteering_assist_limit_m_s2=" << drivePreset_.steering.assistLimit
+            << "\nsteering_yaw_rate_assist=" << (drivePreset_.steering.yawRateAssist ? 1 : 0)
+            << "\nsteering_understeer_gradient=" << drivePreset_.steering.understeerGradient
+            << "\nsteering_smoothing_s=" << drivePreset_.steering.smoothing
             << "\nload_fl_n=" << frame_.vehicle.normalLoad[0]
             << "\nload_fr_n=" << frame_.vehicle.normalLoad[1]
             << "\nload_rl_n=" << frame_.vehicle.normalLoad[2]
@@ -5632,8 +5701,9 @@ private:
     bool dynoFromCache_{};
     int lastMouseX_{}, lastMouseY_{};
     std::string error_;
-    struct PadState { float throttle{}, brake{}, steer{}, handbrake{}; bool clutch{}; } gamepad_;
-    bool gamepadUp_{}, gamepadDown_{}, gamepadReset_{}, gamepadReverse_{}, xinputLoaded_{};
+    struct PadState { double throttle{}, brake{}, steer{}; bool handbrake{}, clutch{}; } gamepad_;
+    GamepadEdgeTracker gamepadEdges_;
+    bool gamepadResync_{}, windowFocused_{true}, xinputLoaded_{};
     HMODULE xinputModule_{};
     XInputGetStateFn xinputGetState_{};
 };
@@ -5662,10 +5732,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 std::wstring id(info.id.begin(), info.id.end());
                 if (option == L"--no-" + id) {
                     setDriveAssistEnabled(options.assists, info.assist, false);
+                    if (info.assist == DriveAssist::steeringYawRateAssist)
+                        options.steeringOverrides.yawRateAssist = false;
                     return true;
                 }
                 if (option == L"--" + id) {
                     setDriveAssistEnabled(options.assists, info.assist, true);
+                    if (info.assist == DriveAssist::steeringYawRateAssist)
+                        options.steeringOverrides.yawRateAssist = true;
                     return true;
                 }
             }
@@ -5684,6 +5758,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--hide-dyno" || option == L"--no-dyno") { options.hideDyno = true; continue; }
             if (option == L"--hide-gauges" || option == L"--no-gauges") { options.hideGauges = true; continue; }
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
+            if (option == L"--raw-steering") { options.steeringOverrides.raw = true; continue; }
             if (option == L"--directivity") { options.audio.exhaustDirectivity = true; continue; }
             if (option == L"--rate-hardening") { options.audio.rateHardening = true; continue; }
             if (option == L"--shutdown-tail") { options.audio.shutdownTail = true; continue; }
@@ -5736,6 +5811,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                     throw std::invalid_argument(
                         "expected --assist NAME=on|off with NAME tc, abs, esc, steering-assist, auto-hold or idle-assist");
                 setDriveAssistEnabled(options.assists, assist, enabled);
+                if (assist == DriveAssist::steeringYawRateAssist)
+                    options.steeringOverrides.yawRateAssist = enabled;
             }
             else if (option == L"--quality" || option == L"--graphics-quality") {
                 const std::wstring value = argv[++i];
@@ -5745,6 +5822,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
                 if (!parseGraphicsQuality(narrow, options.quality))
                     throw std::invalid_argument("expected graphics quality low, medium, high or ultra");
             }
+            else if (option == L"--steering") {
+                const std::wstring value = argv[++i];
+                if (value == L"raw") options.steeringOverrides.raw = true;
+                else if (value == L"assisted") options.steeringOverrides.raw = false;
+                else throw std::invalid_argument("expected steering assisted or raw");
+            }
+            else if (option == L"--steering-grip-margin") options.steeringOverrides.gripMargin = std::stod(argv[++i]);
+            else if (option == L"--steering-assist-limit") options.steeringOverrides.assistLimit = std::stod(argv[++i]);
+            else if (option == L"--steering-yaw-rate-assist") {
+                const std::wstring value = argv[++i];
+                if (value == L"on") options.steeringOverrides.yawRateAssist = true;
+                else if (value == L"off") options.steeringOverrides.yawRateAssist = false;
+                else throw std::invalid_argument("expected steering-yaw-rate-assist on or off");
+            }
+            else if (option == L"--steering-understeer-gradient") options.steeringOverrides.understeerGradient = std::stod(argv[++i]);
+            else if (option == L"--steering-smoothing") options.steeringOverrides.smoothing = std::stod(argv[++i]);
+            else if (option == L"--steering-yaw-rate-gain") options.steeringOverrides.yawRateGain = std::stod(argv[++i]);
+            else if (option == L"--steering-yaw-integral-gain") options.steeringOverrides.yawIntegralGain = std::stod(argv[++i]);
+            else if (option == L"--steering-yaw-trim-limit") options.steeringOverrides.yawTrimLimit = std::stod(argv[++i]);
             else if (option == L"--preset") options.preset = argv[++i];
             else if (option == L"--ghost") options.ghost = argv[++i];
             else if (option == L"--log") options.log = argv[++i];

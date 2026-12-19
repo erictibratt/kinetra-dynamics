@@ -19,6 +19,24 @@ double wrapDistance(double value, double period) {
     return value;
 }
 
+void evaluateHermite(double v0, double v1, double m0, double m1, double segmentLength,
+                     double fraction, double& value, double& derivative) {
+    const double t = fraction;
+    const double t2 = t * t;
+    const double t3 = t2 * t;
+    const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    const double h10 = t3 - 2.0 * t2 + t;
+    const double h01 = -2.0 * t3 + 3.0 * t2;
+    const double h11 = t3 - t2;
+    value = h00 * v0 + h10 * segmentLength * m0 + h01 * v1 + h11 * segmentLength * m1;
+    const double dh00 = 6.0 * t2 - 6.0 * t;
+    const double dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+    const double dh01 = -6.0 * t2 + 6.0 * t;
+    const double dh11 = 3.0 * t2 - 2.0 * t;
+    derivative = (dh00 * v0 + dh01 * v1) / std::max(segmentLength, 1e-12)
+        + dh10 * m0 + dh11 * m1;
+}
+
 } // namespace
 
 void TrackConfig::validate() const {
@@ -59,6 +77,8 @@ Track::Track(TrackConfig config) : config_(std::move(config)) {
     const std::size_t count = config_.centerline.size();
     cumulative_.resize(count);
     segmentLength_.resize(count);
+    elevationSlope_.assign(count, 0.0);
+    bankingSlope_.assign(count, 0.0);
     double total = 0;
     for (std::size_t i = 0; i < count; ++i) {
         cumulative_[i] = total;
@@ -69,6 +89,15 @@ Track::Track(TrackConfig config) : config_(std::move(config)) {
         total += length;
     }
     length_ = total;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t previous = (i + count - 1) % count;
+        const std::size_t next = (i + 1) % count;
+        const double span = segmentLength_[previous] + segmentLength_[i];
+        if (!(span > 1e-12)) continue;
+        elevationSlope_[i] = (config_.centerline[next].z - config_.centerline[previous].z) / span;
+        bankingSlope_[i] = (config_.centerline[next].banking
+                            - config_.centerline[previous].banking) / span;
+    }
 }
 
 Track::Sample Track::sample(double s) const {
@@ -84,12 +113,17 @@ Track::Sample Track::sample(double s) const {
     result.s = wrapped;
     result.x = a.x + fraction * (b.x - a.x);
     result.y = a.y + fraction * (b.y - a.y);
-    result.z = a.z + fraction * (b.z - a.z);
-    result.banking = a.banking + fraction * (b.banking - a.banking);
+    const std::size_t next = (segment + 1) % config_.centerline.size();
+    double elevationDerivative = 0.0;
+    double bankingDerivative = 0.0;
+    evaluateHermite(a.z, b.z, elevationSlope_[segment], elevationSlope_[next],
+                    segmentLength_[segment], fraction, result.z, elevationDerivative);
+    evaluateHermite(a.banking, b.banking, bankingSlope_[segment], bankingSlope_[next],
+                    segmentLength_[segment], fraction, result.banking, bankingDerivative);
     const double horizontal = std::hypot(b.x - a.x, b.y - a.y);
     result.tangentX = (b.x - a.x) / horizontal;
     result.tangentY = (b.y - a.y) / horizontal;
-    result.tangentZ = (b.z - a.z) / segmentLength_[segment];
+    result.tangentZ = elevationDerivative;
     result.segment = segment;
     return result;
 }
@@ -120,32 +154,112 @@ Track::Projection Track::project(double x, double y) const {
             best.tangentX = dx / horizontal;
             best.tangentY = dy / horizontal;
             best.lateral = (x - px) * (-best.tangentY) + (y - py) * best.tangentX;
-            best.z = a.z + fraction * (b.z - a.z);
-            best.banking = a.banking + fraction * (b.banking - a.banking);
-            best.tangentZ = (b.z - a.z) / segmentLength_[i];
+            const std::size_t next = (i + 1) % count;
+            double elevationDerivative = 0.0, bankingDerivative = 0.0;
+            evaluateHermite(a.z, b.z, elevationSlope_[i], elevationSlope_[next],
+                            segmentLength_[i], fraction, best.z, elevationDerivative);
+            evaluateHermite(a.banking, b.banking, bankingSlope_[i], bankingSlope_[next],
+                            segmentLength_[i], fraction, best.banking, bankingDerivative);
+            best.tangentZ = elevationDerivative;
         }
     }
     best.distance = std::sqrt(bestDistanceSquared);
     return best;
 }
 
+Track::Projection Track::projectNear(double x, double y, std::size_t hintSegment,
+                                     std::size_t& usedSegment) const {
+    if (!std::isfinite(x) || !std::isfinite(y))
+        throw std::invalid_argument("track projection point must be finite");
+    const std::size_t count = config_.centerline.size();
+    if (hintSegment >= count) {
+        Projection full = project(x, y);
+        usedSegment = full.segment;
+        return full;
+    }
+    constexpr int radius = 3;
+    Projection best;
+    double bestDistanceSquared = std::numeric_limits<double>::infinity();
+    int bestOffset = 0;
+    for (int offset = -radius; offset <= radius; ++offset) {
+        long long rawIndex = static_cast<long long>(hintSegment) + offset;
+        rawIndex %= static_cast<long long>(count);
+        if (rawIndex < 0) rawIndex += static_cast<long long>(count);
+        const std::size_t i = static_cast<std::size_t>(rawIndex);
+        const auto& a = config_.centerline[i];
+        const auto& b = config_.centerline[(i + 1) % count];
+        const double dx = b.x - a.x;
+        const double dy = b.y - a.y;
+        const double denominator = dx * dx + dy * dy;
+        const double fraction = std::clamp(((x - a.x) * dx + (y - a.y) * dy) / denominator, 0.0, 1.0);
+        const double px = a.x + fraction * dx;
+        const double py = a.y + fraction * dy;
+        const double distanceSquared = (x - px) * (x - px) + (y - py) * (y - py);
+        if (distanceSquared < bestDistanceSquared) {
+            bestDistanceSquared = distanceSquared;
+            bestOffset = offset;
+            best.segment = i;
+            best.x = px;
+            best.y = py;
+            best.s = wrapDistance(cumulative_[i] + fraction * segmentLength_[i], length_);
+            const double horizontal = std::hypot(dx, dy);
+            best.tangentX = dx / horizontal;
+            best.tangentY = dy / horizontal;
+            best.lateral = (x - px) * (-best.tangentY) + (y - py) * best.tangentX;
+            const std::size_t next = (i + 1) % count;
+            double elevationDerivative = 0.0, bankingDerivative = 0.0;
+            evaluateHermite(a.z, b.z, elevationSlope_[i], elevationSlope_[next],
+                            segmentLength_[i], fraction, best.z, elevationDerivative);
+            evaluateHermite(a.banking, b.banking, bankingSlope_[i], bankingSlope_[next],
+                            segmentLength_[i], fraction, best.banking, bankingDerivative);
+            best.tangentZ = elevationDerivative;
+        }
+    }
+    if (bestOffset <= -radius || bestOffset >= radius) {
+        Projection full = project(x, y);
+        usedSegment = full.segment;
+        return full;
+    }
+    usedSegment = best.segment;
+    best.distance = std::sqrt(bestDistanceSquared);
+    return best;
+}
+
 Track::Surface Track::surface(double x, double y) const {
     const Projection projection = project(x, y);
+    return surface(projection, x, y);
+}
+
+Track::Surface Track::surface(const Projection& projection, double x, double y) const {
+    if (!std::isfinite(x) || !std::isfinite(y))
+        throw std::invalid_argument("track surface point must be finite");
     Surface result;
     result.lateral = projection.lateral;
     result.z = projection.z;
     result.banking = projection.banking;
     result.segment = projection.segment;
     result.grip = surfaceGrip(projection.lateral);
-    const double grade = std::tan(projection.banking);
+    // tangentZ is dz / ds_3D; convert to grade dz / ds_horizontal along the
+    // horizontal centerline tangent using the segment's ds_3D / ds_horizontal
+    // ratio. The road plane then has both a lateral banking cross-slope and a
+    // longitudinal centerline grade:
+    //   h = z_proj + grade_long * longitudinalOffset + tan(banking) * lateral.
+    const std::size_t count = config_.centerline.size();
+    const auto& segA = config_.centerline[projection.segment % count];
+    const auto& segB = config_.centerline[(projection.segment + 1) % count];
+    const double segmentHorizontal = std::hypot(segB.x - segA.x, segB.y - segA.y);
+    const double arcRatio = segmentHorizontal > 1e-12
+        ? segmentLength_[projection.segment % count] / segmentHorizontal : 1.0;
+    const double tangentZ = std::clamp(projection.tangentZ, -0.98, 0.98);
+    const double gradeLong = tangentZ * arcRatio;
+    const double gradeLat = std::tan(projection.banking);
     const double leftX = -projection.tangentY;
     const double leftY = projection.tangentX;
-    // Road plane crosses the centerline at height z and tilts by banking
-    // across the lateral direction; an elevated road also follows the 3D
-    // centerline grade along the tangent.
-    const double slopeX = grade * leftX;
-    const double slopeY = grade * leftY;
-    result.height = projection.z + projection.lateral * grade;
+    const double longitudinal = (x - projection.x) * projection.tangentX
+        + (y - projection.y) * projection.tangentY;
+    const double slopeX = gradeLong * projection.tangentX + gradeLat * leftX;
+    const double slopeY = gradeLong * projection.tangentY + gradeLat * leftY;
+    result.height = projection.z + gradeLong * longitudinal + gradeLat * projection.lateral;
     const double inverseNorm = 1.0 / std::sqrt(slopeX * slopeX + slopeY * slopeY + 1.0);
     result.normalX = -slopeX * inverseNorm;
     result.normalY = -slopeY * inverseNorm;

@@ -223,6 +223,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     options.cuda = cuda;
     options.engineProfiling = profileEngine;
     options.seededBestLap = ghost.lapTime;
+    applySteeringOptions(options, preset.steering);
     options.tractionControl = assists.tractionControl;
     options.antiLockBrakes = assists.antiLockBrakes;
     options.stabilityAssist = assists.stabilityAssist;
@@ -328,6 +329,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
               << " assist_steering=" << (assists.steeringYawRateAssist ? 1 : 0)
               << " assist_auto_hold=" << (assists.autoHold ? 1 : 0)
               << " assist_idle=" << (assists.idleAssist ? 1 : 0)
+              << " steering_mode=" << (options.steeringRaw ? "raw" : "assisted")
               << " cells=" << session.engine().cellCount()
               << " backend=" << (cuda ? "cuda" : "cpu")
               << " threads=" << threads << " steps=" << profile.steps
@@ -384,6 +386,7 @@ int run(int argc, char** argv) {
     bool driveLayoutExplicit = false;
     DriveAssistSettings assists;
     bool assistExplicit = false;
+    SteeringOverrides steeringOverrides;
     AudioOptions audioOptions = audioDefaultOptions();
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
@@ -416,6 +419,11 @@ int run(int argc, char** argv) {
                          "            [--no-tc|--no-abs|--no-esc|--no-steering-assist|--no-auto-hold|--no-idle-assist]\n"
                          "            [--tc|--abs|--esc|--steering-assist|--auto-hold|--idle-assist]\n"
                          "            [--assist NAME=on|off] (NAME tc, abs, esc, steering-assist, auto-hold, idle-assist)\n"
+                         "            [--steering assisted|raw] [--raw-steering]\n"
+                         "            [--steering-grip-margin F] [--steering-assist-limit M_S2]\n"
+                         "            [--steering-yaw-rate-assist on|off] [--steering-understeer-gradient G]\n"
+                         "            [--steering-smoothing S] [--steering-yaw-rate-gain G] [--steering-yaw-integral-gain G]\n"
+                         "            [--steering-yaw-trim-limit RAD]\n"
                          "            [--gearbox dct|manual|sequential|automatic] [--dct|--manual|--sequential|--automatic]\n"
                          "            [--record-replay FILE] [--play-replay FILE] [--ghost FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
@@ -445,22 +453,21 @@ int run(int argc, char** argv) {
             bool assistFlag = false;
             for (const auto& info : driveAssistPresets) {
                 const std::string id(info.id);
-                if (key == "--no-" + id) {
-                    setDriveAssistEnabled(assists, info.assist, false);
-                    assistFlag = true;
-                    break;
-                }
-                if (key == "--" + id) {
-                    setDriveAssistEnabled(assists, info.assist, true);
-                    assistFlag = true;
-                    break;
-                }
+                const bool isOff = key == "--no-" + id;
+                const bool isOn = key == "--" + id;
+                if (!isOff && !isOn) continue;
+                setDriveAssistEnabled(assists, info.assist, isOn);
+                if (info.assist == DriveAssist::steeringYawRateAssist)
+                    steeringOverrides.yawRateAssist = isOn;
+                assistFlag = true;
+                break;
             }
             if (assistFlag) {
                 assistExplicit = true;
                 continue;
             }
         }
+        if (key == "--raw-steering") { steeringOverrides.raw = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
@@ -487,8 +494,33 @@ int run(int argc, char** argv) {
                 throw std::invalid_argument(
                     "expected --assist NAME=on|off with NAME tc, abs, esc, steering-assist, auto-hold or idle-assist");
             setDriveAssistEnabled(assists, assist, enabled);
+            if (assist == DriveAssist::steeringYawRateAssist)
+                steeringOverrides.yawRateAssist = enabled;
             assistExplicit = true;
         }
+        else if (key == "--steering") {
+            const std::string_view mode = value;
+            if (mode == "raw") steeringOverrides.raw = true;
+            else if (mode == "assisted") steeringOverrides.raw = false;
+            else throw std::invalid_argument("expected steering assisted or raw");
+        }
+        else if (key == "--steering-grip-margin") steeringOverrides.gripMargin = number(value);
+        else if (key == "--steering-assist-limit") steeringOverrides.assistLimit = number(value);
+        else if (key == "--steering-yaw-rate-assist") {
+            const std::string_view mode = value;
+            if (mode == "on") {
+                steeringOverrides.yawRateAssist = true;
+                assists.steeringYawRateAssist = true;
+            } else if (mode == "off") {
+                steeringOverrides.yawRateAssist = false;
+                assists.steeringYawRateAssist = false;
+            } else throw std::invalid_argument("expected steering-yaw-rate-assist on or off");
+        }
+        else if (key == "--steering-understeer-gradient") steeringOverrides.understeerGradient = number(value);
+        else if (key == "--steering-smoothing") steeringOverrides.smoothing = number(value);
+        else if (key == "--steering-yaw-rate-gain") steeringOverrides.yawRateGain = number(value);
+        else if (key == "--steering-yaw-integral-gain") steeringOverrides.yawIntegralGain = number(value);
+        else if (key == "--steering-yaw-trim-limit") steeringOverrides.yawTrimLimit = number(value);
         else if (key == "--write-preset") writePresetFile = value;
         else if (key == "--record-replay") recordReplayFile = value;
         else if (key == "--play-replay") playReplayFile = value;
@@ -649,6 +681,9 @@ int run(int argc, char** argv) {
     auto preset = presetFile.empty() ? defaultDrivePreset() : loadDrivePreset(presetFile);
     if (trackExplicit) applyTrackPreset(preset, argv[0], trackChoice);
     if (driveLayoutExplicit) applyDriveLayout(preset, driveLayoutChoice);
+    steeringOverrides.applyTo(preset.steering);
+    assists.steeringYawRateAssist = preset.steering.yawRateAssist;
+    preset.validate();
     if (!writePresetFile.empty()) {
         saveDrivePreset(preset, writePresetFile);
         return 0;
