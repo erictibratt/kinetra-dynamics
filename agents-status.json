@@ -103,6 +103,14 @@
       "branch": "agent14/audio-candidate-isolation",
       "worktree": "audio-candidate",
       "status": "done"
+    },
+    {
+      "id": 15,
+      "name": "Audio fidelity experiments",
+      "task": "Stage opt-in dynamics (AGC correction), 430 Hz modal trials, layer/stem diagnostics, shutdown tail and sweep/events analysis on the new standard",
+      "branch": "agent15/audio-dynamics-detail",
+      "worktree": "audio-fidelity",
+      "status": "done"
     }
   ]
 }

@@ -140,3 +140,13 @@ Recommendation for the 1-4 kHz mechanical/valve/intake deficit: +3/+6 dB mechani
 - Common base gain `0.013` is the existing fixed-gain calibration; other base gains would shift absolute variant loudness while preserving relative dynamics scaling. The legacy `AudioOptions{}` defaults, `--audio-legacy` and `--audio-candidate-full` remain unchanged.
 - Sweep/layer/event conclusions are reduced-order/model measurements, not calibrated absolute-SPL or psychoacoustic panel results; external synchronized R8 recordings, reference microphone geometry and blind listening remain P3-1 gaps.
 - Excluded features (road/wind/tire noise, body/cabin/tunnel/reverb, binaural/HRTF/Doppler, new driver assists) were not added; inline-4 stereo remains the physically centered single-bank source (identical channels) with no fake widening.
+
+## Coordinator integration verification (2026-12-19)
+
+- Merged Agent 15 (`f5c3f15`) into `master`; current new-standard default PCM remains unchanged and byte-identical to `tests/audio_baseline_candidate_v1.json`; all experiment options are neutral by default.
+- CPU `scripts/build.ps1 -Test`: **2/2 passed** (`validation` 216.98 s, `engine_operations` 8.76 s, total 225.75 s).
+- CUDA `scripts/build.ps1 -Cuda -Test -Install`: **4/4 passed** (`validation` 264.31 s, `engine_operations` 12.52 s, `cuda_parity` 0.25 s, `cuda_engine_conservation` 9.72 s, total 286.81 s); installed combined `out/` release binaries (`out/kinetra_drive.exe` 2,873,856 bytes).
+- Installed default CLI diagnostics (`--engine v8 --scenario warm-idle --seconds 1 --threads 4 --audio --audio-diagnostics`): `mastering=legacy gate_mode=state propagation=path noise=legacy source=runner exhaust_ir=procedural notches=hf directivity=0 rate_hardening=0 load_mix=0 agc_weight=1 agc_base=0.013 modal430_db=0 modal430_q=1 mech_layer=1 intake_layer=1 turbulence_layer=1 valve_seat=1 load_mix_intake=0 load_mix_mechanical=0 shutdown_tail=0`, 48,000 frames, 0 clipped.
+- Installed opt-in dynamics sanity (`--agc-correction 0.5`): `agc_weight=0.5`, 0 clipped; output RMS changes as expected (`0.0299` vs default `0.1058` for the 1 s warm-idle render).
+- V8 zero-load `start` trace (2.4 s, 4 threads): `3,963,205` bytes, SHA-256 `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F` ? unchanged.
+- Preview listening page for the staged experiments: `https://raw.githack.com/erictibratt/kinetra-dynamics/audio-ab-preview/preview/audio-phase2/index.html` (separate preview branch; not merged into `master`). No experiment variant was promoted to default; `--audio-legacy` and `--audio-candidate-full` remain reproducible.

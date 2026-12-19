@@ -1,10 +1,10 @@
 # Agentstatus
 
-Uppdaterad: 2026-12-19 04:00
+Uppdaterad: 2026-12-19 10:24
 
-Master: `b256076` Integrate conservative audio candidate and isolation diagnosis
+Master: `087cf66` Integrate opt-in audio fidelity experiments and diagnostics
 
-14 agenter: 14 klara/integrerade, 0 aktiva, 0 ovriga
+15 agenter: 15 klara/integrerade, 0 aktiva, 0 ovriga
 
 | # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
 |---:|---|---|---|---|---|---|---|
@@ -22,5 +22,6 @@ Master: `b256076` Integrate conservative audio candidate and isolation diagnosis
 | 12 | Acoustic realism proposals | Read-only road map for physically grounded engine/exhaust/vehicle audio realism improvements | Klar - read-only | - | - | - | Report: AUDIO_REALISM_PROPOSALS.md |
 | 13 | Audio realism phase 1 | Deterministic audio baseline harness and opt-in candidate paths for fixed-gain mastering, start/stop gate, path/topology, outlet radiation/directivity, flow noise and 48/96 kHz checks | Klar - integrerad | agent13/audio-realism-phase1 | bf1e170 Add opt-in audio realism phase 1 chain, regression harness and 48/96 hardening | audio-realism |  |
 | 14 | Audio candidate isolation and repair | Diagnose rejected audio candidate, fix A/B export/gate/coupling defects, preserve legacy default and build legacy-anchored conservative candidate with stereo float A/B isolation matrix | Klar - integrerad | agent14/audio-candidate-isolation | cb4cbce Diagnose audio candidate, preserve legacy-anchored repair and float A/B export | audio-candidate |  |
+| 15 | Audio fidelity experiments | Stage opt-in dynamics (AGC correction), 430 Hz modal trials, layer/stem diagnostics, shutdown tail and sweep/events analysis on the new standard | Klar - integrerad | agent15/audio-dynamics-detail | f5c3f15 Add staged opt-in audio fidelity experiments and diagnostics | audio-fidelity |  |
 
 Genereras med `./scripts/agent_status.ps1 -WriteMarkdown`; manifestet finns i `agents-status.json`.
