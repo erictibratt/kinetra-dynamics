@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Generate level-matched A/B listening pairs and objective metric deltas."""
+"""Generate objective metric deltas and legacy 16-bit matched pairs.
+
+For human listening pairs use scripts/audio_isolation.py, which renders 32-bit
+float stereo WAVs (--wav-f32), level-matches in the float domain and only then
+quantizes dithered stereo 16-bit pairs. The old write_matched_pair() helper
+operates on already-quantized 16-bit mono renders and can attenuate both clips
+to a quiet candidate's level; it is retained only for legacy metric tooling.
+"""
 
 import argparse
 import csv

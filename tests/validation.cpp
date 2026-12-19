@@ -3821,6 +3821,20 @@ void audioRealismCandidates(const std::filesystem::path& configDir) {
         const double notchRmsOff = runOneCylinder(*notchB);
         metric("notch 0.5/1.0 order one-cylinder RMS ratio", notchRmsOn / std::max(1e-12, notchRmsOff));
         check(notchRmsOn < notchRmsOff && notchRmsOn > 0.0, "order notches suppress low-order content");
+        // Notch flags must also work with the legacy-mastering path (previously
+        // the legacy branch ignored notchHalfOrder/notchFirstOrder).
+        AudioOptions legacyNotchOn;
+        legacyNotchOn.notchHalfOrder = legacyNotchOn.notchFirstOrder = true;
+        AudioOptions legacyNotchOff;
+        legacyNotchOff.notchHalfOrder = legacyNotchOff.notchFirstOrder = false;
+        auto legacyNotchA = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, legacyNotchOn);
+        auto legacyNotchB = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, legacyNotchOff);
+        const double legacyNotchRmsOn = runOneCylinder(*legacyNotchA);
+        const double legacyNotchRmsOff = runOneCylinder(*legacyNotchB);
+        metric("legacy notch one-cylinder RMS ratio",
+               legacyNotchRmsOn / std::max(1e-12, legacyNotchRmsOff));
+        check(legacyNotchRmsOn < legacyNotchRmsOff && legacyNotchRmsOn > 0.0,
+              "legacy mastering respects order-notch toggles");
         // Repeat determinism and 48/96 frame contracts for the full candidate.
         AudioOptions candidate;
         candidate.mastering = MasteringMode::fixedGain;
@@ -3831,6 +3845,7 @@ void audioRealismCandidates(const std::filesystem::path& configDir) {
         candidate.exhaustIr = ExhaustIrMode::dry;
         candidate.exhaustDirectivity = true;
         candidate.outletRadiationGain = candidateOutletRadiationGain;
+        candidate.rateHardening = true;
         auto runCandidate = [&](int rate, double dt, int frames) {
             std::vector<AudioFrame> framesOut;
             Acoustics mixer(v8, rate, 1.65, 0.0, candidate);
@@ -3927,13 +3942,15 @@ void audioRealismCandidates(const std::filesystem::path& configDir) {
         metric("state gate running peak", runningPeak);
         check(mixer.startupGateState() == StartupGateState::running && runningPeak > 0.01
               && maxGateStep <= 0.01, "state gate opens after catch without discontinuities");
-        // Ignition off while still spinning: fade out and re-arm to off.
+        // Ignition off while still spinning: keep run-down pumping audible
+        // until the engine slows below the stop threshold, then fade/re-arm.
         state.ignitionOn = false;
         state.running = false;
         state.fuelEnabled = false;
         advance(2400, peak);
-        check(mixer.startupGateState() == StartupGateState::stopped && mixer.startupGateGain() < 1.0,
-              "ignition-off enters stopped and fades exhaust");
+        check(mixer.startupGateState() == StartupGateState::running
+              && mixer.startupGateGain() > 0.99 && peak > 0.01,
+              "ignition-off run-down keeps exhaust audible while spinning");
         state.omega = 0.0;
         advance(24000, peak);
         double quietRms = 0.0;
@@ -4320,6 +4337,7 @@ void audioRealismCandidates(const std::filesystem::path& configDir) {
         AudioOptions same;
         same.mastering = MasteringMode::fixedGain;
         same.flowNoise = FlowNoiseMode::stateDriven;
+        same.rateHardening = true;
         auto a = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, same);
         auto b = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, same);
         const auto ra = runSynthetic(*a, 4000.0, 1200, dt48);
@@ -4351,7 +4369,113 @@ void audioRealismCandidates(const std::filesystem::path& configDir) {
         const double ratioDb = 20.0 * std::log10(mech96 / std::max(1e-30, mech48));
         metric("mechanical 96/48 kHz level ratio dB", ratioDb);
         check(mech48 > 0.0 && std::abs(ratioDb) < 0.5,
-              "mechanical structural layer physical gain is rate independent");
+              "mechanical structural layer physical gain is rate independent with rate hardening");
+    }
+    // Conservative repaired candidate preset, gate/mastering interactions and
+    // decoupled rate hardening.
+    {
+        const AudioOptions safe = audioCandidateOptions();
+        check(safe.mastering == MasteringMode::legacy
+              && safe.startupGate == StartupGateMode::stateMachine
+              && safe.propagation == PropagationMode::pathResolved
+              && safe.flowNoise == FlowNoiseMode::legacy
+              && safe.exhaustSource == ExhaustSource::runner
+              && safe.exhaustIr == ExhaustIrMode::procedural
+              && safe.notchHalfOrder && safe.notchFirstOrder
+              && !safe.exhaustDirectivity && !safe.rateHardening
+              && !safe.loadDependentMix,
+              "conservative candidate keeps legacy timbre/level anchors");
+        const AudioOptions full = audioCandidateFullOptions();
+        check(full.mastering == MasteringMode::fixedGain
+              && full.startupGate == StartupGateMode::stateMachine
+              && full.propagation == PropagationMode::pathResolved
+              && full.flowNoise == FlowNoiseMode::stateDriven
+              && full.exhaustSource == ExhaustSource::outletRadiation
+              && full.exhaustIr == ExhaustIrMode::dry
+              && full.exhaustDirectivity && full.rateHardening
+              && full.outletRadiationGain == candidateOutletRadiationGain,
+              "full experimental candidate preset remains explicit/reproducible");
+        // Legacy mastering + state gate must not mute exhaust (regression for
+        // runGate_/candidateGate_ mix-up). Compare warm running level with the
+        // plain legacy chain.
+        auto legacyRef = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0);
+        auto legacyStateGate = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, safe);
+        const auto legacyRun = runSynthetic(*legacyRef, 3000.0, 2400, dt48, true);
+        const auto safeRun = runSynthetic(*legacyStateGate, 3000.0, 2400, dt48, true);
+        metric("conservative candidate / legacy warm running RMS ratio",
+               safeRun.second / std::max(1e-30, legacyRun.second));
+        check(safeRun.second > 1e-4 && legacyRun.second > 1e-4
+              && std::abs(safeRun.second / legacyRun.second - 1.0) < 0.05,
+              "legacy mastering with state gate stays audible and level-stable");
+        // Gate/mastering combination matrix: every running combination is
+        // audible, and state-gated cranking stays muted for legacy+fixed.
+        for (const MasteringMode mastering : {MasteringMode::legacy, MasteringMode::fixedGain,
+                                              MasteringMode::raw}) {
+            for (const StartupGateMode gateMode : {StartupGateMode::legacy,
+                                                   StartupGateMode::stateMachine}) {
+                AudioOptions opts;
+                opts.mastering = mastering;
+                opts.startupGate = gateMode;
+                opts.exhaustStaticGain = (mastering == MasteringMode::raw) ? 0.013 : 0.013;
+                auto running = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, opts);
+                const auto run = runSynthetic(*running, 3000.0, 2400, dt48, true);
+                check(run.second > 1e-6, "mastering/gate running combination is audible");
+                auto cranking = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, opts);
+                EngineState state = makeState(250.0, dt48);
+                state.engineFlagsValid = true;
+                state.ignitionOn = true;
+                state.starterActive = true;
+                state.running = false;
+                for (int i = 0; i < 1200; ++i) {
+                    for (int c = 0; c < state.cylinderCount; ++c)
+                        state.exhaustRunnerPressure[static_cast<std::size_t>(c)] =
+                            1.0e5 * std::sin(20.0 * state.angle);
+                    const auto frames = cranking->update(state, AudioMix{true, false, false, false});
+                    for (int f = 0; f < frames.count; ++f) {
+                        if (mastering != MasteringMode::raw) {
+                            check(std::abs(frames.values[f].left) == 0.0f
+                                  && std::abs(frames.values[f].right) == 0.0f,
+                                  "gated cranking stays muted for legacy/fixed mastering");
+                        }
+                    }
+                    state.time += dt48;
+                    state.angle = wrap(state.angle + state.omega * dt48, cycle);
+                }
+            }
+        }
+        // Outlet-radiation source is defined at the tailpipe exit: its duct
+        // flight time is zero by definition while the listener spatial paths
+        // remain active.
+        AudioOptions outletPath;
+        outletPath.propagation = PropagationMode::pathResolved;
+        outletPath.exhaustSource = ExhaustSource::outletRadiation;
+        auto outletMixer = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, outletPath);
+        EngineState outletState = makeState(4000.0, dt48);
+        outletState.exhaustTemperature = 900.0;
+        outletState.cylinderCount = 1;
+        outletState.cylinderBank[0] = 0;
+        for (int i = 0; i < 128; ++i) {
+            outletState.exhaustFlow[0] = 0.01 * std::sin(2.0 * pi * 137.0 * outletState.time);
+            (void)outletMixer->update(outletState, AudioMix{true, false, false, false});
+            outletState.time += dt48;
+        }
+        const auto outletDiag = outletMixer->diagnostics();
+        check(outletDiag.travelTimeSeconds[0] == 0.0
+              && std::abs(outletDiag.travelTimeSeconds[1] - 0.00045) < 1e-12,
+              "outlet-radiation duct travel time is explicitly zero");
+        // Decoupled rate hardening: default false leaves the legacy 48 kHz
+        // chain unchanged; explicit hardening changes high-rate filtering only.
+        AudioOptions plainLegacy;
+        auto legacyChainCheck = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, plainLegacy);
+        const auto plainRun = runSynthetic(*legacyChainCheck, 3000.0, 2400, dt48);
+        check(plainRun.first == legacyRun.first && plainRun.second == legacyRun.second,
+              "default audio options remain legacy bit-identical");
+        AudioOptions hardened;
+        hardened.rateHardening = true;
+        auto hardenedMixer = std::make_unique<Acoustics>(v8, 48000, 1.65, 0.0, hardened);
+        const auto hardenedRun = runSynthetic(*hardenedMixer, 3000.0, 2400, dt48);
+        check(hardenedRun.second > 0.0 && hardenedRun.second != plainRun.second,
+              "explicit rate hardening is selectable independently");
     }
 }
 

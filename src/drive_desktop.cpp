@@ -5231,21 +5231,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     try {
         for (int i = 1; i < argc; ++i) {
             if (std::wstring_view(argv[i]) == L"--audio-candidate") {
-                options.audio.mastering = MasteringMode::fixedGain;
-                options.audio.startupGate = StartupGateMode::stateMachine;
-                options.audio.propagation = PropagationMode::pathResolved;
-                options.audio.flowNoise = FlowNoiseMode::stateDriven;
-                options.audio.exhaustSource = ExhaustSource::outletRadiation;
-                options.audio.exhaustIr = ExhaustIrMode::dry;
-                options.audio.exhaustDirectivity = true;
-                options.audio.outletRadiationGain = candidateOutletRadiationGain;
+                options.audio = audioCandidateOptions();
+                break;
+            }
+            if (std::wstring_view(argv[i]) == L"--audio-candidate-full") {
+                options.audio = audioCandidateFullOptions();
                 break;
             }
         }
         for (int i = 1; i < argc; ++i) {
             const std::wstring option = argv[i];
             if (option == L"--autopilot") { options.autopilot = true; continue; }
-            if (option == L"--audio-candidate") { continue; }
+            if (option == L"--audio-candidate" || option == L"--audio-candidate-full") { continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
             if (option == L"--dct") { options.gearbox = GearboxType::dct; options.gearboxExplicit = true; continue; }
             if (option == L"--manual") { options.gearbox = GearboxType::manual; options.gearboxExplicit = true; continue; }
@@ -5255,6 +5252,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--hide-gauges" || option == L"--no-gauges") { options.hideGauges = true; continue; }
             if (option == L"--cutaway") { continue; } // legacy flag: the body shell is no longer drawn
             if (option == L"--directivity") { options.audio.exhaustDirectivity = true; continue; }
+            if (option == L"--rate-hardening") { options.audio.rateHardening = true; continue; }
             if (i + 1 >= argc) throw std::invalid_argument("missing command-line option value");
             if (option == L"--config") options.config = argv[++i];
             else if (option == L"--engine") {
@@ -5350,6 +5348,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             else if (option == L"--outlet-gain") options.audio.outletRadiationGain = std::stod(argv[++i]);
             else if (option == L"--jet-gain") options.audio.exhaustJetNoiseGain = std::stod(argv[++i]);
             else if (option == L"--intake-gain") options.audio.intakeNoiseGain = std::stod(argv[++i]);
+            else if (option == L"--load-mix") {
+                const std::wstring mode = argv[++i];
+                if (mode == L"on") options.audio.loadDependentMix = true;
+                else if (mode == L"off") options.audio.loadDependentMix = false;
+                else throw std::invalid_argument("expected load-mix on or off");
+            }
             else throw std::invalid_argument("unknown command-line option");
         }
         if (!options.config.empty() && !options.engine.empty())

@@ -349,6 +349,39 @@ void validateAudioOptions(const AudioOptions& options) {
     finitePositive(options.intakeNoiseGain, "intakeNoiseGain");
 }
 
+AudioOptions audioCandidateOptions() {
+    AudioOptions options;
+    options.startupGate = StartupGateMode::stateMachine;
+    options.propagation = PropagationMode::pathResolved;
+    // Explicitly legacy-anchored: AGC mastering, runner source, procedural
+    // modal IR, legacy flow noise, both order notches, no directivity and no
+    // coupled rate-hardening change at 48 kHz.
+    options.mastering = MasteringMode::legacy;
+    options.flowNoise = FlowNoiseMode::legacy;
+    options.exhaustSource = ExhaustSource::runner;
+    options.exhaustIr = ExhaustIrMode::procedural;
+    options.notchHalfOrder = options.notchFirstOrder = true;
+    options.exhaustDirectivity = false;
+    options.loadDependentMix = false;
+    options.rateHardening = false;
+    return options;
+}
+
+AudioOptions audioCandidateFullOptions() {
+    AudioOptions options;
+    options.mastering = MasteringMode::fixedGain;
+    options.startupGate = StartupGateMode::stateMachine;
+    options.propagation = PropagationMode::pathResolved;
+    options.flowNoise = FlowNoiseMode::stateDriven;
+    options.exhaustSource = ExhaustSource::outletRadiation;
+    options.exhaustIr = ExhaustIrMode::dry;
+    options.exhaustDirectivity = true;
+    options.outletRadiationGain = candidateOutletRadiationGain;
+    options.loadDependentMix = true;
+    options.rateHardening = true;
+    return options;
+}
+
 bool parseMasteringMode(std::string_view text, MasteringMode& mode) {
     if (text == "legacy") { mode = MasteringMode::legacy; return true; }
     if (text == "fixed" || text == "fixed-gain") { mode = MasteringMode::fixedGain; return true; }
@@ -463,14 +496,6 @@ void Acoustics::initialize(int sampleRate, double listenerDistance, double liste
         throw std::invalid_argument("listener outside supported position");
     validateAudioOptions(options);
     options_ = options;
-    legacyChain_ = options_.mastering == MasteringMode::legacy
-        && options_.startupGate == StartupGateMode::legacy
-        && options_.propagation == PropagationMode::legacy
-        && options_.flowNoise == FlowNoiseMode::legacy
-        && options_.exhaustSource == ExhaustSource::runner
-        && options_.exhaustIr == ExhaustIrMode::procedural
-        && options_.notchHalfOrder && options_.notchFirstOrder
-        && !options_.exhaustDirectivity;
     exhaustSource_ = options_.exhaustSource;
     if (topology) {
         topology_ = *topology;
@@ -558,19 +583,23 @@ void Acoustics::initialize(int sampleRate, double listenerDistance, double liste
         modes_[i] = {0, 0, 2 * radius * std::cos(pi2 * frequency / oversampleRate_),
                      radius * radius, weights[i] * (1 - radius)};
         // The direct-form structural resonator peak gain scales as
-        // 1/sin(2*pi*f/oversampleRate); normalize non-legacy chains so the
+        // 1/sin(2*pi*f/oversampleRate); normalize rate-hardened chains so the
         // mechanical layer has the same physical gain at 48 and 96 kHz.
-        modeScale_[i] = legacyChain_ ? 1.0
-            : std::sin(pi2 * frequency / oversampleRate_)
-            / std::sin(pi2 * frequency / 96000.0);
+        modeScale_[i] = options_.rateHardening
+            ? std::sin(pi2 * frequency / oversampleRate_)
+              / std::sin(pi2 * frequency / 96000.0)
+            : 1.0;
     }
-    seatDecayFactor_ = legacyChain_ ? 0.32
-        : std::exp(std::log(0.32) * 96000.0 / oversampleRate_);
+    seatDecayFactor_ = options_.rateHardening
+        ? std::exp(std::log(0.32) * 96000.0 / oversampleRate_)
+        : 0.32;
     double sum = 0;
-    // Candidate chains keep a fixed physical decimator bandwidth (19.68 kHz at
-    // 48 and 96 kHz) so the 96 kHz render is not wider-band than the 48 kHz
-    // render. The legacy chain preserves its 0.205 * oversample-rate cutoff.
-    const double cutoff = legacyChain_ ? 0.205 : (0.205 * 96000.0) / oversampleRate_;
+    // Explicit rate hardening keeps a fixed physical decimator bandwidth
+    // (19.68 kHz at 48 and 96 kHz) so the 96 kHz render is not wider-band than
+    // the 48 kHz render. The legacy/default chain preserves its 0.205 *
+    // oversample-rate cutoff.
+    const double cutoff = options_.rateHardening
+        ? (0.205 * 96000.0) / oversampleRate_ : 0.205;
     for (int i = 0; i < firLength; ++i) {
         const double center = i - (firLength - 1) / 2.0;
         const double taper = 0.42 - 0.5 * std::cos(pi2 * i / (firLength - 1))
@@ -580,7 +609,7 @@ void Acoustics::initialize(int sampleRate, double listenerDistance, double liste
     }
     for (auto& tap : taps_) tap /= sum;
     for (int ear = 0; ear < 2; ++ear) {
-        const double outputCutoff = legacyChain_ ? 0.45 * sampleRate_ : 18000.0;
+        const double outputCutoff = options_.rateHardening ? 18000.0 : 0.45 * sampleRate_;
         outputLowpass_[ear].setCutoff(outputCutoff, sampleRate_);
         for (auto& notch : exhaustNotch_[ear]) notch.setBandwidth(2.0, sampleRate_);
     }
@@ -866,12 +895,18 @@ void Acoustics::updateStartupGate(const EngineState& state, double dt, double rp
         return;
     }
     if (ignitionOff) {
-        if (gateState_ != StartupGateState::off) gateState_ = StartupGateState::stopped;
-        gateTarget_ = 0.0;
-        runHold_ = 0.0;
-        runLatched_ = false;
-        if (gateState_ == StartupGateState::stopped && candidateGate_ <= 1e-6)
-            gateState_ = StartupGateState::off;
+        if (gateState_ == StartupGateState::running && rpmNow >= gateStopRpm) {
+            // Ignition cut while the engine is still turning: keep the pumping
+            // exhaust audible through the run-down instead of muting at once.
+            gateTarget_ = 1.0;
+        } else {
+            if (gateState_ != StartupGateState::off) gateState_ = StartupGateState::stopped;
+            gateTarget_ = 0.0;
+            runHold_ = 0.0;
+            runLatched_ = false;
+            if (gateState_ == StartupGateState::stopped && candidateGate_ <= 1e-6)
+                gateState_ = StartupGateState::off;
+        }
     } else if (gateState_ == StartupGateState::off) {
         if (starting) {
             gateState_ = StartupGateState::cranking;
@@ -1058,6 +1093,10 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
     for (int bank = 0; bank < 2; ++bank) {
         double physicalDelay = 0.0;
         if (exhaustSource_ == ExhaustSource::runner) {
+            // Runner pressure arrives after the runner+tail duct flight time.
+            // Outlet radiation is defined at the tailpipe exit, so its duct
+            // flight time is intentionally zero; the listener direct/ground
+            // spatial delays still apply through exhaustDirect_/exhaustGround_.
             physicalDelay = pathResolved
                 ? (runnerLength + tailLength) / hotSoundSpeed
                 : (runnerLength + tailLength) / soundSpeed;
@@ -1226,13 +1265,7 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers) {
             // Suppress 0.5 and 1.0 crank-order rumble after the peak leveler.
             // The carriers use the interpolated crank angle, so the baseband
             // low-pass tracks engine speed without coefficient stepping.
-            if (legacyMastering) {
-                for (int ear = 0; ear < 2; ++ear) {
-                    level[ear] = exhaustNotch_[ear][0].process(level[ear], carrierHalf, carrierHalfSin);
-                    level[ear] = exhaustNotch_[ear][1].process(level[ear], carrier1, carrier1Sin);
-                    level[ear] *= runGate_;
-                }
-            } else if (!rawMastering) {
+            if (legacyMastering || !rawMastering) {
                 for (int ear = 0; ear < 2; ++ear) {
                     if (options_.notchHalfOrder)
                         level[ear] = exhaustNotch_[ear][0].process(level[ear], carrierHalf, carrierHalfSin);
@@ -1327,19 +1360,20 @@ std::int16_t pcm16(float sample) {
     return static_cast<std::int16_t>(std::lround(32767 * std::clamp(sample, -1.0f, 1.0f)));
 }
 
-WavWriter::WavWriter(const std::filesystem::path& path, int rate)
-    : out_(path, std::ios::binary), rate_(rate) {
+WavWriter::WavWriter(const std::filesystem::path& path, int rate, bool float32)
+    : rate_(rate), float32_(float32) {
+    out_.open(path, std::ios::binary);
     if (!out_) throw std::runtime_error("cannot open WAV output");
     out_.write("RIFF", 4);
     word(0, 4);
     out_.write("WAVEfmt ", 8);
     word(16, 4);
-    word(1, 2);
+    word(float32_ ? 3 : 1, 2);
     word(2, 2);
     word(rate_, 4);
-    word(rate_ * 4, 4);
-    word(4, 2);
-    word(16, 2);
+    word(rate_ * (float32_ ? 8 : 4), 4);
+    word(float32_ ? 8 : 4, 2);
+    word(float32_ ? 32 : 16, 2);
     out_.write("data", 4);
     word(0, 4);
 }
@@ -1355,18 +1389,29 @@ void WavWriter::word(std::uint32_t value, int bytes) {
 }
 
 void WavWriter::append(AudioFrame frame) {
-    if (frames_ >= (std::numeric_limits<std::uint32_t>::max() - 36) / 4)
+    const std::uint32_t bytesPerFrame = float32_ ? 8 : 4;
+    if (frames_ >= (std::numeric_limits<std::uint32_t>::max() - 36) / bytesPerFrame)
         throw std::runtime_error("WAV exceeded RIFF size limit");
-    word(static_cast<std::uint16_t>(pcm16(frame.left)), 2);
-    word(static_cast<std::uint16_t>(pcm16(frame.right)), 2);
+    if (float32_) {
+        const float values[2]{frame.left, frame.right};
+        for (const float value : values) {
+            std::uint32_t raw{};
+            std::memcpy(&raw, &value, sizeof(raw));
+            word(raw, 4);
+        }
+    } else {
+        word(static_cast<std::uint16_t>(pcm16(frame.left)), 2);
+        word(static_cast<std::uint16_t>(pcm16(frame.right)), 2);
+    }
     ++frames_;
 }
 
 void WavWriter::finish() {
+    const std::uint32_t bytesPerFrame = float32_ ? 8 : 4;
     out_.seekp(4);
-    word(frames_ * 4 + 36, 4);
+    word(frames_ * bytesPerFrame + 36, 4);
     out_.seekp(40);
-    word(frames_ * 4, 4);
+    word(frames_ * bytesPerFrame, 4);
     out_.close();
     if (!out_) throw std::runtime_error("cannot finalize WAV output");
 }
