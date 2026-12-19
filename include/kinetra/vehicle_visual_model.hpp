@@ -631,6 +631,22 @@ struct VehicleVisualMetrics {
     std::array<visual::M4, 4> wheelTransforms{};
     std::array<visual::V3, 4> contactNormal{};
     std::array<float, 4> contactOffset{};
+    // Phase 7B steering mechanism visual kinematics (renderer-independent).
+    // All transforms are chassis-local rigid transforms about the neutral
+    // mechanism pivots; the wheel/column/pinion rotate by steeringWheelAngle
+    // and the rack translates along +Y by rackTravel. Tie-rod endpoints are
+    // the actual chassis-local inner rack and outer upright ball-joint points.
+    double steeringWheelAngle{};
+    double steeringRatio{};
+    double rackTravel{};
+    visual::M4 steeringWheelTransform{};
+    visual::M4 steeringColumnTransform{};
+    visual::M4 steeringIntermediateTransform{};
+    visual::M4 steeringPinionTransform{};
+    visual::M4 steeringRackTransform{};
+    std::array<visual::V3, 2> steeringInnerTieRod{};
+    std::array<visual::V3, 2> steeringOuterTieRod{};
+    visual::V3 steeringWheelAxis{};
 };
 
 struct VehicleVisualStaticMeshes {

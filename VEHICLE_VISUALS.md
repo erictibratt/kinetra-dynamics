@@ -1386,3 +1386,213 @@ around the existing dynamic bar station. Capture timings are single-run
 sequential evidence on this RTX 3060 Ti host; two transient contended captures
 were rerun as noted. Ignored captures are not committed; no `out/` binary was
 built, installed or modified.
+
+
+## Animated steering wheel, column and rack mechanism (Phase 7B, 2026-12-19)
+
+Phase 7B replaces the static Phase 3 steering wheel/column/rack visuals with a
+renderer-independent, state-driven left-hand-drive steering mechanism. The
+change is visual-only in `include/kinetra/vehicle_visual_model.hpp`,
+`include/kinetra/vehicle_visual_library.hpp`,
+`src/vehicle_visual_model.cpp`, `src/vehicle_visual_library.cpp`,
+`tests/visual_model.cpp`, `scripts/validate_vehicle_views.py` and
+documentation; no physics, tire, track, engine/ECU, audio, config, renderer or
+`out/` binary changed, and no external assets/textures were added.
+
+### Mechanism and packaging
+
+- **Layout contract:** a shared `SteeringLayout` helper derives the rack
+  housing at `x = cgToFront + 0.12 m`, `z = -0.16 m`, the pinion station at
+  `y = +0.20 m`, the cabin U-joint just behind the dash cross-member at
+  `(toe - 0.19, 0.34, 0.105)`, and the left-hand-drive (+Y) steering wheel hub
+  at `y = 0.34 m`, `z = 0.145 m`, `x = firewall + 0.55*(toe - firewall)`
+  (0.406-0.510 m depending on the preset firewall, 0.49-0.62 m ahead of the
+  rear engine firewall/bulkhead and behind the front dash/cowl cross-member).
+  The pinion tower, dash/cowl grommet plate and neck, cabin bearing support,
+  column tube and shroud are chassis-fixed in the cached static mesh; all
+  rotating/sliding steering parts are rebuilt per frame in the dynamic mesh.
+- **Steering wheel assembly:** smooth 24/14/12 x 6/4/3-segment torus rim
+  (175 mm radius, 16 mm tube) in carbon fibre with rubber 9/3 o'clock grip
+  arcs, three neutral spokes at 3/9/6 o'clock with cast webs/bolts, trimmed
+  hub with chrome centre cap/ring and LOD-scaled bolt circle, column
+  quick-release boss, bronze 12 o'clock top marker for rotation readability,
+  and left/right aluminium shift paddles with bronze outer edges/bolts behind
+  the rim. Rim, grips, marker, spokes, hub, cap, bolts and paddles rotate
+  rigidly with the wheel about the upper column axis.
+- **Column, shafts and U-joints:** fixed cast upper column tube with clamp
+  ring/bolt and carbon clamshell shroud with trim rings/ribs; rotating upper
+  column shaft with LOD-scaled spline rings, bronze phase strip, quick-release
+  flange/bolt circle and cabin universal-joint cross/trunnion/caps/yokes;
+  rotating intermediate shaft with spline rings, phase strip, flanged ends,
+  bolt circle and rack-end universal joint; cast cabin bearing-support bracket
+  bolted to the dash cross-member top; rubber dash/cowl bulkhead pass-through
+  grommet on a bolted cast four-bar plate with cast neck and bolts.
+- **Rack, pinion and tie rods:** fixed cast rack housing with ribs/end
+  caps/rubber mount bushings and cast brackets bolted to the front rack
+  cross-member; open-window cast pinion tower exposing a rotating steel pinion
+  gear (8/5/5 LOD-scaled teeth, marked bolt) and shaft; sliding steel rack bar
+  (12.5 mm radius) with threaded end rods and bronze collars translating
+  transversely; ribbed accordion boots (3/2/2 ridges, LOD-scaled 10/6/6 sides) with
+  clamps attached to the fixed housing ends (+/-0.255 m) and moving rack-end
+  rods, stretching/compressing with rack travel; inner rack-end ball joints at
+  neutral `y = +/-0.36 m`, inner tie-rod boots/clamps, threaded mid-adjusters,
+  lock rings and outer ball-joint boots/rings/bolts posed from the steering
+  uprights. Rear toe links retain fixed chassis pickups at
+  `x = -cgToRear - 0.11 m`, `y = +/-0.34 m`, `z = -0.16 m`. Shared palette
+  and `VehicleVisualLod` detail/segment/count reductions apply throughout, and
+  a new `addTorus` helper was added to the detail library.
+- **Collision/visibility:** the wheel/column sit inside the open cabin above
+  the floor/tunnel, clear of the dash cross-member (column passes above the
+  cross-member top through the grommet/bracket), roof/pillars and pedal
+  footwell volume. The engine remains unobstructed in the engine camera; the
+  wheel, spokes, top marker, shafts and column are visible in
+  front/orbit/chase/engine views.
+
+### Kinematics
+
+- **Inputs:** `VehicleState::steerAngle` (bicycle-equivalent front steer
+  angle) is clamped to `+/-1.05 * maxSteerAngle` (invalid values become zero)
+  and drives the steering wheel, column shaft, intermediate shaft, U-joints,
+  pinion, `steering_rack_bar` and boot length. Per-wheel
+  `wheelSteerAngle[frontLeft/frontRight]` (Ackermann + bump steer) pose the
+  front uprights and outer tie-rod ball joints, so a nonzero toe/bump-steer
+  angle with zero bicycle steer moves the outer joints while keeping the
+  rack/wheel centred.
+- **Ratio/translation:** fixed visual steering ratio **15.0** gives 3.0 rad
+  (171.9 deg) of wheel rotation at 0.2 rad steer, 472.6 deg (1.31 turns) per
+  lock and 945.2 deg lock-to-lock at the 0.55 rad configured `maxSteerAngle`.
+  Rack travel is `steerAngle * 0.105 m/rad` (+Y for left steer, +21.0 mm at
+  +0.2 rad, +57.75 mm at 0.55 rad). Positive (left) steer rotates the wheel
+  anticlockwise as seen by the driver about the column axis and moves the rack
+  toward +Y; opposite signs reverse all rotations/translations. Rotation uses
+  continuous `sin/cos` transforms (no angular wrap discontinuity), with the
+  spokes/paddles/12 o'clock marker neutral at zero steer and safe clamping at
+  extreme inputs.
+- **Metrics contract:** `VehicleVisualMetrics` adds `steeringWheelAngle`,
+  `steeringRatio`, `rackTravel`, `steeringWheelTransform`,
+  `steeringColumnTransform`, `steeringIntermediateTransform`,
+  `steeringPinionTransform`, `steeringRackTransform`, `steeringInnerTieRod[2]`
+  and `steeringOuterTieRod[2]`, and `steeringWheelAxis` (chassis-local rigid
+  transforms/points; wheel/column transforms rotate by the same angle about
+  the upper column line, pinion rotates about its local +Z shaft axis, rack
+  transform is pure +Y translation).
+
+### Part descriptors
+
+- **Fixed (static):** `steering_rack` (redefined as the fixed rack assembly
+  root), `steering_rack_housing`, `steering_rack_mounts`,
+  `steering_pinion_tower`, `steering_column_tube`, `steering_column_shroud`,
+  `steering_column_bearing_support`, `steering_firewall_grommet`,
+  `steering_firewall_bracket`.
+- **Animated (dynamic):** `steering_rack_bar`, `steering_rack_end_rod_fl/fr`,
+  `steering_rack_inner_joint_fl/fr`, `steering_rack_boot_fl/fr`,
+  `steering_rack_boot_clamp_fl/fr`, `steering_pinion`,
+  `steering_universal_joint_rack`, `steering_intermediate_shaft`,
+  `steering_universal_joint_cabin`, `steering_column_shaft`, `steering_wheel`,
+  `steering_wheel_rim`, `steering_wheel_grips`,
+  `steering_wheel_top_marker`, `steering_wheel_spokes`, `steering_wheel_hub`,
+  `steering_wheel_center_cap`, `steering_wheel_bolts`,
+  `steering_shift_paddle_left/right`; per-corner `steering_link_<c>` (front
+  links parented to `steering_rack`, rear toe links to
+  `frame_rear_cradle`), `steering_tie_rod_end_<c>` and
+  `steering_tie_rod_adjuster_<c>`. Existing IDs remain valid; all 45
+  `steering_*` descriptors (24 new) have unique IDs, resolved parents,
+  palette materials, finite pivots/axes, unit axes for animated parts, and
+  static flags on chassis-fixed hardware across all presets/layouts.
+
+### Counts, validation and captures
+
+- **Counts (AWD unless noted):** parts V8/V8-single/boxer6/inline4/inline6 =
+  **539/536/509/458/509**, materials **14**; V8 AWD/RWD/FWD parts
+  **539/511/518**. Full static vertices (opaque+transparent):
+  **540384/533304/483240/391152/471744**; V8 AWD/RWD/FWD static
+  **540384/518760/531120**. Static LOD full/reduced/minimal: V8
+  `540384/280272/185394`; V8 single `533304/276996/183582`; boxer6
+  `483240/246996/162114`; inline4 `391152/195528/127116`; inline6
+  `471744/240804/157986`. Dynamic V8 AWD LOD **161772/92232/69288**; wheel
+  `30468/17934/11904`, tire `23184`, caliper `4488/2640/2004` unchanged.
+  Header metrics remain exact: `9.00/53.35`, `9.00/53.35`, `4.35/55.21`,
+  `11.53/46.34`, `11.43/46.08 mm` (8/2, 8/2, 6/2, 4/1, 6/2).
+- **CTest `visual_model`:** retains strict frame integrity/clearance, header
+  metrics, deterministic byte-identical builders, wheel-pose tolerances
+  (`<1e-5 m`, `<0.001 rad`) and strict static/wheel/caliper/dynamic LOD
+  monotonicity, and adds steering descriptor ID/parent/material/axis/static
+  checks plus kinematic builds at zero, +/-0.2 rad and toe-only states:
+  deterministic identical transforms/bytes at +0.2 rad repeat, identity at
+  zero steer, ratio/rack proportionality, signed wheel/column/pinion/
+  intermediate rotations, opposite-sign reversals, inner tie-rod follow
+  (`21.0 mm` at +0.2 rad, max outer joint error `1.49e-8 m`), outer-joint
+  tracking of uprights including nonzero `wheelSteerAngle`, near-lock
+  continuity and safe clamp at extreme steer, and neutral 12 o'clock
+  marker/left-right paddle descriptor orientation across all five
+  AWD presets (plus full 15 preset/layout descriptor count checks).
+- **CPU build/tests:** `./scripts/build.ps1 -Test -ToolchainRoot
+  '../Fluid Sim 3D/.tools' -BuildDirectory build/release` passed **4/4**
+  (see `VALIDATION.md` for final timings).
+- **Zero-load parity:** `build/release/kinetra_cli.exe --config
+  configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace
+  captures/phase7b-zero-load.csv` produced `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`,
+  byte-identical to the Phase 6/7A trace.
+- **Five-preset engine captures:** 3 s, 10 threads, autopilot, engine camera,
+  `--hide-dyno --hide-gauges` in ignored `captures/phase7b-steering/` pass
+  `python scripts/validate_vehicle_geometry.py captures/phase7b-steering`
+  (capture metrics reported in `VALIDATION.md`); `scripts/validate_vehicle_views.py`
+  expectations were updated to the Phase 7B part/static/LOD counts.
+- **V8 views:** 4 s front/orbit/chase/engine captures in ignored
+  `captures/phase7b-steering-views/` retain full LOD, empty errors, zero audio
+  starvation, wheel pose tolerances and steering wheel/column visibility in
+  the open cabin without blocking the engine camera; inspected crops show the
+  neutral 3-spoke wheel with 12 o'clock marker, carbon shroud/shaft to the
+  dash grommet and rack, with no frame/floor/pedal collision.
+- **Steering-maneuver captures:** 10 s autopilot orbit/engine captures in
+  ignored `captures/phase7b-steering-maneuver/` (`steerAngle` 4.07/3.83 deg,
+  front wheel angles 4.26/4.04 and 4.01/3.81 deg) show the wheel/rim marker
+  rotated anticlockwise in the cabin (about 61 deg at 4.07 deg road steer),
+  coherent column/shaft/dash pass-through, front wheels/wheel poses within
+  tolerance and zero starvation; wheel-center/steer/camber errors remain
+  within capture tolerances.
+
+### Reproduce
+
+    ./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release
+    build/release/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase7b-zero-load.csv
+    Get-FileHash captures/phase7b-zero-load.csv -Algorithm SHA256
+    $dir = (New-Item -ItemType Directory -Force captures/phase7b-steering).FullName
+    $exe = (Resolve-Path 'build/release/kinetra_drive.exe').Path
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $dir "$preset.bmp"),(Join-Path $dir "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $preset" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase7b-steering
+    $views = (New-Item -ItemType Directory -Force captures/phase7b-steering-views).FullName
+    $cfg = (Resolve-Path 'configs/v8.json').Path
+    foreach ($camera in @('front','orbit','chase','engine')) {
+        $argLine = '--config "{0}" --autopilot --seconds 4 --threads 10 --camera {3} --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $views "v8-$camera.bmp"),(Join-Path $views "v8-$camera.txt"),$camera
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $camera" }
+    }
+    $maneuver = (New-Item -ItemType Directory -Force captures/phase7b-steering-maneuver).FullName
+    foreach ($camera in @('orbit','engine')) {
+        $argLine = '--config "{0}" --autopilot --seconds 10 --threads 10 --camera {3} --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $maneuver "v8-steer-$camera.bmp"),(Join-Path $maneuver "v8-steer-$camera.txt"),$camera
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: steer-$camera" }
+    }
+
+### Caveats
+
+The steering mechanism is deterministic reduced-order engineering
+visualization with no factory CAD or global solid-intersection solver; fixed
+brackets intentionally seat on frame nodes/members and the wheel/column
+packaging is validated visually and by parameter layout rather than by a
+global collision certificate. The rack/column kinematics are visual: the
+15:1 steering ratio and 0.105 m/rad rack travel are fixed constants (not a new
+steering input/physics model), universal joints rotate proportionally rather
+than modelling non-constant-velocity joint phasing, and rack compliance,
+column inertia, tire scrub and steering-wheel force feedback remain outside
+the reduced-order model. Existing rear toe links keep their fixed chassis
+pickups. Captures are single-run sequential evidence on this RTX 3060 Ti host;
+ignored captures are not committed and no `out/` binary was built, installed
+or modified.

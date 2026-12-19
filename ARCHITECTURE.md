@@ -197,3 +197,45 @@ coincidence, no member-through-node or duplicate collinear overlaps, graph
 connectivity from the main-frame root, finite cross-sections/material/part
 resolution and measured clearances by category. Measurements, counts and
 reproduce commands are in `VEHICLE_VISUALS.md` and `VALIDATION.md`.
+
+
+## Animated steering wheel, column and rack mechanism (Phase 7B, 2026-12-19)
+
+`include/kinetra/vehicle_visual_model.hpp` / `src/vehicle_visual_model.cpp`
+add a shared renderer-independent `SteeringLayout` and `SteeringKinematics`
+path for a left-hand-drive (+Y) open-chassis steering mechanism; only visual
+code, tests, validator expectations and docs changed (no physics/tire/track/
+engine/ECU/audio/config/renderer/`out/` changes). The static mesh keeps
+chassis-fixed rack housing/ribs/end caps/rubber mount bushings/front-cross
+brackets, open-window pinion tower, bolted dash/cowl bulkhead pass-through
+grommet/bracket, cabin column bearing support, cast column tube and carbon
+shroud. The dynamic mesh rebuilds from `VehicleState::steerAngle` (clamped safely
+to +/-1.05*maxSteerAngle) and per-wheel `wheelSteerAngle`:
+steering wheel rim/grips/12-o'clock marker/spokes/hub/center cap/bolt circle/
+quick-release boss/shift paddles rotating rigidly about the upper column axis,
+upper and intermediate splined shafts with proportional rotation, cabin and
+rack universal joints, rotating pinion gear/shaft in the tower, sliding rack
+bar/threaded end rods translating along +Y, deforming accordion boots/clamps
+attached to fixed housing ends and moving rack-end rods, and front tie rods
+with inner rack-end ball joints, boots/clamps, adjusters, lock rings and outer
+ball joints posed from the uprights. Visual steering ratio is fixed at 15.0
+(0.2 rad road steer -> 3.0 rad / 171.9 deg wheel, 1.31 turns per lock at
+0.55 rad max steer) and rack travel is steerAngle*0.105 m/rad (+21 mm at
++0.2 rad, +57.75 mm at 0.55 rad); positive left steer rotates the wheel
+anticlockwise as seen by the driver and translates the rack toward +Y.
+`VehicleVisualMetrics` exposes steeringWheelAngle/steeringRatio/rackTravel,
+the wheel/column/intermediate/pinion/rack rigid transforms, wheel axis and
+actual inner/outer tie-rod endpoints for independent tests. A new `addTorus`
+helper in `include/kinetra/vehicle_visual_library.hpp` /
+`src/vehicle_visual_library.cpp` builds LOD-scaled smooth rims. Descriptors
+add 24 `steering_*` IDs (45 total, existing IDs preserved; `steering_rack` is
+the fixed assembly root, `steering_rack_bar` the animated sliding bar,
+`steering_link_fl/fr` the front rack-to-upright links and
+`steering_link_rl/rr` rear chassis-pickup toe links) with palette materials,
+unit animated axes and static flags for fixed hardware. `tests/visual_model.cpp`
+validates the descriptor contract/counts, neutral orientation, deterministic
+kinematics at zero/+/-0.2 rad/toe-only/near-lock/clamped states, proportional
+rotation/translation, opposite-sign reversals, tie-rod endpoint tracking and
+existing frame/header/wheel/LOD constraints across all presets/layouts.
+Measurements, counts, captures and reproduce commands are in
+`VEHICLE_VISUALS.md` and `VALIDATION.md`.

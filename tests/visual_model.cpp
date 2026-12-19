@@ -144,6 +144,16 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
         "steering_rack_housing", "steering_rack_boot_fl", "steering_rack_boot_fr",
         "steering_universal_joint_rack", "steering_column_shaft",
         "steering_universal_joint_cabin", "steering_column_tube", "steering_wheel",
+        "steering_rack_mounts", "steering_pinion_tower", "steering_rack_bar",
+        "steering_rack_end_rod_fl", "steering_rack_end_rod_fr",
+        "steering_rack_inner_joint_fl", "steering_rack_inner_joint_fr",
+        "steering_rack_boot_clamp_fl", "steering_rack_boot_clamp_fr",
+        "steering_pinion", "steering_intermediate_shaft",
+        "steering_column_shroud", "steering_column_bearing_support",
+        "steering_firewall_grommet", "steering_firewall_bracket",
+        "steering_wheel_rim", "steering_wheel_grips", "steering_wheel_top_marker",
+        "steering_wheel_spokes", "steering_wheel_hub", "steering_wheel_center_cap",
+        "steering_wheel_bolts", "steering_shift_paddle_left", "steering_shift_paddle_right",
         "exhaust_header_0", "exhaust_tailpipe_0",
         "transaxle_case", "front_differential", "rear_differential",
         "frame_tunnel_left", "frame_tunnel_right",
@@ -264,6 +274,45 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
     requireParent("exhaust_tail_valve_0_1", "exhaust_tailpipe_0");
     requireParent("steering_wheel", "steering_column_shaft");
     requireParent("steering_rack_boot_fr", "steering_rack");
+    requireParent("steering_rack_boot_fl", "steering_rack");
+    requireParent("steering_rack_housing", "steering_rack");
+    requireParent("steering_rack_mounts", "frame_front_rack_cross");
+    requireParent("steering_pinion_tower", "steering_rack_housing");
+    requireParent("steering_rack_bar", "steering_rack");
+    requireParent("steering_rack_end_rod_fl", "steering_rack");
+    requireParent("steering_rack_end_rod_fr", "steering_rack");
+    requireParent("steering_rack_inner_joint_fl", "steering_rack");
+    requireParent("steering_rack_inner_joint_fr", "steering_rack");
+    requireParent("steering_rack_boot_clamp_fl", "steering_rack_boot_fl");
+    requireParent("steering_rack_boot_clamp_fr", "steering_rack_boot_fr");
+    requireParent("steering_pinion", "steering_rack_housing");
+    requireParent("steering_universal_joint_rack", "steering_pinion");
+    requireParent("steering_intermediate_shaft", "steering_universal_joint_rack");
+    requireParent("steering_universal_joint_cabin", "steering_intermediate_shaft");
+    requireParent("steering_column_shaft", "steering_universal_joint_cabin");
+    requireParent("steering_column_tube", "frame_dash_crossmember");
+    requireParent("steering_column_shroud", "steering_column_tube");
+    requireParent("steering_column_bearing_support", "frame_dash_crossmember");
+    requireParent("steering_firewall_grommet", "frame_dash_crossmember");
+    requireParent("steering_firewall_bracket", "frame_dash_crossmember");
+    requireParent("steering_wheel_rim", "steering_wheel");
+    requireParent("steering_wheel_grips", "steering_wheel_rim");
+    requireParent("steering_wheel_top_marker", "steering_wheel_rim");
+    requireParent("steering_wheel_spokes", "steering_wheel");
+    requireParent("steering_wheel_hub", "steering_wheel");
+    requireParent("steering_wheel_center_cap", "steering_wheel_hub");
+    requireParent("steering_wheel_bolts", "steering_wheel_hub");
+    requireParent("steering_shift_paddle_left", "steering_wheel");
+    requireParent("steering_shift_paddle_right", "steering_wheel");
+    requireParent("steering_link_fl", "steering_rack");
+    requireParent("steering_link_fr", "steering_rack");
+    requireParent("steering_link_rl", "frame_rear_cradle");
+    requireParent("steering_link_rr", "frame_rear_cradle");
+    requireParent("steering_tie_rod_end_fl", "steering_link_fl");
+    requireParent("steering_tie_rod_adjuster_fl", "steering_link_fl");
+    requireParent("steering_tie_rod_end_rr", "steering_link_rr");
+    require(countPrefix(parts, "steering_") == 45,
+            label + ": steering mechanism descriptor count mismatch");
 
     const std::size_t count = static_cast<std::size_t>(info.count);
     require(countPrefix(parts, "engine_piston_") == count,
@@ -350,6 +399,66 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
     requireAnimatedRotation("engine_flywheel_ring");
     requireAnimatedRotation("exhaust_tail_valve_0_0");
     requireAnimatedRotation("exhaust_tail_valve_0_1");
+    for (std::string_view id : {
+             "steering_rack_bar", "steering_rack_end_rod_fl", "steering_rack_end_rod_fr",
+             "steering_rack_inner_joint_fl", "steering_rack_inner_joint_fr",
+             "steering_rack_boot_fl", "steering_rack_boot_fr",
+             "steering_rack_boot_clamp_fl", "steering_rack_boot_clamp_fr",
+             "steering_pinion", "steering_universal_joint_rack",
+             "steering_intermediate_shaft", "steering_universal_joint_cabin",
+             "steering_column_shaft", "steering_wheel", "steering_wheel_rim",
+             "steering_wheel_grips", "steering_wheel_top_marker",
+             "steering_wheel_spokes", "steering_wheel_hub",
+             "steering_wheel_center_cap", "steering_wheel_bolts",
+             "steering_shift_paddle_left", "steering_shift_paddle_right",
+             "steering_link_fl", "steering_link_fr", "steering_link_rl", "steering_link_rr",
+             "steering_tie_rod_end_fl", "steering_tie_rod_end_fr",
+             "steering_tie_rod_end_rl", "steering_tie_rod_end_rr",
+             "steering_tie_rod_adjuster_fl", "steering_tie_rod_adjuster_fr",
+             "steering_tie_rod_adjuster_rl", "steering_tie_rod_adjuster_rr"}) {
+        requireAnimatedRotation(id);
+    }
+    for (std::string_view id : {
+             "steering_rack", "steering_rack_housing", "steering_rack_mounts",
+             "steering_pinion_tower", "steering_column_tube", "steering_column_shroud",
+             "steering_column_bearing_support", "steering_firewall_grommet",
+             "steering_firewall_bracket"}) {
+        const auto it = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == id; });
+        require(it != parts.end(), label + ": missing fixed steering part " + std::string(id));
+        require(!it->animated, label + ": fixed steering part must be static: " + std::string(id));
+    }
+    {
+        const auto wheel = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == "steering_wheel"; });
+        const auto marker = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == "steering_wheel_top_marker"; });
+        const auto leftPaddle = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == "steering_shift_paddle_left"; });
+        const auto rightPaddle = std::find_if(parts.begin(), parts.end(),
+            [&](const VisualPartDescriptor& part) { return part.id == "steering_shift_paddle_right"; });
+        require(wheel != parts.end() && marker != parts.end() &&
+                leftPaddle != parts.end() && rightPaddle != parts.end(),
+                label + ": missing steering wheel neutral-orientation parts");
+        const float axisLength = std::sqrt(wheel->axis[0] * wheel->axis[0] +
+                                           wheel->axis[1] * wheel->axis[1] +
+                                           wheel->axis[2] * wheel->axis[2]);
+        require(std::abs(axisLength - 1.0f) < 1e-4f,
+                label + ": steering wheel rotation axis is not unit length");
+        require(marker->pivot[2] - wheel->pivot[2] > 0.12f &&
+                std::abs(marker->pivot[1] - wheel->pivot[1]) < 1e-3f,
+                label + ": steering wheel top marker is not at neutral 12 o'clock");
+        require(leftPaddle->pivot[1] > wheel->pivot[1] &&
+                rightPaddle->pivot[1] < wheel->pivot[1],
+                label + ": shift paddles are not on left/right sides at neutral");
+        for (const auto* part : {&(*marker), &(*leftPaddle), &(*rightPaddle)}) {
+            const float dotAxis = (part->axis[0] * wheel->axis[0] +
+                                   part->axis[1] * wheel->axis[1] +
+                                   part->axis[2] * wheel->axis[2]);
+            require(std::abs(dotAxis - 1.0f) < 1e-4f,
+                    label + ": steering sub-part axis differs from wheel axis: " + part->id);
+        }
+    }
     for (std::string_view c : corners) {
         const std::string corner(c);
         requireAnimatedRotation("wishbone_pivot_upper_" + corner);
@@ -682,6 +791,300 @@ using visual::dot;
 using visual::cross;
 using visual::length;
 using visual::unit;
+
+double rotationCos(const visual::M4& m) {
+    return std::clamp((static_cast<double>(m.m[0]) + m.m[5] + m.m[10] - 1.0) * 0.5,
+                      -1.0, 1.0);
+}
+
+visual::V3 rotationAntiVector(const visual::M4& m) {
+    return {m.m[6] - m.m[9], m.m[8] - m.m[2], m.m[1] - m.m[4]};
+}
+
+double signedRotationAngle(const visual::M4& m, visual::V3 axis) {
+    const double c = rotationCos(m);
+    const double s = 0.5 * static_cast<double>(dot(axis, rotationAntiVector(m)));
+    return std::atan2(s, c);
+}
+
+double unsignedRotationAngle(const visual::M4& m) {
+    const double c = rotationCos(m);
+    const double s = 0.5 * static_cast<double>(length(rotationAntiVector(m)));
+    return std::atan2(s, c);
+}
+
+bool isIdentityTransform(const visual::M4& m, double tolerance = 1e-6) {
+    const visual::M4 identity = visual::M4::identity();
+    for (int i = 0; i < 16; ++i)
+        if (std::abs(static_cast<double>(m.m[i]) - identity.m[i]) > tolerance)
+            return false;
+    return true;
+}
+
+bool isIdentityRotation(const visual::M4& m, double tolerance = 1e-5) {
+    const double offDiag = std::abs(m.m[1]) + std::abs(m.m[2]) + std::abs(m.m[4]) +
+                           std::abs(m.m[6]) + std::abs(m.m[8]) + std::abs(m.m[9]);
+    return std::abs(m.m[0] - 1.0f) < tolerance &&
+           std::abs(m.m[5] - 1.0f) < tolerance &&
+           std::abs(m.m[10] - 1.0f) < tolerance && offDiag < tolerance;
+}
+
+double maxMatrixDelta(const visual::M4& a, const visual::M4& b) {
+    double delta = 0.0;
+    for (int i = 0; i < 16; ++i)
+        delta = std::max(delta, std::abs(static_cast<double>(a.m[i]) - b.m[i]));
+    return delta;
+}
+
+VehicleState steeringTestState(const VehicleConfig& cfg, double steerAngle,
+                               double frontLeft, double frontRight) {
+    VehicleState state;
+    state.orientation = Quat::identity();
+    state.z = cfg.cgHeight;
+    for (double& height : state.wheelHeight) height = cfg.tire.radius - 0.018;
+    state.steerAngle = steerAngle;
+    state.wheelSteerAngle = {frontLeft, frontRight, 0.0, 0.0};
+    return state;
+}
+
+void checkSteeringKinematics(const VehicleConfig& cfg, const VisualEngineInfo& info,
+                             const std::string& label) {
+    const EngineState engine{};
+    Track::Surface surface;
+    surface.height = 0.0;
+    surface.normalX = 0.0;
+    surface.normalY = 0.0;
+    surface.normalZ = 1.0;
+    const std::array<double, 4> wheelAngles{0.1, 0.2, 0.3, 0.4};
+
+    struct Build {
+        visual::Builder opaque;
+        visual::Builder transparent;
+        VehicleVisualMetrics metrics;
+        VehicleState state;
+    };
+    const auto build = [&](VehicleState state, const std::string& tag) {
+        Build result;
+        result.state = state;
+        buildVehicleVisualDynamic(cfg, state, engine, surface, info, wheelAngles,
+                                  result.opaque, result.transparent, result.metrics);
+        checkBuilderVertices(result.opaque, label + " steering " + tag + " opaque");
+        checkBuilderVertices(result.transparent, label + " steering " + tag + " transparent");
+        require(!result.opaque.vertices.empty(),
+                label + ": steering dynamic mesh is empty for " + tag);
+        require(finiteM4(result.metrics.steeringWheelTransform) &&
+                finiteM4(result.metrics.steeringColumnTransform) &&
+                finiteM4(result.metrics.steeringIntermediateTransform) &&
+                finiteM4(result.metrics.steeringPinionTransform) &&
+                finiteM4(result.metrics.steeringRackTransform),
+                label + ": nonfinite steering transform for " + tag);
+        for (std::size_t i = 0; i < 2; ++i) {
+            require(finiteV3(result.metrics.steeringInnerTieRod[i]) &&
+                    finiteV3(result.metrics.steeringOuterTieRod[i]),
+                    label + ": nonfinite steering tie-rod point for " + tag);
+        }
+        require(std::isfinite(result.metrics.steeringWheelAngle) &&
+                std::isfinite(result.metrics.steeringRatio) &&
+                std::isfinite(result.metrics.rackTravel),
+                label + ": nonfinite steering scalar metric for " + tag);
+        return result;
+    };
+
+    const Build zero = build(steeringTestState(cfg, 0.0, 0.0, 0.0), "zero");
+    const Build plus = build(steeringTestState(cfg, 0.2, 0.205, 0.195), "plus");
+    const Build minus = build(steeringTestState(cfg, -0.2, -0.205, -0.195), "minus");
+    const Build plusRepeat = build(steeringTestState(cfg, 0.2, 0.205, 0.195), "plus-repeat");
+    requireIdenticalBuilder(plus.opaque, plusRepeat.opaque, label + " steering plus opaque");
+    requireIdenticalBuilder(plus.transparent, plusRepeat.transparent,
+                            label + " steering plus transparent");
+    require(maxMatrixDelta(plus.metrics.steeringWheelTransform,
+                           plusRepeat.metrics.steeringWheelTransform) == 0.0 &&
+            maxMatrixDelta(plus.metrics.steeringPinionTransform,
+                           plusRepeat.metrics.steeringPinionTransform) == 0.0 &&
+            maxMatrixDelta(plus.metrics.steeringRackTransform,
+                           plusRepeat.metrics.steeringRackTransform) == 0.0 &&
+            plus.metrics.steeringWheelAngle == plusRepeat.metrics.steeringWheelAngle &&
+            plus.metrics.rackTravel == plusRepeat.metrics.rackTravel,
+            label + ": steering transforms are not deterministic");
+    require(plus.opaque.vertices.size() == zero.opaque.vertices.size() &&
+            minus.opaque.vertices.size() == zero.opaque.vertices.size(),
+            label + ": steering angle changed dynamic vertex count");
+    require(std::memcmp(zero.opaque.vertices.data(), plus.opaque.vertices.data(),
+                        zero.opaque.vertices.size() * sizeof(visual::Vtx)) != 0,
+            label + ": nonzero steering angle did not change dynamic geometry");
+    require(std::memcmp(plus.opaque.vertices.data(), minus.opaque.vertices.data(),
+                        plus.opaque.vertices.size() * sizeof(visual::Vtx)) != 0,
+            label + ": opposite steering angles produced identical geometry");
+
+    // Neutral state: no rotation/translation, neutral top marker at 12 o'clock.
+    require(isIdentityTransform(zero.metrics.steeringWheelTransform) &&
+            isIdentityTransform(zero.metrics.steeringColumnTransform) &&
+            isIdentityTransform(zero.metrics.steeringIntermediateTransform) &&
+            isIdentityTransform(zero.metrics.steeringPinionTransform) &&
+            isIdentityTransform(zero.metrics.steeringRackTransform),
+            label + ": steering transforms are not identity at zero steer");
+    require(std::abs(zero.metrics.steeringWheelAngle) < 1e-9 &&
+            std::abs(zero.metrics.rackTravel) < 1e-9,
+            label + ": zero steer has nonzero wheel angle or rack travel");
+
+    // Steering ratio and rack gearing: +steer turns the wheel/rack one way, -steer the other.
+    require(plus.metrics.steeringRatio >= 14.0 && plus.metrics.steeringRatio <= 16.0,
+            label + ": visual steering ratio is outside realistic 14-16 range");
+    require(std::abs(plus.metrics.steeringWheelAngle -
+                     0.2 * plus.metrics.steeringRatio) < 1e-4 &&
+            std::abs(minus.metrics.steeringWheelAngle +
+                     0.2 * minus.metrics.steeringRatio) < 1e-4,
+            label + ": steering wheel rotation is not proportional to steer angle");
+    require(plus.metrics.steeringWheelAngle > 0.0 && minus.metrics.steeringWheelAngle < 0.0,
+            label + ": opposite steer signs do not reverse wheel rotation");
+    require(std::abs(plus.metrics.rackTravel - 0.2 * 0.105) < 1e-4 &&
+            std::abs(minus.metrics.rackTravel + 0.2 * 0.105) < 1e-4,
+            label + ": rack translation is not proportional to steer angle");
+    require(plus.metrics.rackTravel > 0.0 && minus.metrics.rackTravel < 0.0,
+            label + ": opposite steer signs do not reverse rack translation");
+
+    // Rigid transform rotation/translation checks.
+    const visual::V3 wheelAxis = plus.metrics.steeringWheelAxis;
+    require(std::abs(length(wheelAxis) - 1.0f) < 1e-4f,
+            label + ": steering wheel axis is not unit length");
+    const double plusWheelRot = signedRotationAngle(plus.metrics.steeringWheelTransform, wheelAxis);
+    const double minusWheelRot = signedRotationAngle(minus.metrics.steeringWheelTransform,
+                                                     minus.metrics.steeringWheelAxis);
+    require(std::abs(plusWheelRot - plus.metrics.steeringWheelAngle) < 1e-4 &&
+            std::abs(minusWheelRot - minus.metrics.steeringWheelAngle) < 1e-4,
+            label + ": steering wheel transform rotation does not match wheel angle");
+    require(maxMatrixDelta(plus.metrics.steeringWheelTransform,
+                           zero.metrics.steeringWheelTransform) > 1e-3 &&
+            maxMatrixDelta(plus.metrics.steeringColumnTransform,
+                           zero.metrics.steeringColumnTransform) > 1e-3 &&
+            maxMatrixDelta(plus.metrics.steeringWheelTransform,
+                           minus.metrics.steeringWheelTransform) > 1e-3 &&
+            maxMatrixDelta(plus.metrics.steeringColumnTransform,
+                           minus.metrics.steeringColumnTransform) > 1e-3,
+            label + ": steering wheel/column transforms did not change with steer");
+    for (int entry : {0, 1, 2, 4, 5, 6, 8, 9, 10}) {
+        require(std::abs(plus.metrics.steeringWheelTransform.m[entry] -
+                         plus.metrics.steeringColumnTransform.m[entry]) < 1e-5,
+                label + ": upper column shaft rotation differs from steering wheel rotation");
+    }
+    const visual::V3 pinionAxis{0.0f, 0.0f, 1.0f};
+    require(std::abs(signedRotationAngle(plus.metrics.steeringPinionTransform, pinionAxis) -
+                     plus.metrics.steeringWheelAngle) < 1e-4 &&
+            std::abs(signedRotationAngle(minus.metrics.steeringPinionTransform, pinionAxis) -
+                     minus.metrics.steeringWheelAngle) < 1e-4,
+            label + ": pinion rotation does not match proportional steering wheel rotation");
+    require(maxMatrixDelta(plus.metrics.steeringPinionTransform, zero.metrics.steeringPinionTransform) > 1e-3 &&
+            maxMatrixDelta(plus.metrics.steeringPinionTransform, minus.metrics.steeringPinionTransform) > 1e-3,
+            label + ": pinion transform did not change with steer");
+    require(std::abs(unsignedRotationAngle(plus.metrics.steeringIntermediateTransform) -
+                     std::abs(plus.metrics.steeringWheelAngle)) < 1e-4 &&
+            std::abs(unsignedRotationAngle(minus.metrics.steeringIntermediateTransform) -
+                     std::abs(minus.metrics.steeringWheelAngle)) < 1e-4,
+            label + ": intermediate shaft rotation is not proportional to wheel angle");
+    require(dot(rotationAntiVector(plus.metrics.steeringWheelTransform),
+                rotationAntiVector(minus.metrics.steeringWheelTransform)) < 0.0,
+            label + ": opposite steering signs do not reverse wheel transform rotation");
+    require(isIdentityRotation(plus.metrics.steeringRackTransform) &&
+            isIdentityRotation(minus.metrics.steeringRackTransform),
+            label + ": rack transform contains unexpected rotation");
+    require(std::abs(plus.metrics.steeringRackTransform.m[12]) < 1e-6f &&
+            std::abs(plus.metrics.steeringRackTransform.m[14]) < 1e-6f &&
+            std::abs(plus.metrics.steeringRackTransform.m[13] - plus.metrics.rackTravel) < 1e-5f &&
+            std::abs(minus.metrics.steeringRackTransform.m[13] - minus.metrics.rackTravel) < 1e-5f,
+            label + ": rack transform translation does not match rack travel");
+
+    // Inner tie-rod endpoints follow the rack translation; outer endpoints stay
+    // attached to the steering uprights for every steering state.
+    for (std::size_t i = 0; i < 2; ++i) {
+        const double neutralY = zero.metrics.steeringInnerTieRod[i].y;
+        require(std::abs(plus.metrics.steeringInnerTieRod[i].x -
+                         zero.metrics.steeringInnerTieRod[i].x) < 1e-5f &&
+                std::abs(plus.metrics.steeringInnerTieRod[i].z -
+                         zero.metrics.steeringInnerTieRod[i].z) < 1e-5f &&
+                std::abs(minus.metrics.steeringInnerTieRod[i].x -
+                         zero.metrics.steeringInnerTieRod[i].x) < 1e-5f &&
+                std::abs(minus.metrics.steeringInnerTieRod[i].z -
+                         zero.metrics.steeringInnerTieRod[i].z) < 1e-5f,
+                label + ": inner tie-rod endpoint left the rack axis");
+        require(std::abs((plus.metrics.steeringInnerTieRod[i].y - neutralY) -
+                         plus.metrics.rackTravel) < 1e-5f &&
+                std::abs((minus.metrics.steeringInnerTieRod[i].y - neutralY) -
+                         minus.metrics.rackTravel) < 1e-5f,
+                label + ": inner tie-rod endpoint does not follow rack travel");
+    }
+    const auto checkOuterTies = [&](const Build& b, const char* tag) {
+        const visual::V3 carPos{static_cast<float>(b.state.x),
+                                static_cast<float>(b.state.y),
+                                static_cast<float>(b.state.z)};
+        for (std::size_t i = 0; i < 2; ++i) {
+            const float sign = i == 0 ? 1.0f : -1.0f;
+            const visual::V3 localTie{0.075f, -sign * 0.100f, -0.025f};
+            const visual::V3 expected =
+                transformPoint(b.metrics.uprightTransforms[i], localTie) - carPos;
+            const double error = static_cast<double>(length(b.metrics.steeringOuterTieRod[i] - expected));
+            require(error < 1e-4, label + ": outer tie-rod " + tag +
+                    " endpoint detached from upright (error " + std::to_string(error) + ")");
+        }
+    };
+    checkOuterTies(zero, "zero");
+    checkOuterTies(plus, "plus");
+    checkOuterTies(minus, "minus");
+    require(length(plus.metrics.steeringOuterTieRod[0] - zero.metrics.steeringOuterTieRod[0]) > 1e-3f &&
+            length(minus.metrics.steeringOuterTieRod[0] - zero.metrics.steeringOuterTieRod[0]) > 1e-3f &&
+            length(plus.metrics.steeringOuterTieRod[0] - minus.metrics.steeringOuterTieRod[0]) > 1e-3f,
+            label + ": outer tie-rod endpoint did not move with steer/upright");
+
+    // Nonzero per-wheel steer angle with zero bicycle input (bump-steer/toe
+    // case) keeps the rack/wheel centered while outer joints follow the uprights.
+    const Build toeOnly = build(steeringTestState(cfg, 0.0, 0.03, -0.03), "toe-only");
+    require(isIdentityTransform(toeOnly.metrics.steeringWheelTransform) &&
+            isIdentityTransform(toeOnly.metrics.steeringPinionTransform) &&
+            isIdentityTransform(toeOnly.metrics.steeringRackTransform) &&
+            std::abs(toeOnly.metrics.rackTravel) < 1e-9,
+            label + ": per-wheel toe angle moved the rack/wheel with zero steer");
+    checkOuterTies(toeOnly, "toe-only");
+    require(length(toeOnly.metrics.steeringOuterTieRod[0] -
+                   zero.metrics.steeringOuterTieRod[0]) > 1e-4f &&
+            length(toeOnly.metrics.steeringOuterTieRod[1] -
+                   zero.metrics.steeringOuterTieRod[1]) > 1e-4f,
+            label + ": nonzero wheelSteerAngle did not move outer tie-rod endpoints");
+
+    // Proportional continuity and safe clamping at/above full lock.
+    const Build nearLockA = build(steeringTestState(cfg, 0.540, 0.540, 0.540), "lock-a");
+    const Build nearLockB = build(steeringTestState(cfg, 0.550, 0.550, 0.550), "lock-b");
+    require(std::abs((nearLockB.metrics.steeringWheelAngle - nearLockA.metrics.steeringWheelAngle) -
+                     0.010 * nearLockA.metrics.steeringRatio) < 1e-4 &&
+            std::abs((nearLockB.metrics.rackTravel - nearLockA.metrics.rackTravel) - 0.010 * 0.105) < 1e-4,
+            label + ": steering kinematics are discontinuous near full lock");
+    const Build clamped = build(steeringTestState(cfg, 3.0, 3.0, 3.0), "clamped");
+    require(std::abs(clamped.metrics.steeringWheelAngle) <=
+                static_cast<double>(cfg.maxSteerAngle) * 1.05 * clamped.metrics.steeringRatio + 1e-3 &&
+            std::abs(clamped.metrics.rackTravel) <=
+                static_cast<double>(cfg.maxSteerAngle) * 1.05 * 0.105 + 1e-3,
+            label + ": out-of-range steer angle was not clamped safely");
+
+    const double outerError = [&]() {
+        const visual::V3 carPos{static_cast<float>(plus.state.x),
+                                static_cast<float>(plus.state.y),
+                                static_cast<float>(plus.state.z)};
+        double maxError = 0.0;
+        for (std::size_t i = 0; i < 2; ++i) {
+            const float sign = i == 0 ? 1.0f : -1.0f;
+            const visual::V3 expected = transformPoint(
+                plus.metrics.uprightTransforms[i], {0.075f, -sign * 0.100f, -0.025f}) - carPos;
+            maxError = std::max(maxError, static_cast<double>(
+                length(plus.metrics.steeringOuterTieRod[i] - expected)));
+        }
+        return maxError;
+    }();
+    std::cout << "[PASS] steering " << std::setw(17) << std::left << label << std::right
+              << " ratio=" << plus.metrics.steeringRatio
+              << " wheel_angle_deg=" << plus.metrics.steeringWheelAngle * 180.0 / 3.141592653589793
+              << " rack_travel_mm=" << plus.metrics.rackTravel * 1000.0
+              << " inner_follow_mm=" <<
+                     ((plus.metrics.steeringInnerTieRod[0].y - zero.metrics.steeringInnerTieRod[0].y) * 1000.0)
+              << " outer_error_m=" << outerError << '\n';
+}
 
 struct BoxClosest {
     float distance{};
@@ -1146,6 +1549,8 @@ int main(int argc, char** argv) {
                 std::array<std::size_t, 3> dynamicCounts{};
                 const VehicleVisualMetrics dynamic = checkDynamicBuild(
                     layoutPreset.vehicle, info, label, &dynamicCounts);
+                if (layout == DriveLayout::allWheelDrive)
+                    checkSteeringKinematics(layoutPreset.vehicle, info, label);
                 layoutPartCounts[layoutIndex] = parts.size();
                 layoutStaticCounts[layoutIndex] = staticCounts[0];
                 layoutDynamicCounts[layoutIndex] = dynamicCounts[0];

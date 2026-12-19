@@ -2,6 +2,89 @@
 
 Run `ctest --test-dir build/cuda -V` for the CPU analytical suite, vehicle physics, vehicle visual model, engine operations, CUDA parity and CUDA engine conservation. A CPU-only build runs the first four cases. The benchmark and trace exporters retain the raw records used by the comparison scripts.
 
+## Animated steering wheel, column and rack mechanism (Phase 7B, 2026-12-19)
+
+Phase 7B is a visual-only steering mechanism implementation: only
+`include/kinetra/vehicle_visual_model.hpp`,
+`include/kinetra/vehicle_visual_library.hpp`,
+`src/vehicle_visual_model.cpp`, `src/vehicle_visual_library.cpp`,
+`tests/visual_model.cpp`, `scripts/validate_vehicle_views.py` and
+documentation changed; physics, tire, track, engine/ECU, audio, configs and
+`out/` binaries are untouched.
+
+- **Kinematic contract:** `SteeringLayout`/`SteeringKinematics` drive the
+  steering wheel, upper/intermediate shafts, cabin/rack universal joints,
+  pinion, sliding rack bar, accordion boots and front tie rods from
+  `VehicleState::steerAngle` clamped safely to +/-1.05*`maxSteerAngle`, while
+  per-wheel `wheelSteerAngle[frontLeft/frontRight]` pose the uprights and
+  outer tie-rod joints. Fixed visual ratio `15.0` gives 3.0 rad (171.9 deg)
+  at +0.2 rad, 1.31 turns per lock at 0.55 rad; rack travel is
+  `steerAngle * 0.105 m/rad` (+21.0 mm at +0.2 rad, +57.75 mm at lock);
+  positive left steer rotates the wheel anticlockwise as seen by the driver
+  and translates the rack toward +Y. `VehicleVisualMetrics` exposes
+  wheel/column/intermediate/pinion/rack transforms, wheel angle/ratio, rack
+  travel, wheel axis and actual inner/outer tie-rod endpoints.
+- **Descriptor/test contract:** all existing public steering IDs remain valid;
+  `steering_rack` is now the fixed assembly root, `steering_rack_bar` the
+  animated sliding bar, `steering_link_fl/fr` the front rack-to-upright links
+  and `steering_link_rl/rr` fixed chassis-pickup rear toe links. 24 new
+  `steering_*` IDs (45 total, constant across all 15 preset/layout
+  combinations) cover wheel rim/grips/top marker/spokes/hub/center cap/bolts/
+  paddles, intermediate shaft, shroud/bearing support, firewall grommet/
+  bracket, pinion tower/pinion, rack mounts/bar/end rods/inner joints/boot
+  clamps and fixed/static hardware; all have resolved parents, palette
+  materials, finite pivots/axes, unit axes on animated parts and static flags
+  on chassis-fixed parts. `tests/visual_model.cpp` adds deterministic
+  kinematic builds at zero, +/-0.2 rad, toe-only (steerAngle=0 with nonzero
+  wheelSteerAngle), near-lock and clamped extreme states and verifies neutral
+  identity transforms/12 o'clock marker/left-right paddles, ratio and rack
+  proportionality, signed wheel/column/pinion/intermediate rotations,
+  opposite-sign reversals, inner tie-rod rack following (21.0 mm at +0.2 rad),
+  outer joint attachment to uprights (max error `1.49e-8 m`), continuity,
+  safe clamping and existing frame/header/wheel/LOD checks.
+- **CPU CTest:** `./scripts/build.ps1 -Test -ToolchainRoot
+  '../Fluid Sim 3D/.tools' -BuildDirectory build/release` -> **4/4 passed**
+  (`validation` 203.60 s, `vehicle_physics` 1.41 s,
+  `visual_model` 7.72 s, `engine_operations` 6.97 s; total
+  219.72 s).
+- **Zero-load parity:** V8 `start` 2.4 s trace `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (byte-identical to `captures/phase6-zero-load.csv`).
+- **Metrics:** AWD parts V8/V8-single/boxer6/inline4/inline6
+  `539/536/509/458/509`, materials `14`; full static vertices
+  `540384/533304/483240/391152/471744`; V8 AWD/RWD/FWD parts `539/511/518`
+  and static `540384/518760/531120`; V8 static LOD `540384/280272/185394`;
+  dynamic V8 AWD LOD `161772/92232/69288`; wheel `30468/17934/11904`, tire
+  `23184`, caliper `4488/2640/2004`; exact header gaps/bends unchanged
+  (`9.00/53.35`, `9.00/53.35`, `4.35/55.21`, `11.53/46.34`, `11.43/46.08 mm`;
+  primaries/collectors `8/2, 8/2, 6/2, 4/1, 6/2`).
+- **Captures:** five-preset 3 s engine captures `captures/phase7b-steering/`
+  pass `python scripts/validate_vehicle_geometry.py captures/phase7b-steering`
+  (`validate_exit=0`): V8 `58.63 FPS`/physics `0.99642x`, V8-single
+  `57.44`/`0.98922x`, boxer6 `59.85`/`0.99964x`, inline4 `60.36`/`1.00000x`,
+  inline6 `59.79`/`1.00000x`; all zero audio starvation, empty errors, full
+  LOD, exact parts/static/header metrics (`9.00/53.35`, `9.00/53.35`,
+  `4.35/55.21`, `11.53/46.34`, `11.43/46.08 mm`; `8/2, 8/2, 6/2, 4/1, 6/2`)
+  and max wheel-center error `2.34e-6 m`. V8 4 s front/orbit/chase/engine
+  captures `captures/phase7b-steering-views/` log `58.39/60.25/57.27/59.25
+  FPS`, physics `0.98989/0.98267/0.97763/0.99608x`, zero starvation/drains,
+  empty errors, full LOD, parts `539`/static `540384`, wheel-center error
+  `1.39-1.50e-6 m`, steer error `<=2.7e-9 deg`, camber error `<=2.7e-8 deg`;
+  inspected crops show the neutral 3-spoke wheel with 12 o'clock marker,
+  column shaft/shroud to the dash grommet/rack and unobstructed engine camera.
+  V8 10 s steering-maneuver orbit/engine captures
+  `captures/phase7b-steering-maneuver/` log `58.18/58.69 FPS`, physics
+  `1.00000x`, zero starvation, empty errors, `steer_angle_deg`
+  `4.0727/3.8290`, front wheel angles `4.26/4.04` and `4.01/3.81 deg`,
+  wheel-center errors `3.16-3.23e-6 m`, steer errors `3.2-3.6e-7 deg`,
+  camber errors `6.1-7.6e-8 deg`; inspected crops show the bronze 12 o'clock
+  marker rotated anticlockwise (about 61 deg at 4.07 deg road steer) with
+  coherent column/dash pass-through and wheel/paddle neutral orientation.
+- **Limits:** deterministic reduced-order steering visualization, no factory
+  CAD/global collision solver; ratio/rack travel/U-joint phasing are visual
+  reduced-order kinematics rather than a new steering physics model; captures
+  are single-run sequential evidence on this RTX 3060 Ti host and ignored.
+
 ## Structural frame/chassis node-graph rebuild (Phase 7A, 2026-12-19)
 
 Phase 7A is a visual-only structural frame/chassis rebuild: only

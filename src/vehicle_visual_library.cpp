@@ -187,6 +187,41 @@ void addRing(Builder& b, V3 center, V3 axis, float innerRadius, float outerRadiu
     addRevolvedProfile(b, center, axis, profile, sides, color);
 }
 
+void addTorus(Builder& b, V3 center, V3 axis, float majorRadius, float minorRadius,
+              int majorSides, int minorSides, Color color) {
+    if (majorRadius <= 0.0f || minorRadius <= 0.0f || majorSides < 3 || minorSides < 3) return;
+    const V3 w = unit(axis);
+    if (length(w) < 0.5f) return;
+    V3 v;
+    const V3 u = orthonormalAxisBasisU(w, v);
+    const auto point = [&](int i, int j) {
+        const float theta = 6.28318530718f * static_cast<float>(i) /
+                            static_cast<float>(majorSides);
+        const float phi = 6.28318530718f * static_cast<float>(j) /
+                          static_cast<float>(minorSides);
+        const V3 radial = u * std::cos(theta) + v * std::sin(theta);
+        const V3 normal = radial * std::cos(phi) + w * std::sin(phi);
+        return std::pair<V3, V3>{
+            center + radial * (majorRadius + minorRadius * std::cos(phi)) +
+                w * (minorRadius * std::sin(phi)),
+            normal};
+    };
+    for (int i = 0; i < majorSides; ++i) {
+        for (int j = 0; j < minorSides; ++j) {
+            const auto a = point(i, j);
+            const auto c = point((i + 1) % majorSides, j);
+            const auto d = point((i + 1) % majorSides, (j + 1) % minorSides);
+            const auto e = point(i, (j + 1) % minorSides);
+            b.vertex(a.first, a.second, color);
+            b.vertex(c.first, c.second, color);
+            b.vertex(d.first, d.second, color);
+            b.vertex(a.first, a.second, color);
+            b.vertex(d.first, d.second, color);
+            b.vertex(e.first, e.second, color);
+        }
+    }
+}
+
 void addBoltRow(Builder& b, V3 start, V3 end, V3 axis, int count,
                 float headRadius, float headHeight, Color headColor,
                 Color washerColor, const VehicleVisualLodSettings& lod,

@@ -86,6 +86,12 @@ void addBoltRow(Builder& b, V3 start, V3 end, V3 axis, int count,
 void addRing(Builder& b, V3 center, V3 axis, float innerRadius, float outerRadius,
              float thickness, int sides, Color color);
 
+// Smooth torus (steering-wheel rim / rounded hand grip) centred at `center`
+// with its hole axis along `axis`. Major/minor segment counts are explicit so
+// callers can scale them with LOD.
+void addTorus(Builder& b, V3 center, V3 axis, float majorRadius, float minorRadius,
+              int majorSides, int minorSides, Color color);
+
 // Revolve a (radius, axialDistance) profile strip around an arbitrary axis.
 void addRevolvedProfile(Builder& b, V3 origin, V3 axis,
                         const std::vector<std::pair<float, float>>& profile,

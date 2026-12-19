@@ -38,16 +38,104 @@ V3 brakeBodyAnchor(const VehicleConfig& cfg, int cornerIndex) {
 V3 caliperHoseLocal(float radius) {
     return {-radius * 0.14f, 0.0f, radius * 0.45f + 0.071f};
 }
-struct SteeringColumnLayout {
-    V3 rackPinion{}, lowerJoint{}, supportJoint{}, wheelHub{};
+// Phase 7B steering mechanism constants and layout. The visual steering ratio
+// is a fixed mechanical ratio (~2.6 turns lock-to-lock for maxSteerAngle 0.55
+// rad, or ~1.3 turns per lock) and the rack travel is derived from the
+// effective steering-arm length at the front upright tie point. The
+// simulation's bicycle-equivalent front steer angle (VehicleState::steerAngle)
+// drives the wheel/column/pinion rotation and rack translation; per-wheel
+// Ackermann/toe angles pose the outer tie-rod ball joints through the uprights.
+constexpr float kSteeringRatio = 15.0f;
+constexpr float kRackTravelPerSteerRad = 0.105f;
+constexpr float kRackInnerNeutralY = 0.36f;
+constexpr float kSteeringWheelRadius = 0.175f;
+constexpr float kWheelRimTubeRadius = 0.016f;
+
+struct SteeringLayout {
+    float rackX{}, rackZ{}, rackPinionY{}, rackInnerY{};
+    V3 pinionCenter{}, lowerJoint{}, cabinJoint{}, wheelHub{};
+    V3 pinionAxis{}, intermediateAxis{}, upperAxis{}, wheelRight{}, wheelUp{};
+    V3 dashCrossPoint{}, grommetCenter{}, supportBearing{};
+    float dashCrossX{}, dashCrossTopZ{};
 };
-SteeringColumnLayout steeringColumnLayout(float f, float toe, float firewall) {
-    SteeringColumnLayout s;
-    s.rackPinion = {f + 0.12f, 0.20f, -0.16f};
-    s.lowerJoint = {f + 0.12f, 0.20f, -0.115f};
-    s.supportJoint = {toe - 0.02f, 0.30f, 0.02f};
-    s.wheelHub = {firewall + (toe - firewall) * 0.55f, 0.30f, 0.12f};
+
+M4 rotateAroundAxis(V3 pivot, V3 axisIn, float angle) {
+    const V3 a = unit(axisIn);
+    const float c = std::cos(angle), s = std::sin(angle), t = 1.0f - c;
+    const float x = a.x, y = a.y, z = a.z;
+    M4 r = M4::identity();
+    // Column-major rotation matrix from Rodrigues' formula.
+    r.m[0] = t * x * x + c;
+    r.m[1] = t * x * y + s * z;
+    r.m[2] = t * x * z - s * y;
+    r.m[4] = t * x * y - s * z;
+    r.m[5] = t * y * y + c;
+    r.m[6] = t * y * z + s * x;
+    r.m[8] = t * x * z + s * y;
+    r.m[9] = t * y * z - s * x;
+    r.m[10] = t * z * z + c;
+    r.m[12] = pivot.x - (r.m[0] * pivot.x + r.m[4] * pivot.y + r.m[8] * pivot.z);
+    r.m[13] = pivot.y - (r.m[1] * pivot.x + r.m[5] * pivot.y + r.m[9] * pivot.z);
+    r.m[14] = pivot.z - (r.m[2] * pivot.x + r.m[6] * pivot.y + r.m[10] * pivot.z);
+    return r;
+}
+
+SteeringLayout makeSteeringLayout(const VehicleConfig& cfg, const VisualEngineInfo& info) {
+    SteeringLayout s;
+    const float f = static_cast<float>(cfg.cgToFront);
+    const float r = -static_cast<float>(cfg.cgToRear);
+    const float toe = f - 0.60f;
+    const V3 engineOrigin = engineMount(cfg, info);
+    float forwardStation = 0.0f;
+    for (int i = 0; i < info.count && i < 16; ++i)
+        forwardStation = std::max(forwardStation, static_cast<float>(info.station[i]));
+    const float firewall = std::max(r + 0.93f, engineOrigin.x + forwardStation + 0.37f);
+    s.rackX = f + 0.12f;
+    s.rackZ = -0.16f;
+    s.rackPinionY = 0.20f;
+    s.rackInnerY = kRackInnerNeutralY;
+    s.dashCrossTopZ = 0.02f + 0.5f * 0.045f;
+    const float roofFrontX = toe - 0.28f;
+    const float dashT = (0.02f + 0.26f) / (0.31f + 0.26f);
+    s.dashCrossX = toe + (roofFrontX - toe) * dashT;
+    s.dashCrossPoint = {s.dashCrossX, 0.34f, s.dashCrossTopZ};
+    s.wheelHub = {firewall + (toe - firewall) * 0.55f, 0.34f, 0.145f};
+    s.pinionCenter = {s.rackX, s.rackPinionY, s.rackZ + 0.045f};
+    s.lowerJoint = {s.rackX, s.rackPinionY, s.rackZ + 0.085f};
+    s.cabinJoint = {toe - 0.19f, 0.34f, 0.105f};
+    s.pinionAxis = unit(s.lowerJoint - s.pinionCenter);
+    s.intermediateAxis = unit(s.cabinJoint - s.lowerJoint);
+    s.upperAxis = unit(s.wheelHub - s.cabinJoint);
+    const float dashTAlong = (s.dashCrossX - s.lowerJoint.x) /
+                            (s.cabinJoint.x - s.lowerJoint.x);
+    s.grommetCenter = s.lowerJoint + (s.cabinJoint - s.lowerJoint) * dashTAlong;
+    s.supportBearing = s.cabinJoint + s.upperAxis * 0.038f;
+    const V3 upRef = std::abs(s.upperAxis.z) > 0.92f ? V3{1, 0, 0} : V3{0, 0, 1};
+    s.wheelRight = unit(cross(upRef, s.upperAxis));
+    s.wheelUp = cross(s.upperAxis, s.wheelRight);
     return s;
+}
+
+struct SteeringKinematics {
+    float steerAngle{};
+    float wheelAngle{};
+    float rackTravelY{};
+    std::array<V3, 2> innerJoint{};
+};
+
+SteeringKinematics steeringKinematics(const VehicleConfig& cfg, const SteeringLayout& layout,
+                                      const VehicleState& vehicle) {
+    SteeringKinematics k;
+    const float maxSteer = static_cast<float>(std::clamp(cfg.maxSteerAngle, 0.05, 1.25));
+    const float steerRaw = static_cast<float>(std::isfinite(vehicle.steerAngle) ? vehicle.steerAngle : 0.0);
+    // Keep a small margin over the configured limit for bump/transient states,
+    // while clamping so a corrupted state can never produce runaway geometry.
+    k.steerAngle = std::clamp(steerRaw, -maxSteer * 1.05f, maxSteer * 1.05f);
+    k.wheelAngle = k.steerAngle * kSteeringRatio;
+    k.rackTravelY = k.steerAngle * kRackTravelPerSteerRad;
+    k.innerJoint[0] = {layout.rackX, layout.rackInnerY + k.rackTravelY, layout.rackZ};
+    k.innerJoint[1] = {layout.rackX, -layout.rackInnerY + k.rackTravelY, layout.rackZ};
+    return k;
 }
 
 // Shared engine-bay anchors used by the static mesh, dynamic mesh and part
@@ -972,7 +1060,21 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
     for (int i = 0; i < info.count && i < 16; ++i)
         forwardStation = std::max(forwardStation, static_cast<float>(info.station[i]));
     const float firewall = std::max(r + 0.93f, engineOrigin.x + forwardStation + 0.37f);
-    const SteeringColumnLayout steering = steeringColumnLayout(f, toe, firewall);
+    const SteeringLayout steering = makeSteeringLayout(cfg, info);
+    const V3 steeringInnerNeutralFL{steering.rackX, steering.rackInnerY, steering.rackZ};
+    const V3 steeringInnerNeutralFR{steering.rackX, -steering.rackInnerY, steering.rackZ};
+    const V3 steeringWheelAxis = steering.upperAxis;
+    const V3 steeringTopMarker = steering.wheelHub + steering.wheelUp * kSteeringWheelRadius;
+    const V3 steeringPaddleBase = steering.wheelHub - steering.upperAxis * 0.030f -
+                                  steering.wheelUp * 0.008f;
+    const V3 steeringPaddleLeft = steeringPaddleBase - steering.wheelRight * 0.105f;
+    const V3 steeringPaddleRight = steeringPaddleBase + steering.wheelRight * 0.105f;
+    const V3 steeringBootLeft{steering.rackX, 0.287f, steering.rackZ};
+    const V3 steeringBootRight{steering.rackX, -0.287f, steering.rackZ};
+    const V3 steeringColumnTubeMid =
+        steering.cabinJoint + steering.upperAxis * 0.085f;
+    const V3 steeringColumnShroudMid =
+        steering.cabinJoint + steering.upperAxis * 0.060f;
 
     add("frame_main", "", "aluminium", {0.0f, 0.0f, 0.0f});
     add("frame_front_cradle", "frame_main", "aluminium", {f, 0.0f, -0.235f});
@@ -1080,26 +1182,101 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
         {f + 0.77f + 0.10f, 0.30f, -0.235f});
     add("frame_tow_point_rear", "frame_rear_cradle", "steel",
         {r - 0.90f - 0.10f, -0.30f, -0.325f});
-    add("steering_rack", "frame_front_cradle", "steel", {f + 0.12f, 0.0f, -0.16f}, true,
+    // Phase 7B steering mechanism descriptors. The rack assembly root,
+    // housing/tower/mounts, bulkhead pass-through grommet/bracket and cabin
+    // column tube/shroud are chassis-fixed; the rack bar, pinion, shafts,
+    // universal joints, wheel assembly/paddles, boots and tie rods animate.
+    add("steering_rack", "frame_front_cradle", "steel",
+        {steering.rackX, 0.0f, steering.rackZ});
+    add("steering_rack_housing", "steering_rack", "cast_aluminium",
+        {steering.rackX, 0.0f, steering.rackZ});
+    add("steering_rack_mounts", "frame_front_rack_cross", "cast_aluminium",
+        {steering.rackX, 0.0f, -0.207f});
+    add("steering_pinion_tower", "steering_rack_housing", "cast_aluminium",
+        {steering.pinionCenter.x, steering.pinionCenter.y, steering.rackZ + 0.012f});
+    add("steering_rack_bar", "steering_rack", "steel",
+        {steering.rackX, 0.0f, steering.rackZ}, true, {0.0f, 1.0f, 0.0f});
+    add("steering_rack_end_rod_fl", "steering_rack", "steel",
+        {steering.rackX, 0.30f, steering.rackZ}, true, {0.0f, 1.0f, 0.0f});
+    add("steering_rack_end_rod_fr", "steering_rack", "steel",
+        {steering.rackX, -0.30f, steering.rackZ}, true, {0.0f, 1.0f, 0.0f});
+    add("steering_rack_inner_joint_fl", "steering_rack", "bronze",
+        {steeringInnerNeutralFL.x, steeringInnerNeutralFL.y, steeringInnerNeutralFL.z}, true,
         {0.0f, 1.0f, 0.0f});
-    add("steering_rack_housing", "steering_rack", "cast_aluminium", {f + 0.12f, 0.0f, -0.16f});
-    add("steering_rack_boot_fl", "steering_rack", "rubber", {f + 0.12f, 0.34f, -0.16f});
-    add("steering_rack_boot_fr", "steering_rack", "rubber", {f + 0.12f, -0.34f, -0.16f});
-    add("steering_universal_joint_rack", "steering_rack", "steel",
+    add("steering_rack_inner_joint_fr", "steering_rack", "bronze",
+        {steeringInnerNeutralFR.x, steeringInnerNeutralFR.y, steeringInnerNeutralFR.z}, true,
+        {0.0f, 1.0f, 0.0f});
+    add("steering_rack_boot_fl", "steering_rack", "rubber",
+        {steeringBootLeft.x, steeringBootLeft.y, steeringBootLeft.z}, true, {0.0f, 1.0f, 0.0f});
+    add("steering_rack_boot_fr", "steering_rack", "rubber",
+        {steeringBootRight.x, steeringBootRight.y, steeringBootRight.z}, true, {0.0f, 1.0f, 0.0f});
+    add("steering_rack_boot_clamp_fl", "steering_rack_boot_fl", "steel",
+        {steeringBootLeft.x, steeringBootLeft.y, steeringBootLeft.z}, true, {0.0f, 1.0f, 0.0f});
+    add("steering_rack_boot_clamp_fr", "steering_rack_boot_fr", "steel",
+        {steeringBootRight.x, steeringBootRight.y, steeringBootRight.z}, true, {0.0f, 1.0f, 0.0f});
+    add("steering_pinion", "steering_rack_housing", "steel",
+        {steering.pinionCenter.x, steering.pinionCenter.y, steering.pinionCenter.z}, true,
+        {steering.pinionAxis.x, steering.pinionAxis.y, steering.pinionAxis.z});
+    add("steering_universal_joint_rack", "steering_pinion", "steel",
         {steering.lowerJoint.x, steering.lowerJoint.y, steering.lowerJoint.z}, true,
-        {0.0f, 1.0f, 0.0f});
-    add("steering_column_shaft", "steering_universal_joint_rack", "steel",
-        {(steering.lowerJoint.x + steering.supportJoint.x) * 0.5f, 0.25f, -0.05f}, true,
-        {0.0f, 1.0f, 0.0f});
-    add("steering_universal_joint_cabin", "steering_column_shaft", "steel",
-        {steering.supportJoint.x, steering.supportJoint.y, steering.supportJoint.z}, true,
-        {0.0f, 1.0f, 0.0f});
-    add("steering_column_tube", "steering_column_shaft", "cast_aluminium",
-        {(steering.supportJoint.x + steering.wheelHub.x) * 0.5f, 0.31f, 0.07f}, true,
-        {0.0f, 1.0f, 0.0f});
+        {steering.pinionAxis.x, steering.pinionAxis.y, steering.pinionAxis.z});
+    add("steering_intermediate_shaft", "steering_universal_joint_rack", "steel",
+        {(steering.lowerJoint.x + steering.cabinJoint.x) * 0.5f,
+         (steering.lowerJoint.y + steering.cabinJoint.y) * 0.5f,
+         (steering.lowerJoint.z + steering.cabinJoint.z) * 0.5f}, true,
+        {steering.intermediateAxis.x, steering.intermediateAxis.y, steering.intermediateAxis.z});
+    add("steering_universal_joint_cabin", "steering_intermediate_shaft", "steel",
+        {steering.cabinJoint.x, steering.cabinJoint.y, steering.cabinJoint.z}, true,
+        {steering.upperAxis.x, steering.upperAxis.y, steering.upperAxis.z});
+    add("steering_column_shaft", "steering_universal_joint_cabin", "steel",
+        {(steering.cabinJoint.x + steering.wheelHub.x) * 0.5f,
+         (steering.cabinJoint.y + steering.wheelHub.y) * 0.5f,
+         (steering.cabinJoint.z + steering.wheelHub.z) * 0.5f}, true,
+        {steering.upperAxis.x, steering.upperAxis.y, steering.upperAxis.z});
+    add("steering_column_tube", "frame_dash_crossmember", "cast_aluminium",
+        {steeringColumnTubeMid.x, steeringColumnTubeMid.y, steeringColumnTubeMid.z});
+    add("steering_column_shroud", "steering_column_tube", "carbon_fibre",
+        {steeringColumnShroudMid.x, steeringColumnShroudMid.y, steeringColumnShroudMid.z});
+    add("steering_column_bearing_support", "frame_dash_crossmember", "cast_aluminium",
+        {steering.supportBearing.x, steering.supportBearing.y, steering.supportBearing.z});
+    add("steering_firewall_grommet", "frame_dash_crossmember", "rubber",
+        {steering.grommetCenter.x, steering.grommetCenter.y, steering.grommetCenter.z});
+    add("steering_firewall_bracket", "frame_dash_crossmember", "cast_aluminium",
+        {steering.dashCrossX, steering.grommetCenter.y, steering.dashCrossTopZ});
     add("steering_wheel", "steering_column_shaft", "carbon_fibre",
         {steering.wheelHub.x, steering.wheelHub.y, steering.wheelHub.z}, true,
-        {0.0f, 1.0f, 0.0f});
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_wheel_rim", "steering_wheel", "carbon_fibre",
+        {steering.wheelHub.x, steering.wheelHub.y, steering.wheelHub.z}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_wheel_grips", "steering_wheel_rim", "rubber",
+        {steering.wheelHub.x, steering.wheelHub.y, steering.wheelHub.z}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_wheel_top_marker", "steering_wheel_rim", "bronze",
+        {steeringTopMarker.x, steeringTopMarker.y, steeringTopMarker.z}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_wheel_spokes", "steering_wheel", "aluminium",
+        {steering.wheelHub.x, steering.wheelHub.y, steering.wheelHub.z}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_wheel_hub", "steering_wheel", "cast_aluminium",
+        {steering.wheelHub.x, steering.wheelHub.y, steering.wheelHub.z}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_wheel_center_cap", "steering_wheel_hub", "chrome",
+        {steering.wheelHub.x + steeringWheelAxis.x * 0.020f,
+         steering.wheelHub.y + steeringWheelAxis.y * 0.020f,
+         steering.wheelHub.z + steeringWheelAxis.z * 0.020f}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_wheel_bolts", "steering_wheel_hub", "steel",
+        {steering.wheelHub.x + steeringWheelAxis.x * 0.020f,
+         steering.wheelHub.y + steeringWheelAxis.y * 0.020f,
+         steering.wheelHub.z + steeringWheelAxis.z * 0.020f}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_shift_paddle_left", "steering_wheel", "aluminium",
+        {steeringPaddleLeft.x, steeringPaddleLeft.y, steeringPaddleLeft.z}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
+    add("steering_shift_paddle_right", "steering_wheel", "aluminium",
+        {steeringPaddleRight.x, steeringPaddleRight.y, steeringPaddleRight.z}, true,
+        {steeringWheelAxis.x, steeringWheelAxis.y, steeringWheelAxis.z});
     add("brake_line_junction", "frame_main", "cast_aluminium", {firewall + 0.02f, 0.0f, -0.29f});
     add("anti_roll_bar_front", "frame_main", "steel",
         {antiRollBarX(cfg, 0), 0.0f, kAntiRollBarZ}, true, {0.0f, 1.0f, 0.0f});
@@ -1213,7 +1390,15 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
         add("wishbone_upper_" + c, "frame_main", "steel", wheelPivot, true);
         add("wishbone_lower_" + c, "frame_main", "steel", wheelPivot, true);
         add("coilover_" + c, "frame_main", "aluminium", coiloverPivot, true);
-        add("steering_link_" + c, "steering_rack", "steel", wheelPivot, true);
+        if (i < 2) {
+            const float innerY = side > 0.0f ? steering.rackInnerY : -steering.rackInnerY;
+            add("steering_link_" + c, "steering_rack", "steel",
+                {steering.rackX, innerY, steering.rackZ}, true, {0.0f, 1.0f, 0.0f});
+        } else {
+            add("steering_link_" + c, "frame_rear_cradle", "steel",
+                {axle - 0.11f, side > 0.0f ? 0.34f : -0.34f, -0.16f}, true,
+                {0.0f, 1.0f, 0.0f});
+        }
         if (driven) {
             add("halfshaft_" + c, i < 2 ? "front_differential" : "rear_differential", "steel",
                 wheelPivot, true, {0.0f, 1.0f, 0.0f});
@@ -1253,8 +1438,10 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
         add("coilover_spring_seat_" + c, "coilover_" + c, "aluminium", coiloverPivot, true);
         add("coilover_bump_stop_" + c, "coilover_" + c, "rubber", coiloverPivot, true);
         add("coilover_top_mount_" + c, "coilover_" + c, "rubber", coiloverPivot, true);
-        add("steering_tie_rod_end_" + c, "steering_link_" + c, "bronze", wheelPivot, true);
-        add("steering_tie_rod_adjuster_" + c, "steering_link_" + c, "steel", wheelPivot, true);
+        add("steering_tie_rod_end_" + c, "steering_link_" + c, "bronze", wheelPivot, true,
+            {0.0f, 0.0f, 1.0f});
+        add("steering_tie_rod_adjuster_" + c, "steering_link_" + c, "steel", wheelPivot, true,
+            {0.0f, 1.0f, 0.0f});
         add("anti_roll_drop_link_" + c,
             i < 2 ? "anti_roll_bar_front" : "anti_roll_bar_rear", "steel",
             {axle, side, -0.16f}, true, {1.0f, 0.0f, 0.0f});
@@ -1929,10 +2116,14 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                             V3{-1, 0, 0}, 0.0065f, 0.0060f, bolt, lod, machined);
             }
 
-            // 9. Steering rack housing, boots, column joints, support bearing and
-            // cabin steering wheel (unchanged Phase 3 geometry).
+            // 9. Phase 7B chassis-fixed steering hardware: rack housing/mounts and
+            // exposed pinion tower, dash/bulkhead pass-through grommet/bracket,
+            // cabin bearing support, column tube and shroud. The sliding rack bar,
+            // pinion gear/shaft, universal joints, shafts, steering wheel/paddles,
+            // accordion boots and tie rods are built per-frame in the dynamic mesh.
             {
-                const float rackX = f + 0.12f, rackZ = -0.16f;
+                const SteeringLayout steer = makeSteeringLayout(cfg, info);
+                const float rackX = steer.rackX, rackZ = steer.rackZ;
                 const int rackSides = lod.scaledSegments(20, 10);
                 carOpaque.cylinder({rackX, -0.255f, rackZ}, {rackX, 0.255f, rackZ},
                                     0.030f, 0.030f, rackSides, cast);
@@ -1955,95 +2146,103 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                     carOpaque.box(crossNode, {0.038f, 0.034f, 0.012f}, cast);
                     addBolt(carOpaque, {crossNode.x, crossNode.y, crossNode.z + 0.018f},
                             V3{0, 0, 1}, 0.008f, 0.007f, bolt, lod, machined);
-                    const V3 bootStart{rackX, sign * 0.255f, rackZ};
-                    const V3 bootEnd{rackX, sign * 0.355f, rackZ};
-                    const int ridges = lod.scaledCount(5, 2);
-                    const int bootSides = lod.scaledSegments(18, 8);
-                    std::vector<std::pair<float, float>> profile;
-                    profile.push_back({0.028f, 0.0f});
-                    for (int ri = 0; ri < ridges; ++ri) {
-                        const float h0 = 0.075f * static_cast<float>(ri) /
-                                         static_cast<float>(ridges);
-                        const float h1 = 0.075f * static_cast<float>(ri + 1) /
-                                         static_cast<float>(ridges);
-                        profile.push_back({0.031f, h0 + (h1 - h0) * 0.15f});
-                        profile.push_back({0.021f, h0 + (h1 - h0) * 0.50f});
-                        profile.push_back({0.031f, h0 + (h1 - h0) * 0.85f});
-                    }
-                    profile.push_back({0.027f, 0.078f});
-                    addRevolvedProfile(carOpaque, bootStart, V3{0, sign, 0}, profile,
-                                       bootSides, rubber);
-                    addPipeClamp(carOpaque, bootStart + V3{0, sign * 0.012f, 0}, V3{0, sign, 0},
-                                 0.027f, 0.012f, bolt, bolt, lod, true, 16);
-                    addPipeClamp(carOpaque, bootEnd - V3{0, sign * 0.015f, 0}, V3{0, sign, 0},
-                                 0.026f, 0.011f, bolt, bolt, lod, true, 16);
-                    if (sign > 0) {
-                        carOpaque.cylinder({rackX, 0.200f, rackZ}, {rackX, 0.200f, rackZ + 0.035f},
-                                           0.025f, 0.022f, lod.scaledSegments(16, 8), cast);
-                        addRing(carOpaque, {rackX, 0.200f, rackZ + 0.030f}, V3{0, 0, 1},
-                                0.014f, 0.026f, 0.010f, lod.scaledSegments(16, 8), machined);
-                    }
-                }
-                for (float sign : {-1.0f, 1.0f})
+                    // Rear toe-link chassis pickup (fixed inner point for rear links).
                     carOpaque.cylinder({r - 0.11f - 0.025f, sign * 0.34f, -0.16f},
                                        {r - 0.11f + 0.025f, sign * 0.34f, -0.16f},
                                        0.020f, 0.020f, lod.scaledSegments(12, 6), cast);
-                const SteeringColumnLayout column = steeringColumnLayout(f, toe, firewall);
-                const V3 low = column.lowerJoint, sup = column.supportJoint, hub = column.wheelHub;
-                const V3 lowDir = unit(sup - low);
-                carOpaque.cylinder(column.rackPinion, low, 0.016f, 0.016f,
-                                   lod.scaledSegments(14, 7), bolt);
-                carOpaque.cylinder(low - V3{0, 0.022f, 0}, low + V3{0, 0.022f, 0},
-                                   0.014f, 0.014f, lod.scaledSegments(12, 6), cast);
-                carOpaque.cylinder(low - V3{0, 0, 0.022f}, low + V3{0, 0, 0.022f},
-                                   0.013f, 0.013f, lod.scaledSegments(12, 6), machined);
-                addBolt(carOpaque, low + V3{0, 0.022f, 0}, V3{0, 1, 0}, 0.009f, 0.008f,
-                        bolt, lod, machined);
-                addBolt(carOpaque, low - V3{0, 0.022f, 0}, V3{0, -1, 0}, 0.009f, 0.008f,
-                        bolt, lod, machined);
-                carOpaque.cylinder(low, sup, 0.0115f, 0.0115f,
-                                   lod.scaledSegments(16, 8), bolt);
-                const int splineRings = lod.scaledCount(6, 2);
-                for (int k = 0; k < splineRings; ++k) {
-                    const float t = 0.15f + 0.60f * static_cast<float>(k) /
-                        static_cast<float>(std::max(1, splineRings - 1));
-                    addRing(carOpaque, low + (sup - low) * t, lowDir, 0.011f, 0.0135f, 0.010f,
-                            lod.scaledSegments(12, 6), machined);
                 }
-                carOpaque.box(sup, {0.028f, 0.030f, 0.022f}, cast);
-                carOpaque.beam(sup, {toe, sup.y, sillZ + 0.032f}, 0.035f, 0.030f, 0.007f, cast);
-                addBolt(carOpaque, sup + V3{0, 0, 0.024f}, V3{0, 0, 1}, 0.008f, 0.007f,
-                        bolt, lod, machined);
-                carOpaque.cylinder(sup - V3{0.022f, 0, 0}, sup + V3{0.022f, 0, 0},
-                                   0.014f, 0.014f, lod.scaledSegments(12, 6), cast);
-                carOpaque.cylinder(sup - V3{0, 0, 0.022f}, sup + V3{0, 0, 0.022f},
-                                   0.013f, 0.013f, lod.scaledSegments(12, 6), machined);
-                addBolt(carOpaque, sup + V3{0.022f, 0, 0}, V3{1, 0, 0}, 0.009f, 0.008f,
-                        bolt, lod, machined);
-                const V3 columnDir = unit(hub - sup);
-                carOpaque.cylinder(sup + columnDir * 0.030f, hub - columnDir * 0.030f,
-                                   0.024f, 0.024f, lod.scaledSegments(16, 8), cast);
-                addPipeClamp(carOpaque, sup + columnDir * 0.160f, columnDir, 0.024f, 0.014f,
-                             bolt, bolt, lod, true, 16);
-                const V3 wheelAxis = -columnDir;
-                const V3 radialU = unit(cross(wheelAxis,
-                    std::abs(wheelAxis.z) > 0.9f ? V3{1, 0, 0} : V3{0, 0, 1}));
-                const V3 radialV = cross(wheelAxis, radialU);
-                carOpaque.cylinder(hub, hub + wheelAxis * 0.035f, 0.045f, 0.038f,
-                                   lod.scaledSegments(18, 10), machined);
-                addBolt(carOpaque, hub + wheelAxis * 0.035f, wheelAxis, 0.020f, 0.012f,
-                        bolt, lod, machined);
-                addRing(carOpaque, hub + wheelAxis * 0.020f, wheelAxis, 0.155f, 0.178f, 0.026f,
-                        lod.scaledSegments(36, 18), dark);
-                for (int spoke = 0; spoke < 3; ++spoke) {
-                    const float a = 6.283185307f * static_cast<float>(spoke) / 3.0f + 0.3f;
-                    const V3 dir = radialU * std::cos(a) + radialV * std::sin(a);
-                    carOpaque.beam(hub + wheelAxis * 0.015f + dir * 0.030f,
-                                   hub + wheelAxis * 0.015f + dir * 0.155f,
-                                   0.030f, 0.014f, 0.004f, machined);
+                // Pinion tower with open front/back windows exposing the rotating gear.
+                {
+                    const float towerBaseTop = rackZ + 0.034f;
+                    const float towerRingZ = steer.pinionCenter.z + 0.014f;
+                    const int towerSides = lod.scaledSegments(18, 9);
+                    carOpaque.cylinder({rackX, steer.rackPinionY, rackZ - 0.010f},
+                                       {rackX, steer.rackPinionY, towerBaseTop},
+                                       0.029f, 0.025f, towerSides, cast);
+                    addRing(carOpaque, {rackX, steer.rackPinionY, towerRingZ}, V3{0, 0, 1},
+                            0.014f, 0.031f, 0.012f, towerSides, cast);
+                    const float webHalf = (towerRingZ - towerBaseTop) * 0.5f + 0.003f;
+                    for (float side : {-1.0f, 1.0f})
+                        carOpaque.box({rackX + side * 0.026f, steer.rackPinionY,
+                                       (towerBaseTop + towerRingZ) * 0.5f},
+                                      {0.005f, 0.017f, std::max(0.006f, webHalf)}, cast);
+                    for (float side : {-1.0f, 1.0f})
+                        addBolt(carOpaque, {rackX + side * 0.022f, steer.rackPinionY,
+                                           towerRingZ + 0.006f},
+                                V3{0, 0, 1}, 0.0065f, 0.0055f, bolt, lod, machined);
+                    addRing(carOpaque, {rackX, steer.rackPinionY, towerBaseTop + 0.002f},
+                            V3{0, 0, 1}, 0.024f, 0.032f, 0.007f, towerSides, machined);
                 }
-                addRing(carOpaque, hub + wheelAxis * 0.036f, wheelAxis, 0.030f, 0.045f, 0.008f,
-                        lod.scaledSegments(20, 10), bolt);
+                // Cabin column bearing support bracket tied to the dash cross-member.
+                {
+                    const V3 upAxis = steer.upperAxis;
+                    const V3 bearing = steer.supportBearing;
+                    const V3 armBase{steer.dashCrossX, 0.415f, steer.dashCrossTopZ};
+                    const V3 armTop = bearing + V3{0, 0, -0.030f};
+                    addRing(carOpaque, bearing, upAxis, 0.023f, 0.033f, 0.020f,
+                            lod.scaledSegments(18, 9), cast);
+                    carOpaque.beam(armBase, armTop, 0.030f, 0.026f, 0.005f, cast);
+                    carOpaque.box(armTop, {0.026f, 0.028f, 0.012f}, cast);
+                    addBolt(carOpaque, armBase + V3{0, 0, 0.013f}, V3{0, 0, 1},
+                            0.008f, 0.007f, bolt, lod, machined);
+                    addBolt(carOpaque, armBase + V3{0, 0.090f, 0.013f}, V3{0, 0, 1},
+                            0.008f, 0.007f, bolt, lod, machined);
+                    addGusset(carOpaque, armBase, V3{0, 0.045f, 0}, armTop - armBase,
+                              0.007f, cast);
+                    addBolt(carOpaque, armTop + V3{0.020f, 0.018f, 0.0f}, V3{0, 0, 1},
+                            0.007f, 0.006f, bolt, lod, machined);
+                }
+                // Dash/cowl bulkhead pass-through grommet on a bolted cast frame
+                // bracket tied down to the dash cross-member top face.
+                {
+                    const V3 axis = steer.intermediateAxis;
+                    const V3 ref = std::abs(axis.z) > 0.92f ? V3{1, 0, 0} : V3{0, 0, 1};
+                    const V3 u = unit(cross(axis, ref));
+                    const V3 v = cross(axis, u);
+                    const V3 g = steer.grommetCenter;
+                    const float neckBottom = steer.dashCrossTopZ;
+                    const float neckTop = std::max(neckBottom + 0.012f, g.z - 0.032f);
+                    addRing(carOpaque, g, axis, 0.019f, 0.036f, 0.022f,
+                            lod.scaledSegments(20, 10), rubber);
+                    carOpaque.box({steer.dashCrossX, g.y, (neckBottom + neckTop) * 0.5f},
+                                  {0.026f, 0.030f, (neckTop - neckBottom) * 0.5f + 0.002f}, cast);
+                    addBolt(carOpaque, {steer.dashCrossX, g.y - 0.040f, steer.dashCrossTopZ + 0.004f},
+                            V3{0, 0, 1}, 0.008f, 0.007f, bolt, lod, machined);
+                    addBolt(carOpaque, {steer.dashCrossX, g.y + 0.040f, steer.dashCrossTopZ + 0.004f},
+                            V3{0, 0, 1}, 0.008f, 0.007f, bolt, lod, machined);
+                    const M4 saved = carOpaque.model;
+                    carOpaque.setModel(saved * M4::translation(g) * orientedBasis(u, v, axis));
+                    const float plateHalfZ = 0.006f;
+                    for (float side : {-1.0f, 1.0f}) {
+                        carOpaque.box({side * 0.056f, 0.0f, 0.0f},
+                                      {0.018f, 0.054f, plateHalfZ}, cast);
+                        carOpaque.box({0.0f, side * 0.052f, 0.0f},
+                                      {0.038f, 0.014f, plateHalfZ}, cast);
+                    }
+                    for (float sx : {-1.0f, 1.0f}) for (float sy : {-1.0f, 1.0f})
+                        addBolt(carOpaque, {sx * 0.056f, sy * 0.040f, plateHalfZ},
+                                V3{0, 0, 1}, 0.007f, 0.006f, bolt, lod, machined);
+                    carOpaque.setModel(saved);
+                }
+                // Cabin fixed column tube and carbon clamshell shroud.
+                {
+                    const V3 axis = steer.upperAxis;
+                    const V3 tubeStart = steer.cabinJoint + axis * 0.040f;
+                    const V3 tubeEnd = steer.cabinJoint + axis * 0.155f;
+                    const V3 shroudStart = steer.cabinJoint + axis * 0.030f;
+                    const V3 shroudEnd = steer.cabinJoint + axis * 0.110f;
+                    const int sides = lod.scaledSegments(18, 9);
+                    carOpaque.cylinder(tubeStart, tubeEnd, 0.026f, 0.023f, sides, cast);
+                    addPipeClamp(carOpaque, tubeEnd - axis * 0.012f, axis, 0.023f, 0.012f,
+                                 bolt, bolt, lod, true, 16);
+                    addRing(carOpaque, tubeEnd, axis, 0.021f, 0.028f, 0.008f, sides, machined);
+                    carOpaque.cylinder(shroudStart, shroudEnd, 0.033f, 0.029f, sides, dark);
+                    addRing(carOpaque, shroudStart, axis, 0.027f, 0.035f, 0.009f, sides, machined);
+                    addRing(carOpaque, shroudEnd, axis, 0.025f, 0.031f, 0.007f, sides, bolt);
+                    addCastRibs(carOpaque, steer.cabinJoint + axis * 0.070f +
+                                steer.wheelUp * 0.031f, steer.wheelUp, axis, 0.060f, 0.030f,
+                                3, 0.006f, 0.004f, dark, lod);
+                }
             }
 
             // 10. Chassis-fixed brake hard lines with clips and body-side fittings.
@@ -3457,6 +3656,26 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
                                     static_cast<float>(surface.height)});
         }
 
+        // --- Phase 7B steering kinematics (shared by moving geometry and metrics) ---
+        const SteeringLayout steerLayout = makeSteeringLayout(cfg, info);
+        const SteeringKinematics steerKin = steeringKinematics(cfg, steerLayout, vehicle);
+        metrics.steeringWheelAngle = static_cast<double>(steerKin.wheelAngle);
+        metrics.steeringRatio = static_cast<double>(kSteeringRatio);
+        metrics.rackTravel = static_cast<double>(steerKin.rackTravelY);
+        metrics.steeringWheelTransform = rotateAroundAxis(steerLayout.wheelHub, steerLayout.upperAxis,
+                                                          steerKin.wheelAngle);
+        metrics.steeringColumnTransform = rotateAroundAxis(steerLayout.cabinJoint, steerLayout.upperAxis,
+                                                           steerKin.wheelAngle);
+        metrics.steeringIntermediateTransform = rotateAroundAxis(steerLayout.lowerJoint,
+                                                                 steerLayout.intermediateAxis,
+                                                                 steerKin.wheelAngle);
+        metrics.steeringPinionTransform = rotateAroundAxis(steerLayout.pinionCenter, steerLayout.pinionAxis,
+                                                           steerKin.wheelAngle);
+        metrics.steeringRackTransform = M4::translation({0.0f, steerKin.rackTravelY, 0.0f});
+        metrics.steeringWheelAxis = steerLayout.upperAxis;
+        metrics.steeringInnerTieRod[0] = steerKin.innerJoint[0];
+        metrics.steeringInnerTieRod[1] = steerKin.innerJoint[1];
+
         // --- Moving engine internals ---
         const float crankRadius = static_cast<float>(info.stroke * 0.5);
         if (info.valid && info.count > 0) {
@@ -3703,6 +3922,301 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
                 }
             }
         }
+        // --- Phase 7B animated steering mechanism: steering wheel/paddles,
+        // column/intermediate shafts and U-joints, pinion gear, sliding rack bar,
+        // accordion boots and inner rack-end rods. Chassis-fixed rack housing,
+        // pinion tower, grommet/bracket, bearing support, column tube and shroud
+        // live in the static mesh.
+        {
+            const Color armColor = palette("steel");
+            const Color castColor = palette("cast_aluminium");
+            const Color jointColor = palette("bronze");
+            const Color boltColor = palette("steel");
+            const Color machined = palette("aluminium");
+            const Color rubberColor = palette("rubber");
+            const Color carbonColor = palette("carbon_fibre");
+            const Color chromeColor = palette("chrome");
+            const V3 hub = steerLayout.wheelHub;
+            const V3 upAxis = steerLayout.upperAxis;
+            const V3 interAxis = steerLayout.intermediateAxis;
+            const V3 pinionAxis = steerLayout.pinionAxis;
+            const V3 wRight = steerLayout.wheelRight;
+            const V3 wUp = steerLayout.wheelUp;
+            const auto perpendicularBasis = [](V3 axisIn, V3& u, V3& v) {
+                const V3 a = unit(axisIn);
+                const V3 ref = std::abs(a.z) > 0.92f ? V3{1, 0, 0} : V3{0, 0, 1};
+                u = unit(cross(a, ref));
+                v = cross(a, u);
+            };
+            const auto addSteeringBoltCircle = [&](V3 center, V3 axis, float ringRadius,
+                                                    int count, float headRadius, float headHeight,
+                                                    Color color, float phase = 0.0f) {
+                if (!lod.smallFasteners || count <= 0 || ringRadius <= 0.0f) return;
+                const V3 w = unit(axis);
+                const V3 ref = std::abs(w.z) > 0.92f ? V3{1, 0, 0} : V3{0, 0, 1};
+                const V3 u = unit(cross(w, ref));
+                const V3 v = cross(w, u);
+                const int actual = lod.scaledCount(count, std::min(count, 3));
+                for (int i = 0; i < actual; ++i) {
+                    const float a = phase + 6.283185307f * static_cast<float>(i) /
+                        static_cast<float>(actual);
+                    const V3 radial = u * std::cos(a) + v * std::sin(a);
+                    addBolt(carOpaque, center + radial * ringRadius, w, headRadius,
+                            headHeight, color, lod, {}, false);
+                }
+            };
+            const auto drawUniversalJoint = [&](V3 center, V3 axis, V3 u, V3 v) {
+                const int sides = lod.scaledSegments(6, 5);
+                carOpaque.cylinder(center - u * 0.020f, center + u * 0.020f,
+                                   0.0065f, 0.0065f, sides, jointColor);
+                carOpaque.cylinder(center - v * 0.020f, center + v * 0.020f,
+                                   0.0065f, 0.0065f, sides, jointColor);
+                for (float s : {-1.0f, 1.0f}) {
+                    carOpaque.cylinder(center + u * (s * 0.020f),
+                                       center + u * (s * 0.028f),
+                                       0.0088f, 0.0075f, sides, boltColor);
+                    carOpaque.cylinder(center + v * (s * 0.020f),
+                                       center + v * (s * 0.028f),
+                                       0.0088f, 0.0075f, sides, boltColor);
+                }
+                const M4 basis = orientedBasis(u, v, axis);
+                for (float s : {-1.0f, 1.0f}) {
+                    carOpaque.box(center + axis * 0.021f + v * (s * 0.015f),
+                                  {0.013f, 0.0045f, 0.015f}, castColor, basis);
+                    carOpaque.box(center - axis * 0.021f + u * (s * 0.015f),
+                                  {0.0045f, 0.013f, 0.015f}, castColor, basis);
+                }
+                carOpaque.box(center + axis * 0.037f, {0.015f, 0.016f, 0.006f},
+                              armColor, basis);
+                carOpaque.box(center - axis * 0.037f, {0.016f, 0.015f, 0.006f},
+                              armColor, basis);
+            };
+
+            // Rotating upper column shaft, quick-release flange and cabin U-joint.
+            {
+                const V3 cabin = steerLayout.cabinJoint;
+                const V3 shaftSpan = hub - cabin;
+                const float shaftLength = length(shaftSpan);
+                const int shaftSides = lod.scaledSegments(12, 6);
+                const M4 saved = carOpaque.model;
+                carOpaque.setModel(saved * metrics.steeringColumnTransform);
+                carOpaque.cylinder(cabin, hub, 0.0115f, 0.0115f, shaftSides, armColor);
+                const int splineCount = lod.scaledCount(3, 2);
+                for (int k = 0; k < splineCount; ++k) {
+                    const float t = 0.46f + 0.40f * static_cast<float>(k) /
+                        static_cast<float>(std::max(1, splineCount - 1));
+                    addRing(carOpaque, cabin + shaftSpan * t, upAxis, 0.011f, 0.0165f,
+                            0.011f, lod.scaledSegments(8, 6), machined);
+                }
+                const V3 marker = cabin + shaftSpan * 0.72f;
+                carOpaque.cylinder(marker + wUp * 0.0125f - upAxis * 0.024f,
+                                   marker + wUp * 0.0125f + upAxis * 0.024f,
+                                   0.0035f, 0.0035f, lod.scaledSegments(6, 4), jointColor);
+                const V3 flange = hub - upAxis * 0.058f;
+                addRing(carOpaque, flange, upAxis, 0.012f, 0.030f, 0.016f,
+                        lod.scaledSegments(10, 8), castColor);
+                addSteeringBoltCircle(flange - upAxis * 0.008f, -upAxis, 0.022f, 4,
+                                      0.0045f, 0.0045f, boltColor);
+                if (shaftLength > 0.05f)
+                    drawUniversalJoint(cabin, upAxis, wRight, wUp);
+                carOpaque.setModel(saved);
+            }
+
+            // Rotating intermediate shaft with splines/flanges and rack U-joint.
+            {
+                V3 u, v;
+                perpendicularBasis(interAxis, u, v);
+                const V3 lower = steerLayout.lowerJoint;
+                const V3 cabin = steerLayout.cabinJoint;
+                const V3 shaftSpan = cabin - lower;
+                const M4 saved = carOpaque.model;
+                carOpaque.setModel(saved * metrics.steeringIntermediateTransform);
+                carOpaque.cylinder(lower, cabin, 0.0115f, 0.0115f,
+                                   lod.scaledSegments(12, 6), armColor);
+                const int splineCount = lod.scaledCount(4, 2);
+                for (int k = 0; k < splineCount; ++k) {
+                    const float t = 0.20f + 0.60f * static_cast<float>(k) /
+                        static_cast<float>(std::max(1, splineCount - 1));
+                    addRing(carOpaque, lower + shaftSpan * t, interAxis, 0.011f, 0.0165f,
+                            0.012f, lod.scaledSegments(8, 6), machined);
+                }
+                const V3 marker = lower + shaftSpan * 0.54f;
+                carOpaque.cylinder(marker + u * 0.0125f - interAxis * 0.030f,
+                                   marker + u * 0.0125f + interAxis * 0.030f,
+                                   0.0035f, 0.0035f, lod.scaledSegments(6, 4), jointColor);
+                addRing(carOpaque, lower + interAxis * 0.022f, interAxis, 0.011f, 0.026f,
+                        0.014f, lod.scaledSegments(10, 8), castColor);
+                addRing(carOpaque, cabin - interAxis * 0.022f, interAxis, 0.011f, 0.025f,
+                        0.014f, lod.scaledSegments(10, 8), castColor);
+                addSteeringBoltCircle(lower + interAxis * 0.012f, interAxis, 0.018f, 3,
+                                      0.0042f, 0.0042f, boltColor);
+                drawUniversalJoint(lower, interAxis, u, v);
+                carOpaque.setModel(saved);
+            }
+
+            // Rotating pinion gear and shaft inside the open pinion tower.
+            {
+                V3 u, v;
+                perpendicularBasis(pinionAxis, u, v);
+                const V3 pinion = steerLayout.pinionCenter;
+                const V3 lower = steerLayout.lowerJoint;
+                const M4 saved = carOpaque.model;
+                carOpaque.setModel(saved * metrics.steeringPinionTransform);
+                carOpaque.cylinder(pinion, lower, 0.0105f, 0.0105f,
+                                   lod.scaledSegments(12, 6), armColor);
+                const int gearSides = lod.scaledSegments(12, 8);
+                const float gearHalf = 0.006f;
+                carOpaque.cylinder(pinion - pinionAxis * gearHalf,
+                                   pinion + pinionAxis * gearHalf,
+                                   0.022f, 0.022f, gearSides, armColor);
+                const int teeth = lod.scaledCount(8, 5);
+                for (int t = 0; t < teeth; ++t) {
+                    const float a = 6.283185307f * static_cast<float>(t) /
+                                    static_cast<float>(teeth);
+                    const V3 radial = u * std::cos(a) + v * std::sin(a);
+                    const V3 tangent = -u * std::sin(a) + v * std::cos(a);
+                    carOpaque.box(pinion + radial * 0.0245f,
+                                  {0.0032f, 0.0026f, 0.0050f}, jointColor,
+                                  orientedBasis(radial, tangent, pinionAxis));
+                }
+                const V3 pinionMarker = pinion + pinionAxis * (gearHalf + 0.006f) +
+                                        u * 0.010f;
+                addBolt(carOpaque, pinionMarker, pinionAxis, 0.0050f, 0.0040f,
+                        boltColor, lod, {}, false);
+                addRing(carOpaque, lower - pinionAxis * 0.008f, pinionAxis, 0.010f, 0.018f,
+                        0.008f, lod.scaledSegments(8, 6), machined);
+                carOpaque.setModel(saved);
+            }
+
+            // Sliding rack bar and threaded end rods translating along +Y.
+            {
+                const float rackX = steerLayout.rackX, rackZ = steerLayout.rackZ;
+                const M4 saved = carOpaque.model;
+                carOpaque.setModel(saved * metrics.steeringRackTransform);
+                carOpaque.cylinder({rackX, -steerLayout.rackInnerY, rackZ},
+                                   {rackX, steerLayout.rackInnerY, rackZ},
+                                   0.0125f, 0.0125f, lod.scaledSegments(12, 6), armColor);
+                for (float sign : {-1.0f, 1.0f}) {
+                    addThreadedCollar(carOpaque, {rackX, sign * 0.303f, rackZ},
+                                      V3{0, sign, 0}, 0.0138f, 0.050f, 0.0016f, 1,
+                                      machined, lod, 6);
+                    addRing(carOpaque, {rackX, sign * 0.342f, rackZ}, V3{0, sign, 0},
+                            0.013f, 0.0185f, 0.010f, lod.scaledSegments(8, 6), jointColor);
+                }
+                carOpaque.setModel(saved);
+            }
+
+            // Deforming accordion boots and clamps from fixed housing ends to the
+            // moving rack-end rods (length changes with rack translation).
+            for (int endIndex = 0; endIndex < 2; ++endIndex) {
+                const float sign = endIndex == 0 ? 1.0f : -1.0f;
+                const V3 bootStart{steerLayout.rackX, sign * 0.255f, steerLayout.rackZ};
+                const V3 inner = steerKin.innerJoint[static_cast<std::size_t>(endIndex)];
+                const V3 bootEnd{steerLayout.rackX, inner.y - sign * 0.022f, steerLayout.rackZ};
+                const float bootLength = std::max(0.016f, std::abs(bootEnd.y - bootStart.y));
+                const V3 actualEnd{bootStart.x, bootStart.y + sign * bootLength, bootStart.z};
+                const int ridges = lod.scaledCount(3, 2);
+                const int bootSides = lod.scaledSegments(10, 6);
+                std::vector<std::pair<float, float>> profile;
+                profile.push_back({0.029f, 0.0f});
+                for (int ri = 0; ri < ridges; ++ri) {
+                    const float h0 = bootLength * static_cast<float>(ri) /
+                                     static_cast<float>(ridges);
+                    const float h1 = bootLength * static_cast<float>(ri + 1) /
+                                     static_cast<float>(ridges);
+                    profile.push_back({0.031f, h0 + (h1 - h0) * 0.15f});
+                    profile.push_back({0.021f, 0.5f * (h0 + h1)});
+                    profile.push_back({0.031f, h0 + (h1 - h0) * 0.85f});
+                }
+                profile.push_back({0.017f, bootLength});
+                addRevolvedProfile(carOpaque, bootStart, V3{0, sign, 0}, profile,
+                                   bootSides, rubberColor);
+                addPipeClamp(carOpaque, bootStart + V3{0, sign * 0.008f, 0},
+                             V3{0, sign, 0}, 0.029f, 0.011f, boltColor, boltColor,
+                             lod, true, 8);
+                addPipeClamp(carOpaque, actualEnd - V3{0, sign * 0.007f, 0},
+                             V3{0, sign, 0}, 0.018f, 0.009f, boltColor, boltColor,
+                             lod, false, 8);
+                addRing(carOpaque, actualEnd, V3{0, sign, 0}, 0.013f, 0.0195f, 0.008f,
+                        lod.scaledSegments(8, 6), machined);
+            }
+
+            // Steering wheel assembly rotating rigidly about the column axis:
+            // torus rim with rubber grips/top marker, three neutral 3/9/6 o'clock
+            // spokes, hub/center cap/bolt circle, quick-release boss and shift
+            // paddles behind the rim.
+            {
+                const M4 saved = carOpaque.model;
+                carOpaque.setModel(saved * metrics.steeringWheelTransform *
+                                   M4::translation(hub) *
+                                   orientedBasis(wRight, wUp, upAxis));
+                addTorus(carOpaque, {0, 0, 0}, V3{0, 0, 1}, kSteeringWheelRadius,
+                         kWheelRimTubeRadius, lod.scaledSegments(24, 12),
+                         lod.scaledSegments(6, 3), carbonColor);
+                const int gripSegments = lod.scaledCount(4, 2);
+                for (float centerAngle : {0.0f, 3.14159265f}) {
+                    std::vector<V3> arc;
+                    for (int i = 0; i <= gripSegments; ++i) {
+                        const float a = centerAngle - 0.42f + 0.84f *
+                            static_cast<float>(i) / static_cast<float>(gripSegments);
+                        arc.push_back({std::cos(a) * kSteeringWheelRadius,
+                                       std::sin(a) * kSteeringWheelRadius, 0.0f});
+                    }
+                    carOpaque.sweepTube(arc, 0.0185f, rubberColor,
+                                        lod.scaledSegments(6, 4));
+                }
+                // 12 o'clock bronze centre marker (neutral top).
+                carOpaque.box({0.0f, kSteeringWheelRadius, 0.0f},
+                              {0.018f, 0.0165f, 0.0185f}, jointColor);
+                for (float spokeAngle : {0.0f, 3.14159265f, 4.71238898f}) {
+                    const M4 savedSpoke = carOpaque.model;
+                    carOpaque.setModel(savedSpoke * M4::rotZ(spokeAngle));
+                    carOpaque.beam({0.044f, 0.0f, 0.0f}, {0.160f, 0.0f, 0.0f},
+                                   0.032f, 0.013f, 0.004f, machined);
+                    carOpaque.box({0.078f, 0.0f, 0.004f}, {0.020f, 0.0055f, 0.003f},
+                                  castColor);
+                    addBolt(carOpaque, {0.064f, 0.0f, 0.0065f}, V3{0, 0, 1},
+                            0.0060f, 0.0045f, boltColor, lod, {}, false);
+                    carOpaque.setModel(savedSpoke);
+                }
+                // Column quick-release boss behind the wheel.
+                carOpaque.cylinder({0, 0, -0.072f}, {0, 0, -0.032f},
+                                   0.024f, 0.031f, lod.scaledSegments(10, 8), castColor);
+                addRing(carOpaque, {0, 0, -0.058f}, V3{0, 0, 1}, 0.024f, 0.031f, 0.010f,
+                        lod.scaledSegments(10, 8), armColor);
+                // Hub, trimmed centre cap and bolt circle.
+                carOpaque.cylinder({0, 0, -0.032f}, {0, 0, 0.016f},
+                                   0.044f, 0.036f, lod.scaledSegments(14, 10), castColor);
+                addRing(carOpaque, {0, 0, 0.009f}, V3{0, 0, 1}, 0.026f, 0.042f, 0.012f,
+                        lod.scaledSegments(12, 9), machined);
+                carOpaque.cylinder({0, 0, 0.012f}, {0, 0, 0.025f},
+                                   0.024f, 0.018f, lod.scaledSegments(10, 8), chromeColor);
+                addRing(carOpaque, {0, 0, 0.025f}, V3{0, 0, 1}, 0.009f, 0.019f, 0.004f,
+                        lod.scaledSegments(10, 8), carbonColor);
+                addBolt(carOpaque, {0, 0, 0.027f}, V3{0, 0, 1}, 0.008f, 0.006f,
+                        boltColor, lod, {}, false);
+                addSteeringBoltCircle({0, 0, 0.0175f}, V3{0, 0, 1}, 0.030f, 4,
+                                      0.0050f, 0.0050f, boltColor);
+                // Left/right shift paddles behind the rim (rotate with wheel).
+                for (float side : {-1.0f, 1.0f}) {
+                    carOpaque.box({side * 0.066f, -0.006f, -0.028f},
+                                  {0.020f, 0.006f, 0.003f}, castColor);
+                    const M4 savedPad = carOpaque.model;
+                    carOpaque.setModel(savedPad *
+                                       M4::translation({side * 0.112f, -0.006f, -0.032f}) *
+                                       M4::rotZ(side * 0.18f));
+                    carOpaque.box({0, 0, 0}, {0.032f, 0.011f, 0.0045f}, machined);
+                    if (lod.smallFasteners)
+                        carOpaque.box({side * 0.026f, 0.0f, 0.0f}, {0.006f, 0.009f, 0.0052f},
+                                      jointColor);
+                    addBolt(carOpaque, {-side * 0.020f, 0.0f, 0.006f}, V3{0, 0, 1},
+                            0.0055f, 0.0040f, boltColor, lod, {}, false);
+                    carOpaque.setModel(savedPad);
+                }
+                carOpaque.setModel(saved);
+            }
+        }
+
         // --- Moving suspension arms, springs, dampers, steering links, hubs, brakes and ARBs ---
         {
             const Color armColor = palette("steel");
@@ -3840,10 +4354,13 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
                               0.006f,0.006f,boltColor,machined,lod);
                 carOpaque.helix(bottomSeat,topSeat,0.044f,6.0f,springColor,0.0075f,
                                 lod.scaledSegments(40,18));
-                // Steering/tie rod with inner boot at the rack, threaded adjuster,
-                // outer ball-joint boot and nut.
-                const V3 rack{axle+(i<2?0.12f:-0.11f),sign*0.34f,-0.16f};
+                // Steering/tie rod with moving inner rack-end joint for the front
+                // axle (fixed chassis pickup for rear toe links), inner boot,
+                // threaded adjuster, outer ball-joint boot and nut.
+                const V3 rack = i<2 ? steerKin.innerJoint[index]
+                                    : V3{axle-0.11f,sign*0.34f,-0.16f};
                 const V3 tie=uprightPoint({i<2?0.075f:-0.075f,-sign*inboard,-0.025f});
+                if (i<2) metrics.steeringOuterTieRod[index]=tie;
                 const V3 tieVec=tie-rack;
                 const V3 tieDir=unit(tieVec);
                 const float tieLength=length(tieVec);
