@@ -111,6 +111,20 @@
       "branch": "agent15/audio-dynamics-detail",
       "worktree": "audio-fidelity",
       "status": "done"
+    },
+    {
+      "id": 16,
+      "name": "Vehicle geometry phase 1 (Codex)",
+      "task": "Refine connected exposed vehicle frame and engine-specific exhaust visual geometry with geometry validation script",
+      "branch": "codex/vehicle-geometry-phase1",
+      "status": "done"
+    },
+    {
+      "id": 17,
+      "name": "Steering and 3D vehicle physics audit",
+      "task": "Read-only analysis of steering, suspension/damping/roll, tire slip/peak grip, Ackermann, input system and validation gaps with prioritized improvement proposals",
+      "mode": "read-only",
+      "status": "active"
     }
   ]
 }

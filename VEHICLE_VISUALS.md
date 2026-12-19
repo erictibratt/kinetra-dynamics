@@ -192,3 +192,13 @@ visual clearance review. The visual tube geometry is deliberately independent
 of the CFD and acoustics model; calibrated routing and equal-length targets
 would need measured dimensions. The cooling routing, cast engine/transmission
 forms, and joints are reduced-detail representations.
+
+## Coordinator integration verification (2026-12-19)
+
+- Merged `codex/vehicle-geometry-phase1` (`4998ab1`) into `master` as `be44e12`; only `src/drive_desktop.cpp`, `VEHICLE_VISUALS.md` and `scripts/validate_vehicle_geometry.py` changed, with no engine/audio/vehicle-physics code changes.
+- CPU `scripts/build.ps1 -Test`: **2/2 passed** (`validation` 261.25 s, `engine_operations` 7.73 s).
+- CUDA `scripts/build.ps1 -Cuda -Test -Install`: **4/4 passed** (`validation` 171.84 s, `engine_operations` 7.48 s, `cuda_parity` 0.21 s, `cuda_engine_conservation` 11.28 s); installed combined `out/` release binaries including the refined vehicle geometry.
+- V8 zero-load `start` trace (2.4 s, 4 threads): `3,963,205` bytes, SHA-256 `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F` - unchanged.
+- Fresh five-preset six-second engine-camera captures in ignored `captures/phase1-integration/` pass `scripts/validate_vehicle_geometry.py`: V8 `8/2` primaries/collectors, gap `9.00 mm`, bend `53.35 mm`; V8 single `8/2`, `9.00 mm`, `53.35 mm`; boxer6 `6/2`, `4.35 mm`, `55.21 mm`; inline4 `4/1`, `11.53 mm`, `46.34 mm`; inline6 `6/2`, `11.43 mm`, `46.08 mm`; all `59.99-60.01 FPS`, zero error, audio default logs `audio_gate=state audio_propagation=path`.
+- Performance caveat: V8 engine-camera captures on this shared host reported physics pacing `0.932-0.939x` and `96-97` starved audio blocks, while V8 single-intake, boxer6, inline4 and inline6 reported `1.000x` and `0` starved; the geometry checker still passed. Recheck V8 desktop pacing in an isolated session before treating it as a geometry/performance regression.
+- Default acoustic chain remains the conservative legacy-anchored preset (`audioDefaultOptions()`); geometry work is visual-only and does not alter the CFD pipe network or acoustic routing.

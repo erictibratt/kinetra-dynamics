@@ -2,9 +2,9 @@
 
 Uppdaterad: 2026-12-19 10:38
 
-Master: `be44e12` Integrate refined vehicle frame and engine-specific exhaust geometry
+Master: `b109f5c` Verify vehicle geometry integration and update combined release binary
 
-15 agenter: 15 klara/integrerade, 0 aktiva, 0 ovriga
+17 agenter: 16 klara/integrerade, 1 aktiva, 0 ovriga
 
 | # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
 |---:|---|---|---|---|---|---|---|
@@ -23,5 +23,7 @@ Master: `be44e12` Integrate refined vehicle frame and engine-specific exhaust ge
 | 13 | Audio realism phase 1 | Deterministic audio baseline harness and opt-in candidate paths for fixed-gain mastering, start/stop gate, path/topology, outlet radiation/directivity, flow noise and 48/96 kHz checks | Klar - integrerad | agent13/audio-realism-phase1 | bf1e170 Add opt-in audio realism phase 1 chain, regression harness and 48/96 hardening | audio-realism |  |
 | 14 | Audio candidate isolation and repair | Diagnose rejected audio candidate, fix A/B export/gate/coupling defects, preserve legacy default and build legacy-anchored conservative candidate with stereo float A/B isolation matrix | Klar - integrerad | agent14/audio-candidate-isolation | cb4cbce Diagnose audio candidate, preserve legacy-anchored repair and float A/B export | audio-candidate |  |
 | 15 | Audio fidelity experiments | Stage opt-in dynamics (AGC correction), 430 Hz modal trials, layer/stem diagnostics, shutdown tail and sweep/events analysis on the new standard | Klar - integrerad | agent15/audio-dynamics-detail | f5c3f15 Add staged opt-in audio fidelity experiments and diagnostics | audio-fidelity |  |
+| 16 | Vehicle geometry phase 1 (Codex) | Refine connected exposed vehicle frame and engine-specific exhaust visual geometry with geometry validation script | Klar - integrerad | codex/vehicle-geometry-phase1 | 4998ab1 Refine connected vehicle frame and engine-specific exhaust geometry | vehicle-geometry-phase1 |  |
+| 17 | Steering and 3D vehicle physics audit | Read-only analysis of steering, suspension/damping/roll, tire slip/peak grip, Ackermann, input system and validation gaps with prioritized improvement proposals | Aktiv - read-only | - | - | - |  |
 
 Genereras med `./scripts/agent_status.ps1 -WriteMarkdown`; manifestet finns i `agents-status.json`.
