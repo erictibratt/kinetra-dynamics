@@ -249,3 +249,9 @@ underrunverifiering. Full CUDA-, 96 kHz-ut- och 12-scenariomatris
 har inte körts. Crossover-varianterna är implementerade men har
 inte provats med fullständig motorkörning i denna matris.
 Användarens godkännande före standardbyte krävs.
+
+## Overrun low-RPM waveguide detail conditioning (2026-12-19)
+
+The original geometry waveguide remains the default opt-in experiment and its high-RPM/steady behaviour is unchanged. During closed-throttle deceleration below ~2500 RPM (particularly through ~1800-2200 RPM) the passive pipe network exposed excess 1-4 kHz detail after the low-frequency exhaust pulses weakened, producing a scratchy/aliased residual in the rendered sound. A narrow waveguide-only conditioning stage in `src/audio.cpp` now trims that high band smoothly (first-order 350 Hz split, 120 ms gain smoothing, HF gain reduced toward 8%) **only** when all three conditions hold: source is waveguide, RPM is below 2500 (fully active at <=2000), engine speed is decreasing (150-600 RPM/s ramp) and throttle/load is closed (<0.25). Acceleration, high RPM, steady idle/cruise and all non-waveguide sources are bit-identically untouched; no AcousticNetwork or default audio parameters changed.
+
+Measured on V8 `rapid-rev` 8 s render: high-RPM segment (6714 RPM) unchanged; at 1780 RPM after lift-off 1-4 kHz share is -18.1 dB vs -9.1 dB unmodified (standard -24.9 dB) and spectral centroid 186 vs 381 (standard 164); idle 7.5 s remains within ~0.3 dB / 2 Hz centroid of the original waveguide. The existing `kinetra_tests configs/v8.json --waveguide` analytical suite passes; default audio/hash regression is unchanged.

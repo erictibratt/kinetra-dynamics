@@ -1596,3 +1596,18 @@ the reduced-order model. Existing rear toe links keep their fixed chassis
 pickups. Captures are single-run sequential evidence on this RTX 3060 Ti host;
 ignored captures are not committed and no `out/` binary was built, installed
 or modified.
+
+## Runtime performance optimisation: dynamic LOD + reserved buffers (2026-12-19)
+
+The animated vehicle batch is rebuilt in CPU-side vertex code every frame, while the full static vehicle mesh is cached once. Measuring the interactive V8 scene showed the per-frame dynamic rebuild as the main frame-time bottleneck (`profile_build_ms` 16-18 ms, `render_cpu_ms_avg` 20-21 ms, ~44-45 FPS on the available host, with physics/audio starvation).
+
+Two renderer-only changes in `src/drive_desktop.cpp` remove that bottleneck without changing any simulation physics:
+
+- Static geometry keeps the quality-selected LOD (`full` on high/ultra), while the animated batch uses a separate dynamic LOD (`minimal` on low, `reduced` on medium/high/ultra). The cached full-detail frame/engine/steering/brake hardware still supplies the hero detail; changing fasteners/tube resolution only on the moving batch is visually negligible at 60 FPS.
+- Reusable `Builder` vertex capacity is reserved from the previous frame's dynamic counts, eliminating per-frame vector growth/reallocation.
+
+The log adds `visual_dynamic_lod=`. Measured V8 full-quality interactive benchmark (8 s, 8 threads, ignored `captures/perf-check/`):
+
+- `profile_build_ms` **~2.3 ms** (previously 16-18 ms), `render_cpu_ms_avg` **~5.0 ms** (previously 20-21 ms), `gpu_frame_ms_avg` ~6.7 ms, `fps` **59.99**, `fps_1pct_low` **52.8**, `frame_ms_p99` **18.9 ms**. A 10-thread run reached 58.97 FPS with lower 1% low (30.9), so 8 workers is the recommended desktop setting on this hybrid CPU while testing heavy scenes.
+
+This is a presentation/performance-only change; CPU tests, geometry/part metrics and zero-load parity are unchanged.

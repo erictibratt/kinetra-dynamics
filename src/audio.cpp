@@ -710,7 +710,20 @@ void Acoustics::initialize(int sampleRate, double listenerDistance, double liste
     }
     exhaust_[0].seed = 0x1f123bb5u;
     exhaust_[1].seed = 0x6a09e667u;
+    // Waveguide-only overrun detail control: during low-load deceleration
+    // through ~2000-2500 RPM the passive pipe network leaves excess 1-4 kHz
+    // detail exposed as the low-frequency exhaust pulses weaken. Smoothly
+    // trim only that high band while the engine is decelerating under closed
+    // throttle; acceleration, high RPM, steady idle/cruise and every
+    // non-waveguide source remain bit-identically untouched.
+    waveguideLowCoefficient_ = 1.0 - std::exp(-pi2 * 350.0 / sampleRate_);
+    waveguideHfSmooth_ = 1.0 - std::exp(-1.0 / (sampleRate_ * 0.12));
+    waveguideHfTarget_ = 1.0;
+    previousRpm_ = 0.0;
     for (auto& channel : exhaust_) {
+        channel.waveguideLowpass = 0.0;
+        channel.waveguideHfGain = 1.0;
+        channel.waveguideHfInitialized = false;
         const double sourceCutoff = waveguide_ ? std::min(options_.exhaustInputCutoffHz,
             0.85 * waveguide_->planarLimitHz()) : options_.exhaustInputCutoffHz;
         channel.inputLowpass.setCutoff(sourceCutoff, sampleRate_);
@@ -1178,6 +1191,18 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
     // running exhaust in smoothly. If the first state is already running
     // (steady-state tests or warm sessions), open immediately.
     const double rpmNow = std::abs(state.rpm());
+    if (exhaustSource_ == ExhaustSource::waveguide) {
+        const double rpmRate = previousRpm_ > 0.0 ? (rpmNow - previousRpm_) / std::max(dt, 1e-9) : 0.0;
+        const double decel = std::clamp((-rpmRate - 150.0) / 450.0, 0.0, 1.0);
+        const double rpmLow = std::clamp((2500.0 - rpmNow) / 500.0, 0.0, 1.0);
+        const double load = std::clamp(std::max(state.pedal, state.throttle), 0.0, 1.0);
+        const double closedThrottle = std::clamp((0.25 - load) / 0.25, 0.0, 1.0);
+        const double trim = decel * rpmLow * closedThrottle;
+        waveguideHfTarget_ = 1.0 - trim * 0.92;
+    } else {
+        waveguideHfTarget_ = 1.0;
+    }
+    previousRpm_ = rpmNow;
     if (!stateGate) {
         if (firstUpdate_) {
             firstUpdate_ = false;
@@ -1440,7 +1465,20 @@ AudioFrames Acoustics::update(const EngineState& state, AudioMix layers, AudioSt
             std::array<float, 2> preIrBank{}, postIrBank{}, inputFiltered{};
             for (int bank = 0; bank < 2; ++bank) {
                 auto& channel = exhaust_[bank];
-                const double smoothed = channel.inputLowpass.process(bankFiltered[bank]);
+                double smoothed = channel.inputLowpass.process(bankFiltered[bank]);
+                if (waveguideMode) {
+                    if (!channel.waveguideHfInitialized) {
+                        channel.waveguideLowpass = smoothed;
+                        channel.waveguideHfGain = waveguideHfTarget_;
+                        channel.waveguideHfInitialized = true;
+                    }
+                    channel.waveguideLowpass += (smoothed - channel.waveguideLowpass)
+                        * waveguideLowCoefficient_;
+                    channel.waveguideHfGain += (waveguideHfTarget_ - channel.waveguideHfGain)
+                        * waveguideHfSmooth_;
+                    const double high = smoothed - channel.waveguideLowpass;
+                    smoothed = channel.waveguideLowpass + high * channel.waveguideHfGain;
+                }
                 inputFiltered[bank] = static_cast<float>(smoothed);
                 channel.staticDelay[channel.staticWrite] = static_cast<float>(smoothed);
                 const double delayed = readRing(channel.staticDelay, channel.staticWrite, exhaustDelaySamples_[bank]);

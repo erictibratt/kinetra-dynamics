@@ -241,6 +241,19 @@ visual::VehicleVisualLod vehicleVisualLodForQuality(GraphicsQuality quality) {
         default: return visual::VehicleVisualLod::full;
     }
 }
+// Static geometry is cached once, but the animated vehicle batch is rebuilt
+// every frame on the CPU. Keep full static detail while using the reduced
+// dynamic batch for high/ultra so frame-time stays dominated by rendering,
+// not per-frame bolt/segment generation on the moving parts.
+visual::VehicleVisualLod vehicleDynamicVisualLodForQuality(GraphicsQuality quality) {
+    switch (quality) {
+        case GraphicsQuality::low: return visual::VehicleVisualLod::minimal;
+        case GraphicsQuality::medium:
+        case GraphicsQuality::high:
+        case GraphicsQuality::ultra:
+        default: return visual::VehicleVisualLod::reduced;
+    }
+}
 } // namespace
 
 const char* sceneVertexShader = R"GLSL(#version 330 core
@@ -1566,12 +1579,16 @@ public:
 
         ensureCarStaticMeshes(frame.visual);
         Builder carOpaque, carTransparent, worldOpaque, worldTransparent, hud, ghostBuilder;
+        carOpaque.vertices.reserve(lastDynamicOpaqueVertices_);
+        carTransparent.vertices.reserve(lastDynamicTransparentVertices_);
         hud.vertices.reserve(4096);
         hud.textVertices.reserve(24576);
         const auto buildStart = Clock::now();
         buildVehicleVisualDynamic(config_, frame.vehicle, frame.engine, frame.surface, frame.visual,
                                   visualWheelAngle_, carOpaque, carTransparent, visualMetrics_,
-                                  vehicleVisualLodForQuality(quality_));
+                                  vehicleDynamicVisualLodForQuality(quality_));
+        lastDynamicOpaqueVertices_ = std::max(lastDynamicOpaqueVertices_, carOpaque.vertices.size());
+        lastDynamicTransparentVertices_ = std::max(lastDynamicTransparentVertices_, carTransparent.vertices.size());
         frameUprightTransforms_ = visualMetrics_.uprightTransforms;
         frameWheelTransforms_ = visualMetrics_.wheelTransforms;
         contactNormal_ = visualMetrics_.contactNormal;
@@ -1771,6 +1788,7 @@ public:
     int visualCollectorCount{},visualPrimaryCount{};
     VehicleVisualMetrics visualMetrics_{};
     std::size_t visualPartCount_{}, visualMaterialCount_{};
+    std::size_t lastDynamicOpaqueVertices_{}, lastDynamicTransparentVertices_{};
     std::size_t visualStaticVertices_{}, visualWheelVertices_{}, visualTireVertices_{}, visualCaliperVertices_{};
     double gpuFrameMs{}, gpuFrameMsAvg{}, gpuFrameMsMax{};
     int gpuFrameSamples{};
@@ -4387,6 +4405,7 @@ private:
             << "\nvisual_tire_vertices=" << (renderer_ ? renderer_->visualTireVertices_ : 0)
             << "\nvisual_caliper_vertices=" << (renderer_ ? renderer_->visualCaliperVertices_ : 0)
             << "\nvisual_lod=" << visual::vehicleVisualLodName(vehicleVisualLodForQuality(options_.quality))
+            << "\nvisual_dynamic_lod=" << visual::vehicleVisualLodName(vehicleDynamicVisualLodForQuality(options_.quality))
             << "\nprofile_build_ms=" << (renderer_ ? renderer_->profileBuildMs : 0.0)
             << "\nprofile_shadow_ms=" << (renderer_ ? renderer_->profileShadowMs : 0.0)
             << "\nprofile_scene_ms=" << (renderer_ ? renderer_->profileSceneMs : 0.0)

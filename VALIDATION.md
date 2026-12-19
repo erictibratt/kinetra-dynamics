@@ -1163,3 +1163,7 @@ no external assets/textures were added.
   cascade assumes vehicle/local geometry within its bounds; shared-host
   capture retries due to transient scheduling contention were discarded in
   favor of the clean sequential runs above. `out/` was not changed/installed.
+
+### Runtime performance and waveguide low-RPM conditioning (2026-12-19)
+
+Renderer-only dynamic-LOD decoupling plus reserved dynamic vertex capacity in `src/drive_desktop.cpp` reduced the animated-batch build from ~16-18 ms to ~2.3-2.8 ms per frame; V8 full-quality interactive benchmark (8 s, 8 threads, isolated-enough run in ignored `captures/perf-check/`) measured 59.99 FPS (`fps_1pct_low` 52.8, `frame_ms_p99` 18.9 ms, `render_cpu_ms_avg` 5.0 ms, GPU ~6.7 ms) versus ~44-45 FPS before; `visual_dynamic_lod=reduced` is logged while static `visual_lod=full` and geometry counts are unchanged. The waveguide source remains opt-in; a narrow overrun-only 350 Hz-split HF trim (8% residual) in `src/audio.cpp` tames the scratchy 1-4 kHz residual under closed-throttle deceleration below 2500 RPM while leaving acceleration/high RPM/steady idle and all non-waveguide audio (including default PCM hashes) unchanged. Full CPU tests and zero-load trace parity are reported in the build log; details in `VEHICLE_VISUALS.md` and `AUDIO_WAVEGUIDE.md`.

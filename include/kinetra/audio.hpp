@@ -372,6 +372,8 @@ private:
         int staticWrite{}, spatialWrite{}, jitterWrite{};
         double dc{}, previousInput{}, airNoise{}, jitterNoise{};
         double jetNoise{}, jetNoiseWeight{}, jetNoiseAmplitude{}, jetCutoff{};
+        double waveguideLowpass{}, waveguideHfGain{1.0};
+        bool waveguideHfInitialized{};
         std::uint32_t seed{};
         std::uint64_t noiseGridIndex{};
         double noiseGridPrev{}, noiseGridNext{};
@@ -443,6 +445,8 @@ private:
     bool attackAngleValid_{false};
     double limiterActivity_{};
     double effectiveAgcWeight_{1.0};
+    double waveguideLowCoefficient_{}, waveguideHfSmooth_{}, waveguideHfTarget_{1.0};
+    double previousRpm_{};
     std::array<std::array<Path, 2>, 2> exhaustDirect_{}, exhaustGround_{};
     std::array<std::array<double, 2>, 2> exhaustCosTheta_{};
     std::array<std::array<double, 2>, 2> exhaustDirectivity_{};
