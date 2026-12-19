@@ -202,3 +202,80 @@ forms, and joints are reduced-detail representations.
 - Fresh five-preset six-second engine-camera captures in ignored `captures/phase1-integration/` pass `scripts/validate_vehicle_geometry.py`: V8 `8/2` primaries/collectors, gap `9.00 mm`, bend `53.35 mm`; V8 single `8/2`, `9.00 mm`, `53.35 mm`; boxer6 `6/2`, `4.35 mm`, `55.21 mm`; inline4 `4/1`, `11.53 mm`, `46.34 mm`; inline6 `6/2`, `11.43 mm`, `46.08 mm`; all `59.99-60.01 FPS`, zero error, audio default logs `audio_gate=state audio_propagation=path`.
 - Performance caveat: V8 engine-camera captures on this shared host reported physics pacing `0.932-0.939x` and `96-97` starved audio blocks, while V8 single-intake, boxer6, inline4 and inline6 reported `1.000x` and `0` starved; the geometry checker still passed. Recheck V8 desktop pacing in an isolated session before treating it as a geometry/performance regression.
 - Default acoustic chain remains the conservative legacy-anchored preset (`audioDefaultOptions()`); geometry work is visual-only and does not alter the CFD pipe network or acoustic routing.
+
+## Phase 0 renderer-independent visual model extraction (2026-12-19)
+
+The exposed vehicle geometry builders were extracted from `src/drive_desktop.cpp`
+into the renderer-independent `kinetra::visual` module in
+`include/kinetra/vehicle_visual_model.hpp` and `src/vehicle_visual_model.cpp`
+(compiled into `kinetra_core`, no OpenGL or Windows dependency).
+`VisualEngineInfo`, `VisualPartDescriptor`, `VehicleVisualMetrics`,
+`VehicleVisualStaticMeshes`, the visual math/`Builder`/`Color` types,
+`vehicleVisualMaterialIds()`, `makeVisualEngineInfo()`,
+`vehicleVisualPartDescriptors()`, `buildVehicleVisualStatic()` and
+`buildVehicleVisualDynamic()` are public CPU-side APIs; `drive_desktop.cpp`
+only uploads the resulting vertex buffers and logs the new metrics.
+
+### Part, material and build contract
+
+- The material IDs are `aluminium`, `cast_aluminium`, `cast_iron`, `steel`,
+  `stainless_exhaust`, `titanium`, `rubber`, `carbon_fibre`, `bronze`,
+  `chrome`, `glass`, `paint_clearcoat`, `ceramic_brake` and `heat_wrap`
+  (14 IDs). Every part descriptor's material must be one of these.
+- Part descriptors carry a unique `id`, an empty or resolved `parent`, a
+  pivot and axis in chassis-local SI units, and an `animated` flag. Engine
+  piston/rod/cam/valve/runner/header descriptor counts follow
+  `info.count` (two cams and two valves per cylinder). The default AWD V8 has
+  123 descriptors; RWD omits the propshaft (120 descriptors) and FWD omits
+  the rear two halfshafts (121 descriptors); AWD has four halfshafts, while
+  RWD and FWD have two driven halfshafts.
+- `buildVehicleVisualStatic()` produces deterministic opaque, transparent,
+  wheel, tire and caliper buffers plus header clearance, minimum bend radius,
+  primary and collector counts and wheel-pose metrics. Two builds on the same
+  configuration produce identical vertex counts, identical vertex bytes
+  (`memcmp`) and identical header metrics.
+- `buildVehicleVisualDynamic()` consumes `VehicleState`, `EngineState`,
+  `Track::Surface` and visual wheel angles. It reports wheel-center,
+  steering and camber errors, upright/wheel transforms and contact normals;
+  wheel transforms respond to changed visual wheel angles.
+
+### Validation and measurements
+
+- New CTest target `kinetra_visual_tests` (`tests/visual_model.cpp`, test
+  name `visual_model`) receives the `configs` directory and checks all five
+  engine presets (`v8`, `v8-single-intake`, `boxer6`, `inline4`, `inline6`)
+  across AWD/RWD/FWD using `loadConfig`, `geometry`,
+  `makeVisualEngineInfo`, `defaultDrivePreset` and `loadDrivePreset`. It
+  validates required part IDs, uniqueness, parent resolution, finite
+  pivots/axes, material membership, cylinder descriptor counts, layout
+  propshaft/halfshaft rules, deterministic static builds, finite vertex data,
+  header clearance `> 2 mm` (all presets are `>= 4.35 mm`), bend radius,
+  preset primary/collector counts `8/2, 8/2, 6/2, 4/1, 6/2`, non-empty
+  builders, dynamic wheel tolerances and wheel-transform angle response.
+  Targeted run: 15/15 preset/layout combinations passed in 1.47 s.
+- CPU build/tests:
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 211.86 s, `vehicle_physics` 1.49 s,
+  `visual_model` 1.47 s, `engine_operations` 6.96 s; total 221.79 s).
+- Zero-load trace parity:
+  `build/release/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase0-zero-load.csv`
+  produced `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`.
+- Five three-second, ten-thread engine-camera autopilot captures in
+  `captures/phase0-verified` pass `python scripts/validate_vehicle_geometry.py captures/phase0-verified`.
+  Header clearance/bend/primaries/collectors match `captures/phase0-baseline`
+  exactly for all five presets: V8 and V8 single `9.00 mm` / `53.35 mm`
+  `8/2`; boxer6 `4.35 mm` / `55.21 mm` `6/2`; inline4 `11.53 mm` /
+  `46.34 mm` `4/1`; inline6 `11.43 mm` / `46.08 mm` `6/2`. Captures at
+  60.34–60.39 FPS, physics `0.9998–1.000x`, zero audio starvation.
+  New log fields: parts 123/123/107/88/107, materials 14 for all, static
+  vertices 250656/248976/199344/143784/191760, wheel 13620, tire 23184,
+  caliper 864.
+- Checker note: part and static-vertex counts scale with cylinder count, so
+  the literal V8 `>= 100` parts and `> 200000` static vertices thresholds
+  cannot hold for boxer6/inline4/inline6. The validator keeps those exact
+  bounds for V8/V8-single-intake and uses cylinder-aware bounds for the
+  smaller presets (`>= 100` parts and `> 190000` static vertices for
+  boxer6/inline6; `>= 80` and `> 140000` for inline4), while material/wheel/
+  tire/caliper bounds remain uniform. Logs without the new fields remain
+  accepted for backward compatibility.

@@ -13,6 +13,24 @@ PRESETS = {
     "inline6": (6, 2),
 }
 
+# Part descriptors and static engine geometry scale with cylinder count. The
+# 8-cylinder bounds are the Phase 0 reference thresholds; the 6- and
+# 4-cylinder presets enforce equally tight bounds around their smaller meshes.
+VISUAL_PART_MIN = {
+    "v8": 100,
+    "v8-single-intake": 100,
+    "boxer6": 100,
+    "inline4": 80,
+    "inline6": 100,
+}
+VISUAL_STATIC_VERTEX_MIN = {
+    "v8": 200000,
+    "v8-single-intake": 200000,
+    "boxer6": 190000,
+    "inline4": 140000,
+    "inline6": 190000,
+}
+
 
 def read_fields(path):
     return dict(line.split("=", 1) for line in path.read_text(
@@ -57,10 +75,46 @@ def validate(directory, min_fps):
                 raise ValueError(f"{fps:.2f} FPS < {min_fps:g}")
             if not (0 <= center <= 1e-5 and 0 <= steer <= 0.001 and 0 <= camber <= 0.001):
                 raise ValueError("wheel pose tolerance failed")
+            visual_fields = (
+                "visual_part_count", "visual_material_count",
+                "visual_static_vertices", "visual_wheel_vertices",
+                "visual_tire_vertices", "visual_caliper_vertices",
+            )
+            present = [name for name in visual_fields if name in fields]
+            visual_summary = ""
+            if present:
+                if len(present) != len(visual_fields):
+                    missing = ", ".join(name for name in visual_fields if name not in fields)
+                    raise ValueError(f"incomplete visual model log fields (missing {missing})")
+                try:
+                    part_count = int(fields["visual_part_count"])
+                    material_count = int(fields["visual_material_count"])
+                    static_vertices = int(fields["visual_static_vertices"])
+                    wheel_vertices = int(fields["visual_wheel_vertices"])
+                    tire_vertices = int(fields["visual_tire_vertices"])
+                    caliper_vertices = int(fields["visual_caliper_vertices"])
+                except ValueError as error:
+                    raise ValueError(f"invalid visual model log field: {error}") from error
+                if part_count < VISUAL_PART_MIN[preset]:
+                    raise ValueError(f"visual part count {part_count} < {VISUAL_PART_MIN[preset]}")
+                if material_count != 14:
+                    raise ValueError(f"visual material count {material_count} != 14")
+                if static_vertices <= VISUAL_STATIC_VERTEX_MIN[preset]:
+                    raise ValueError(f"visual static vertices {static_vertices} <= "
+                                     f"{VISUAL_STATIC_VERTEX_MIN[preset]}")
+                if wheel_vertices <= 10000:
+                    raise ValueError(f"visual wheel vertices {wheel_vertices} <= 10000")
+                if tire_vertices <= 20000:
+                    raise ValueError(f"visual tire vertices {tire_vertices} <= 20000")
+                if caliper_vertices <= 500:
+                    raise ValueError(f"visual caliper vertices {caliper_vertices} <= 500")
+                visual_summary = (f", parts {part_count}, materials {material_count}, "
+                                  f"static {static_vertices}, wheel {wheel_vertices}, "
+                                  f"tire {tire_vertices}, caliper {caliper_vertices}")
             print(f"{preset:16} {primaries}/{collectors} primary/collector, "
                   f"gap {gap*1000:5.2f} mm, bend {bend*1000:5.2f} mm, "
                   f"{fps:5.2f} FPS, physics {fields['physics_factor']}x, "
-                  f"audio starvation {fields['audio_underrun_blocks']}")
+                  f"audio starvation {fields['audio_underrun_blocks']}{visual_summary}")
         except (OSError, KeyError, ValueError) as error:
             failures.append(f"{preset}: {error}")
     for failure in failures:
