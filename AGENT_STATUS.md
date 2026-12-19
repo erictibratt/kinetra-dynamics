@@ -1,10 +1,10 @@
 # Agentstatus
 
-Uppdaterad: 2026-12-19 11:43
+Uppdaterad: 2026-12-19 12:31
 
-Master: `23b0d3a` Integrate live driver-assist toggles in HUD and CLI
+Master: `8ff853c` Integrate steering, tire, track and suspension physics fixes
 
-19 agenter: 18 klara/integrerade, 1 aktiva, 0 ovriga
+19 agenter: 19 klara/integrerade, 0 aktiva, 0 ovriga
 
 | # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
 |---:|---|---|---|---|---|---|---|
@@ -26,6 +26,6 @@ Master: `23b0d3a` Integrate live driver-assist toggles in HUD and CLI
 | 16 | Vehicle geometry phase 1 (Codex) | Refine connected exposed vehicle frame and engine-specific exhaust visual geometry with geometry validation script | Klar - integrerad | codex/vehicle-geometry-phase1 | 4998ab1 Refine connected vehicle frame and engine-specific exhaust geometry | vehicle-geometry-phase1 |  |
 | 17 | Steering and 3D vehicle physics audit | Read-only analysis of steering, suspension/damping/roll, tire slip/peak grip, Ackermann, input system and validation gaps with prioritized improvement proposals | Klar - read-only | - | - | - |  |
 | 18 | Assist toggles UI and CLI | Add live HUD selector/menu and CLI options to toggle TC/ABS/ESC/steering assist/auto-hold/idle assist while preserving defaults and existing behavior | Klar - integrerad | agent18/assist-toggles | f7a7025 Add live driver-assist toggles to HUD, CLI and DriveSession | assist-toggles |  |
-| 19 | Steering and vehicle physics fixes | Fix confirmed steering/vehicle/tire/track/input defects from the physics audit and implement verified reduced-order realism improvements with tests | Aktiv - ej integrerad | agent19/physics-fixes | 59d1cb5 Mark steering audit done and track assist toggle agent | physics-fixes | 25 andrade filer |
+| 19 | Steering and vehicle physics fixes | Fix confirmed steering/vehicle/tire/track/input defects from the physics audit and implement verified reduced-order realism improvements with tests | Klar - integrerad | agent19/physics-fixes | d2b4df8 Fix steering, tire, track and suspension physics defects | physics-fixes |  |
 
 Genereras med `./scripts/agent_status.ps1 -WriteMarkdown`; manifestet finns i `agents-status.json`.

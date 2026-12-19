@@ -140,7 +140,7 @@
       "task": "Fix confirmed steering/vehicle/tire/track/input defects from the physics audit and implement verified reduced-order realism improvements with tests",
       "branch": "agent19/physics-fixes",
       "worktree": "physics-fixes",
-      "status": "active"
+      "status": "done"
     }
   ]
 }
