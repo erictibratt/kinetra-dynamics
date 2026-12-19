@@ -4591,6 +4591,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             else if (flag == L"--audio-candidate-resonance") options.audio = audioCandidateResonanceOptions();
             else if (flag == L"--audio-candidate-attack") options.audio = audioCandidateAttackOptions();
             else if (flag == L"--audio-candidate-dynamics") options.audio = audioCandidateDynamicsOptions();
+            else if (flag == L"--audio-candidate-resonance-gentle")
+                options.audio = audioCandidateResonanceGentleOptions();
+            else if (flag == L"--audio-candidate-attack-gentle")
+                options.audio = audioCandidateAttackGentleOptions();
+            else if (flag == L"--audio-candidate-dynamics-gentle")
+                options.audio = audioCandidateDynamicsGentleOptions();
+            else if (flag == L"--audio-candidate-spectral")
+                options.audio = audioCandidateSpectralOptions();
         }
         auto applyAssistFlag = [&](const std::wstring& option) {
             for (const auto& info : driveAssistPresets) {
@@ -4616,7 +4624,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             if (option == L"--autopilot") { options.autopilot = true; continue; }
             if (option == L"--audio-legacy" || option == L"--audio-candidate" || option == L"--audio-candidate-full"
                 || option == L"--audio-candidate-resonance" || option == L"--audio-candidate-attack"
-                || option == L"--audio-candidate-dynamics") { continue; }
+                || option == L"--audio-candidate-dynamics"
+                || option == L"--audio-candidate-resonance-gentle"
+                || option == L"--audio-candidate-attack-gentle"
+                || option == L"--audio-candidate-dynamics-gentle"
+                || option == L"--audio-candidate-spectral") { continue; }
             if (option == L"--cuda") { options.cuda = true; continue; }
             if (option == L"--dct") { options.gearbox = GearboxType::dct; options.gearboxExplicit = true; continue; }
             if (option == L"--manual") { options.gearbox = GearboxType::manual; options.gearboxExplicit = true; continue; }

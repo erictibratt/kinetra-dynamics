@@ -429,6 +429,35 @@ AudioOptions audioCandidateDynamicsOptions() {
     return options;
 }
 
+AudioOptions audioCandidateResonanceGentleOptions() {
+    AudioOptions options = audioDefaultOptions();
+    options.proceduralMode430GainDb = candidateResonanceGentleMode430GainDb;
+    options.proceduralMode430QScale = candidateResonanceGentleMode430QScale;
+    return options;
+}
+
+AudioOptions audioCandidateAttackGentleOptions() {
+    AudioOptions options = audioDefaultOptions();
+    options.exhaustAttackGain = candidateAttackGentleGain;
+    return options;
+}
+
+AudioOptions audioCandidateDynamicsGentleOptions() {
+    AudioOptions options = audioDefaultOptions();
+    options.agcCorrectionWeight = candidateDynamicsGentleAgcWeight;
+    options.agcLimiterStabilize = true;
+    return options;
+}
+
+AudioOptions audioCandidateSpectralOptions() {
+    AudioOptions options = audioCandidateResonanceGentleOptions();
+    options.exhaustAttackGain = candidateAttackGentleGain;
+    // Legacy dynamics stay untouched: weight 1.0 (default), stabilization off.
+    options.agcCorrectionWeight = 1.0;
+    options.agcLimiterStabilize = false;
+    return options;
+}
+
 bool parseMasteringMode(std::string_view text, MasteringMode& mode) {
     if (text == "legacy") { mode = MasteringMode::legacy; return true; }
     if (text == "fixed" || text == "fixed-gain") { mode = MasteringMode::fixedGain; return true; }

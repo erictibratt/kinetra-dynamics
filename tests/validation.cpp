@@ -5603,6 +5603,323 @@ void audioPhaseACandidates(const std::filesystem::path& configDir) {
     }
 }
 
+void audioPhaseBGentleCandidates(const std::filesystem::path& configDir) {
+    const auto v8 = loadConfig(configDir / "v8.json");
+    const auto inline4 = loadConfig(configDir / "inline4.json");
+    const auto inline6 = loadConfig(configDir / "inline6.json");
+    const auto boxer6 = loadConfig(configDir / "boxer6.json");
+    constexpr double dt48 = 1.0 / 48000.0;
+    auto makeState = [](double rpm, double time, int cylinders) {
+        EngineState state;
+        state.cylinderCount = cylinders;
+        for (int i = 0; i < cylinders; ++i)
+            state.cylinderBank[static_cast<std::size_t>(i)] = (cylinders <= 4) ? 0 : (i < cylinders / 2 ? 0 : 1);
+        state.exhaustRunnerLength = 0.48;
+        state.exhaustTailLength = 1.24;
+        state.exhaustOutletRadius = 0.031;
+        state.omega = rpm * 2.0 * pi / 60.0;
+        state.time = time;
+        return state;
+    };
+    struct RenderResult {
+        std::vector<AudioFrame> frames;
+        double peak{};
+        double rms{};
+        double hfRatio{};
+        double band430Ratio{};
+        AudioDiagnostics diagnostics;
+    };
+    auto runAudio = [&](const EngineConfig& cfg, const AudioOptions& options, int frames, int cylinders,
+                        bool burningEvents, double pressureScale = 1.0, bool limiterActive = false) {
+        Acoustics mixer(cfg, 48000, 1.65, 0.0, options);
+        EngineState state = makeState(4000.0, dt48, cylinders);
+        state.engineFlagsValid = true;
+        state.ignitionOn = true;
+        state.running = true;
+        state.fuelEnabled = true;
+        state.pedal = 0.55;
+        state.throttle = 0.55;
+        RenderResult result;
+        result.frames.reserve(static_cast<std::size_t>(frames));
+        std::vector<double> measuredMono;
+        measuredMono.reserve(static_cast<std::size_t>(frames));
+        double peak = 0.0, squares = 0.0, hfEnergy = 0.0, totalEnergy = 0.0;
+        int measured = 0;
+        double previousMono = 0.0;
+        bool hasPrevious = false;
+        for (int i = 0; i < frames; ++i) {
+            for (int c = 0; c < cylinders; ++c) {
+                const double phaseValue = 0.5 * c;
+                state.exhaustRunnerPressure[static_cast<std::size_t>(c)] = pressureScale * (
+                    1800.0 * std::sin(2.0 * pi * 100.0 * state.time + phaseValue)
+                    + 1200.0 * std::sin(2.0 * pi * 400.0 * state.time + 1.5 * phaseValue)
+                    + 800.0 * std::sin(2.0 * pi * 1200.0 * state.time + 0.5 * phaseValue));
+            }
+            if (burningEvents) {
+                for (int c = 0; c < cylinders; ++c) {
+                    const int offset = c * 17;
+                    state.cylinderBurning[static_cast<std::size_t>(c)] = ((i + offset) % 240) < 24;
+                }
+            }
+            state.limiter = limiterActive;
+            const auto output = mixer.update(state, AudioMix{true, true, true, true});
+            for (int f = 0; f < output.count; ++f) {
+                const auto& frame = output.values[static_cast<std::size_t>(f)];
+                result.frames.push_back(frame);
+                if (i >= frames / 2) {
+                    peak = std::max({peak, double(std::abs(frame.left)), double(std::abs(frame.right))});
+                    squares += 0.5 * (frame.left * frame.left + frame.right * frame.right);
+                    ++measured;
+                    const double mono = 0.5 * (frame.left + frame.right);
+                    measuredMono.push_back(mono);
+                    if (hasPrevious) {
+                        const double diff = mono - previousMono;
+                        hfEnergy += diff * diff;
+                        totalEnergy += mono * mono;
+                    }
+                    previousMono = mono;
+                    hasPrevious = true;
+                }
+            }
+            state.time += dt48;
+            state.angle = wrap(state.angle + state.omega * dt48, cycle);
+        }
+        result.peak = peak;
+        result.rms = measured > 0 ? std::sqrt(squares / measured) : 0.0;
+        result.hfRatio = hfEnergy / std::max(1e-30, totalEnergy);
+        // Narrow 420-445 Hz band energy relative to the full measured mono window,
+        // evaluated with a Hann window at 1 Hz resolution around 430 Hz.
+        if (measuredMono.size() >= 4800) {
+            const std::size_t n = measuredMono.size();
+            std::vector<double> windowed(n);
+            double windowedEnergy = 0.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double window = 0.5 - 0.5 * std::cos(2.0 * pi * i / (n - 1));
+                windowed[i] = measuredMono[i] * window;
+                windowedEnergy += windowed[i] * windowed[i];
+            }
+            double bandEnergy = 0.0;
+            for (int hz = 420; hz <= 445; ++hz) {
+                double re = 0.0, im = 0.0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    const double angle = 2.0 * pi * hz * i / 48000.0;
+                    re += windowed[i] * std::cos(angle);
+                    im -= windowed[i] * std::sin(angle);
+                }
+                bandEnergy += re * re + im * im;
+            }
+            result.band430Ratio = bandEnergy / std::max(1e-30, windowedEnergy * n);
+        }
+        result.diagnostics = mixer.diagnostics();
+        return result;
+    };
+    const auto sameFrames = [](const std::vector<AudioFrame>& a, const std::vector<AudioFrame>& b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (a[i].left != b[i].left || a[i].right != b[i].right) return false;
+        return true;
+    };
+    // Preset composition, neutral defaults, Phase A preservation and validation.
+    {
+        const auto defaults = audioDefaultOptions();
+        const auto resonanceGentle = audioCandidateResonanceGentleOptions();
+        const auto attackGentle = audioCandidateAttackGentleOptions();
+        const auto dynamicsGentle = audioCandidateDynamicsGentleOptions();
+        const auto spectral = audioCandidateSpectralOptions();
+        check(candidateResonanceGentleMode430GainDb == -3.0
+              && candidateResonanceGentleMode430QScale == 0.85
+              && candidateAttackGentleGain == 7.0
+              && candidateDynamicsGentleAgcWeight == 0.75
+              && candidateResonanceMode430GainDb == -4.5
+              && candidateResonanceMode430QScale == 0.75
+              && candidateAttackGain == 10.0
+              && candidateDynamicsAgcWeight == 0.5,
+              "Phase B constants preserve Phase A reference values");
+        check(resonanceGentle.proceduralMode430GainDb == -3.0
+              && resonanceGentle.proceduralMode430QScale == 0.85
+              && resonanceGentle.exhaustAttackGain == 0.0
+              && resonanceGentle.agcCorrectionWeight == 1.0
+              && !resonanceGentle.agcLimiterStabilize
+              && resonanceGentle.startupGate == defaults.startupGate
+              && resonanceGentle.propagation == defaults.propagation,
+              "resonance-gentle composes only gentle 430 Hz modal controls");
+        check(attackGentle.exhaustAttackGain == 7.0
+              && attackGentle.proceduralMode430GainDb == 0.0
+              && attackGentle.proceduralMode430QScale == 1.0
+              && attackGentle.agcCorrectionWeight == 1.0
+              && !attackGentle.agcLimiterStabilize
+              && attackGentle.startupGate == defaults.startupGate,
+              "attack-gentle composes only the gentler firing-event detail gain");
+        check(dynamicsGentle.agcCorrectionWeight == 0.75
+              && dynamicsGentle.agcLimiterStabilize
+              && dynamicsGentle.proceduralMode430GainDb == 0.0
+              && dynamicsGentle.exhaustAttackGain == 0.0
+              && dynamicsGentle.startupGate == defaults.startupGate,
+              "dynamics-gentle composes weight 0.75 with limiter stabilization");
+        check(spectral.proceduralMode430GainDb == -3.0
+              && spectral.proceduralMode430QScale == 0.85
+              && spectral.exhaustAttackGain == 7.0
+              && spectral.agcCorrectionWeight == 1.0
+              && !spectral.agcLimiterStabilize
+              && spectral.startupGate == defaults.startupGate
+              && spectral.propagation == defaults.propagation,
+              "spectral combo equals resonance-gentle plus attack-gentle with legacy dynamics");
+        AudioOptions manualCombo = audioCandidateResonanceGentleOptions();
+        manualCombo.exhaustAttackGain = candidateAttackGentleGain;
+        manualCombo.agcCorrectionWeight = 1.0;
+        manualCombo.agcLimiterStabilize = false;
+        check(manualCombo.proceduralMode430GainDb == spectral.proceduralMode430GainDb
+              && manualCombo.proceduralMode430QScale == spectral.proceduralMode430QScale
+              && manualCombo.exhaustAttackGain == spectral.exhaustAttackGain
+              && manualCombo.agcCorrectionWeight == spectral.agcCorrectionWeight
+              && manualCombo.agcLimiterStabilize == spectral.agcLimiterStabilize,
+              "spectral combo matches explicit gentle flag composition");
+        // Individual fields after a gentle preset still override cleanly.
+        AudioOptions override = spectral;
+        override.exhaustAttackGain = 0.0;
+        check(override.proceduralMode430GainDb == -3.0
+              && override.proceduralMode430QScale == 0.85
+              && override.exhaustAttackGain == 0.0,
+              "individual flag overrides apply on top of a Phase B preset");
+        bool allAccepted = true;
+        try {
+            for (const auto& options : {resonanceGentle, attackGentle, dynamicsGentle, spectral})
+                validateAudioOptions(options);
+        } catch (...) { allAccepted = false; }
+        check(allAccepted, "all Phase B presets pass option validation");
+        const auto rejected = [](const AudioOptions& options) {
+            try { validateAudioOptions(options); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        AudioOptions bad = resonanceGentle;
+        bad.proceduralMode430GainDb = -24.5;
+        check(rejected(bad), "reject out-of-range resonance-gentle modal gain");
+        bad = resonanceGentle;
+        bad.proceduralMode430QScale = 0.05;
+        check(rejected(bad), "reject out-of-range resonance-gentle Q scale");
+        bad = dynamicsGentle;
+        bad.agcCorrectionWeight = 1.1;
+        check(rejected(bad), "reject out-of-range dynamics-gentle AGC weight");
+        bad = attackGentle;
+        bad.exhaustAttackGain = 65.0;
+        check(rejected(bad), "reject out-of-range attack-gentle gain");
+        bad = spectral;
+        bad.proceduralMode430GainDb = std::numeric_limits<double>::quiet_NaN();
+        check(rejected(bad), "reject NaN spectral preset override");
+    }
+    // Default remains bit-identical and untouched by Phase B neutral fields.
+    {
+        const auto standard = audioCandidateOptions();
+        const auto neutral = audioDefaultOptions();
+        const auto first = runAudio(v8, standard, 1200, 8, true);
+        const auto second = runAudio(v8, neutral, 1200, 8, true);
+        check(sameFrames(first.frames, second.frames)
+              && first.peak == second.peak && first.rms == second.rms,
+              "default audio remains bit-identical with Phase B presets present");
+    }
+    // Resonance-gentle sits between default and Phase A strong attenuation.
+    {
+        const auto standard = audioCandidateOptions();
+        const auto gentle = audioCandidateResonanceGentleOptions();
+        const auto strong = audioCandidateResonanceOptions();
+        const auto baseRun = runAudio(v8, standard, 24000, 8, false);
+        const auto gentleRun = runAudio(v8, gentle, 24000, 8, false);
+        const auto gentleRepeat = runAudio(v8, gentle, 24000, 8, false);
+        const auto strongRun = runAudio(v8, strong, 24000, 8, false);
+        metric("resonance gentle 430 ratio", gentleRun.band430Ratio);
+        metric("resonance strong 430 ratio", strongRun.band430Ratio);
+        metric("default 430 ratio", baseRun.band430Ratio);
+        check(sameFrames(gentleRun.frames, gentleRepeat.frames)
+              && std::isfinite(gentleRun.peak) && gentleRun.peak < 1.0 && gentleRun.rms > 0.0,
+              "resonance-gentle is deterministic and bounded");
+        check(gentleRun.band430Ratio < baseRun.band430Ratio
+              && strongRun.band430Ratio < gentleRun.band430Ratio,
+              "resonance-gentle attenuates 430 Hz less than Phase A resonance");
+    }
+    // Attack-gentle injects less detail than Phase A gain 10 and equals gain 7.
+    {
+        const auto gentle = audioCandidateAttackGentleOptions();
+        const auto strong = audioCandidateAttackOptions();
+        const auto gentleRun = runAudio(v8, gentle, 2400, 8, true);
+        const auto gentleRepeat = runAudio(v8, gentle, 2400, 8, true);
+        const auto strongRun = runAudio(v8, strong, 2400, 8, true);
+        AudioOptions explicitGain = audioCandidateOptions();
+        explicitGain.exhaustAttackGain = 7.0;
+        const auto explicitRun = runAudio(v8, explicitGain, 2400, 8, true);
+        metric("attack gentle rms", gentleRun.diagnostics.attackRms);
+        metric("attack strong rms", strongRun.diagnostics.attackRms);
+        check(sameFrames(gentleRun.frames, gentleRepeat.frames)
+              && sameFrames(gentleRun.frames, explicitRun.frames)
+              && gentleRun.diagnostics.attackEvents > 0
+              && gentleRun.diagnostics.attackRms > 0.0
+              && gentleRun.diagnostics.attackRms < strongRun.diagnostics.attackRms
+              && gentleRun.hfRatio > 0.0 && gentleRun.hfRatio < strongRun.hfRatio
+              && gentleRun.peak < 1.0,
+              "attack-gentle is deterministic, bounded and below Phase A attack injection");
+    }
+    // Dynamics-gentle level spread sits between default and Phase A weight 0.5.
+    {
+        const auto standard = audioCandidateOptions();
+        const auto gentle = audioCandidateDynamicsGentleOptions();
+        const auto strong = audioCandidateDynamicsOptions();
+        const auto span = [&](const AudioOptions& options) {
+            const auto high = runAudio(v8, options, 24000, 8, false, 1.0);
+            const auto low = runAudio(v8, options, 24000, 8, false, 0.25);
+            return 20.0 * std::log10(std::max(1e-30, high.rms) / std::max(1e-30, low.rms));
+        };
+        const double defaultSpan = span(standard);
+        const double gentleSpan = span(gentle);
+        const double strongSpan = span(strong);
+        metric("dynamics default level span db", defaultSpan);
+        metric("dynamics gentle level span db", gentleSpan);
+        metric("dynamics strong level span db", strongSpan);
+        const auto gentleRun = runAudio(v8, gentle, 24000, 8, false);
+        const auto gentleRepeat = runAudio(v8, gentle, 24000, 8, false);
+        check(sameFrames(gentleRun.frames, gentleRepeat.frames)
+              && gentleRun.diagnostics.effectiveAgcWeight == 0.75
+              && defaultSpan < gentleSpan && gentleSpan < strongSpan
+              && std::isfinite(gentleRun.peak) && gentleRun.peak < 1.0,
+              "dynamics-gentle level spread lies between default and Phase A weight 0.5");
+        const auto stabilized = runAudio(v8, gentle, 24000, 8, false, 1.0, true);
+        const auto strongStabilized = runAudio(v8, strong, 24000, 8, false, 1.0, true);
+        check(stabilized.diagnostics.effectiveAgcWeight > 0.95
+              && stabilized.diagnostics.effectiveAgcWeight >= strongStabilized.diagnostics.effectiveAgcWeight
+              && stabilized.diagnostics.effectiveAgcWeight <= 1.0
+              && stabilized.peak < 1.0,
+              "dynamics-gentle limiter stabilization converges toward legacy AGC");
+    }
+    // Combo-spectral equals both gentle controls combined with legacy dynamics,
+    // is deterministic/bounded across topologies, and all gentle presets bound overload.
+    {
+        const auto spectral = audioCandidateSpectralOptions();
+        AudioOptions manual = audioCandidateResonanceGentleOptions();
+        manual.exhaustAttackGain = candidateAttackGentleGain;
+        const auto first = runAudio(v8, spectral, 2400, 8, true);
+        const auto repeat = runAudio(v8, spectral, 2400, 8, true);
+        const auto manualRun = runAudio(v8, manual, 2400, 8, true);
+        check(sameFrames(first.frames, repeat.frames)
+              && sameFrames(first.frames, manualRun.frames)
+              && first.diagnostics.attackEvents > 0
+              && std::isfinite(first.peak) && first.peak < 1.0 && first.rms > 0.0,
+              "spectral combo render matches explicit resonance-gentle + attack-gentle");
+        for (const auto& [config, cylinders] : std::array<std::pair<EngineConfig, int>, 4>{
+                 std::pair{v8, 8}, std::pair{inline4, 4}, std::pair{inline6, 6}, std::pair{boxer6, 6}}) {
+            const auto result = runAudio(config, spectral, 1200, cylinders, true);
+            check(std::isfinite(result.peak) && result.peak > 0.0 && result.peak < 1.0
+                  && result.diagnostics.attackEvents > 0 && result.diagnostics.finite,
+                  "spectral combo works across engine topologies");
+        }
+        for (const auto& options : {audioCandidateResonanceGentleOptions(),
+                                    audioCandidateAttackGentleOptions(),
+                                    audioCandidateDynamicsGentleOptions(), spectral}) {
+            const auto overload = runAudio(v8, options, 600, 8, true, 1.0e6);
+            check(std::isfinite(overload.peak) && overload.peak < 0.98
+                  && overload.diagnostics.finite,
+                  "Phase B preset soft limiter bounds overload");
+        }
+    }
+}
+
 void engineEventFlags(const std::filesystem::path& configDir) {
     const auto cfg = loadConfig(configDir / "v8.json");
     Engine engine(cfg);
@@ -5847,6 +6164,7 @@ int main(int argc, char** argv) {
             audioRealismCandidates(std::filesystem::path(argv[1]).parent_path());
             audioFidelityExperiments(std::filesystem::path(argv[1]).parent_path());
             audioPhaseACandidates(std::filesystem::path(argv[1]).parent_path());
+            audioPhaseBGentleCandidates(std::filesystem::path(argv[1]).parent_path());
             engineEventFlags(std::filesystem::path(argv[1]).parent_path());
             replayAndGhost();
             drivePresets(std::filesystem::path(argv[1]).parent_path() / "r8-oval.json");

@@ -401,6 +401,14 @@ int run(int argc, char** argv) {
         else if (flag == "--audio-candidate-resonance") audioOptions = audioCandidateResonanceOptions();
         else if (flag == "--audio-candidate-attack") audioOptions = audioCandidateAttackOptions();
         else if (flag == "--audio-candidate-dynamics") audioOptions = audioCandidateDynamicsOptions();
+        else if (flag == "--audio-candidate-resonance-gentle")
+            audioOptions = audioCandidateResonanceGentleOptions();
+        else if (flag == "--audio-candidate-attack-gentle")
+            audioOptions = audioCandidateAttackGentleOptions();
+        else if (flag == "--audio-candidate-dynamics-gentle")
+            audioOptions = audioCandidateDynamicsGentleOptions();
+        else if (flag == "--audio-candidate-spectral")
+            audioOptions = audioCandidateSpectralOptions();
     }
     std::optional<double> targetRpm, pedal;
     AudioMix mix;
@@ -414,6 +422,7 @@ int run(int argc, char** argv) {
                          "            [--noise legacy|state] [--exhaust-ir procedural|dry] [--notches all|none|half|first]\n"
                          "            [--directivity] [--rate-hardening]\n"
                          "            [--audio-legacy|--audio-candidate|--audio-candidate-full|--audio-candidate-resonance|--audio-candidate-attack|--audio-candidate-dynamics]\n"
+                         "            [--audio-candidate-resonance-gentle|--audio-candidate-attack-gentle|--audio-candidate-dynamics-gentle|--audio-candidate-spectral]\n"
                          "            [--audio-diagnostics]\n"
                          "            [--exhaust-gain G] [--outlet-gain G] [--jet-gain G] [--intake-gain G]\n"
                          "            [--agc-correction W] [--agc-base-gain G]\n"
@@ -459,7 +468,9 @@ int run(int argc, char** argv) {
         if (key == "--agc-limiter-stabilize") { audioOptions.agcLimiterStabilize = true; continue; }
         if (key == "--audio-legacy" || key == "--audio-candidate" || key == "--audio-candidate-full"
             || key == "--audio-candidate-resonance" || key == "--audio-candidate-attack"
-            || key == "--audio-candidate-dynamics") { continue; }
+            || key == "--audio-candidate-dynamics" || key == "--audio-candidate-resonance-gentle"
+            || key == "--audio-candidate-attack-gentle" || key == "--audio-candidate-dynamics-gentle"
+            || key == "--audio-candidate-spectral") { continue; }
         if (key == "--audio-diagnostics") { audioDiagnostics = true; continue; }
         if (key == "--wav-f32") { wavFloat = true; continue; }
         {

@@ -44,6 +44,12 @@ inline constexpr double candidateResonanceMode430GainDb = -4.5;
 inline constexpr double candidateResonanceMode430QScale = 0.75;
 inline constexpr double candidateDynamicsAgcWeight = 0.5;
 inline constexpr double candidateAttackGain = 10.0;
+// Phase B gentler listening defaults (all opt-in; Phase A presets and the
+// neutral AudioOptions{} defaults are unchanged).
+inline constexpr double candidateResonanceGentleMode430GainDb = -3.0;
+inline constexpr double candidateResonanceGentleMode430QScale = 0.85;
+inline constexpr double candidateDynamicsGentleAgcWeight = 0.75;
+inline constexpr double candidateAttackGentleGain = 7.0;
 
 struct AudioOptions {
     MasteringMode mastering{MasteringMode::legacy};
@@ -137,6 +143,16 @@ void validateAudioOptions(const AudioOptions& options);
 [[nodiscard]] AudioOptions audioCandidateResonanceOptions();
 [[nodiscard]] AudioOptions audioCandidateAttackOptions();
 [[nodiscard]] AudioOptions audioCandidateDynamicsOptions();
+// Phase B gentler listening presets (each starts from audioDefaultOptions()):
+//  - resonance-gentle: 430 Hz mode -3.0 dB, Q scale 0.85.
+//  - attack-gentle: firing-event detail gain 7.0 (Phase A upper bound 10.0).
+//  - dynamics-gentle: weighted AGC 0.75 with limiter stabilization.
+//  - spectral: first combined candidate, resonance-gentle + attack-gentle with
+//    legacy dynamics (AGC weight 1.0, limiter stabilization off).
+[[nodiscard]] AudioOptions audioCandidateResonanceGentleOptions();
+[[nodiscard]] AudioOptions audioCandidateAttackGentleOptions();
+[[nodiscard]] AudioOptions audioCandidateDynamicsGentleOptions();
+[[nodiscard]] AudioOptions audioCandidateSpectralOptions();
 
 // Read-only diagnostics for A/B measurements and validation.
 struct AudioDiagnostics {
