@@ -2196,6 +2196,389 @@ void driveSession(const EngineConfig& cfg) {
           "drive session runs on elevated banked 3D surface");
 }
 
+void driveAssistToggles(const EngineConfig& cfg) {
+    // Catalog, defaults, parser and rejection coverage.
+    check(driveAssistPresets.size() == driveAssistCount && driveAssistCount == 6,
+          "assist catalog exposes six existing systems");
+    bool uniqueIds = true;
+    for (std::size_t i = 0; i < driveAssistPresets.size(); ++i) {
+        const auto& info = driveAssistPresets[i];
+        uniqueIds = uniqueIds && !info.id.empty() && !info.label.empty()
+            && !info.shortLabel.empty() && !info.description.empty();
+        DriveAssist parsed{};
+        check(parseDriveAssist(info.id, parsed) && parsed == info.assist,
+              "assist catalog id resolves");
+        for (std::size_t j = i + 1; j < driveAssistPresets.size(); ++j)
+            uniqueIds = uniqueIds && driveAssistPresets[j].id != info.id
+                && driveAssistPresets[j].shortLabel != info.shortLabel;
+    }
+    check(uniqueIds, "assist catalog ids and short labels are unique");
+    DriveAssist parsedAssist{};
+    check(parseDriveAssist("TC", parsedAssist) && parsedAssist == DriveAssist::tractionControl
+          && parseDriveAssist("Anti-Lock-Brakes", parsedAssist) && parsedAssist == DriveAssist::antiLockBrakes
+          && parseDriveAssist("stability", parsedAssist) && parsedAssist == DriveAssist::stabilityAssist
+          && parseDriveAssist("steering", parsedAssist) && parsedAssist == DriveAssist::steeringYawRateAssist
+          && parseDriveAssist("autohold", parsedAssist) && parsedAssist == DriveAssist::autoHold
+          && parseDriveAssist("idle-governor", parsedAssist) && parsedAssist == DriveAssist::idleAssist,
+          "assist parser accepts case-insensitive canonical ids and aliases");
+    check(!parseDriveAssist("unknown-assist", parsedAssist) && !parseDriveAssist("", parsedAssist),
+          "assist parser rejects unknown names");
+    bool enabled = false;
+    check(parseDriveAssistToggle("TC=On", parsedAssist, enabled)
+          && parsedAssist == DriveAssist::tractionControl && enabled
+          && parseDriveAssistToggle("idle-assist=OFF", parsedAssist, enabled)
+          && parsedAssist == DriveAssist::idleAssist && !enabled
+          && parseDriveAssistToggle("auto-hold=on", parsedAssist, enabled)
+          && parsedAssist == DriveAssist::autoHold && enabled,
+          "assist NAME=on|off parser handles case and both values");
+    for (const std::string_view invalid : {"tc=maybe", "tc=", "=on", "tc", "unknown=on", "tc=on=off", "abs=2"}) {
+        bool rejected = !parseDriveAssistToggle(invalid, parsedAssist, enabled);
+        check(rejected, "assist NAME=on|off parser rejects invalid declarations");
+    }
+    const DriveAssistSettings defaults;
+    check(defaults.tractionControl && defaults.antiLockBrakes && defaults.stabilityAssist
+          && defaults.steeringYawRateAssist && defaults.autoHold && defaults.idleAssist,
+          "all six assist defaults are enabled");
+    const DriveOptions defaultOptions;
+    check(defaultOptions.tractionControl && defaultOptions.antiLockBrakes
+          && defaultOptions.stabilityAssist && defaultOptions.steeringYawRateAssist
+          && defaultOptions.autoHold && defaultOptions.idleAssist,
+          "DriveOptions defaults keep all assists enabled");
+    DriveAssistSettings toggled;
+    for (const auto& info : driveAssistPresets) {
+        setDriveAssistEnabled(toggled, info.assist, false);
+        check(!driveAssistEnabled(toggled, info.assist), "assist settings toggle each system off");
+        setDriveAssistEnabled(toggled, info.assist, true);
+        check(driveAssistEnabled(toggled, info.assist), "assist settings toggle each system on");
+    }
+    DriveOptions baseOptions;
+    baseOptions.threads = defaultWorkerCount();
+    {
+        DriveOptions withOptions = baseOptions;
+        withOptions.tractionControl = false;
+        withOptions.stabilityAssist = false;
+        withOptions.idleAssist = false;
+        DriveSession initial(cfg, {}, {}, defaultTrackConfig(), withOptions);
+        const auto telemetry = initial.telemetry();
+        check(!initial.assistEnabled(DriveAssist::tractionControl)
+              && initial.assistEnabled(DriveAssist::antiLockBrakes)
+              && !initial.assistEnabled(DriveAssist::stabilityAssist)
+              && initial.assistEnabled(DriveAssist::steeringYawRateAssist)
+              && initial.assistEnabled(DriveAssist::autoHold)
+              && !initial.assistEnabled(DriveAssist::idleAssist)
+              && !telemetry.assistTractionControl && telemetry.assistAntiLockBrakes
+              && !telemetry.assistStability && telemetry.assistSteeringYawRate
+              && telemetry.assistAutoHold && !telemetry.assistIdle,
+              "DriveOptions initial assist states propagate to session and telemetry");
+        DriveAssistSettings off;
+        off.tractionControl = off.antiLockBrakes = off.stabilityAssist = false;
+        off.steeringYawRateAssist = off.autoHold = off.idleAssist = false;
+        initial.setAssists(off);
+        check(initial.assists() == off && !initial.telemetry().assistAutoHold,
+              "runtime setAssists updates all six flags atomically");
+        initial.setAssists(DriveAssistSettings{});
+        check(initial.assists() == DriveAssistSettings{}, "runtime assists round-trip");
+    }
+
+    // Idle assist: drive-mode governor target (1.08 * idle) vs standalone idle
+    // target through the same normalized PI controller.
+    auto runIdle = [&](bool idleAssist) {
+        DriveOptions options = baseOptions;
+        options.idleAssist = idleAssist;
+        DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+        for (int i = 0; i < 800; ++i) session.advance(DriverInput{}, 0.005);
+        const auto telemetry = session.telemetry();
+        check(telemetry.engineRunning && telemetry.assistIdle == idleAssist,
+              "idle assist scenario keeps engine running and reports toggle state");
+        check(session.engine().profile().retries == 0, "idle assist scenario numerical stability");
+        return telemetry.rpm;
+    };
+    const double idleRpmAssist = runIdle(true);
+    const double idleRpmNoAssist = runIdle(false);
+    metric("assist idle on RPM", idleRpmAssist);
+    metric("assist idle off RPM", idleRpmNoAssist);
+    check(idleRpmAssist > idleRpmNoAssist + 25.0
+          && idleRpmNoAssist > 0.85 * cfg.idleRpm && idleRpmAssist < 1.35 * cfg.idleRpm,
+          "idle assist changes drive idle governor target deterministically");
+
+    // Auto-hold: a short low-speed pulse leaves the car rolling below the
+    // 0.45 m/s hold threshold; auto-hold stops/holds it, off keeps rolling.
+    struct AutoHoldResult { double speed{}, distance{}, x{}, y{}; bool holding{}; };
+    auto runAutoHoldPulse = [&](bool autoHold) {
+        DriveOptions options = baseOptions;
+        options.autoHold = autoHold;
+        DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+        for (int i = 0; i < 360; ++i) session.advance(DriverInput{}, 0.005);
+        DriverInput pulse;
+        pulse.throttle = 0.06;
+        for (int i = 0; i < 60; ++i) session.advance(pulse, 0.005);
+        const double startX = session.vehicleState().x;
+        const double startY = session.vehicleState().y;
+        for (int i = 0; i < 400; ++i) session.advance(DriverInput{}, 0.005);
+        const auto telemetry = session.telemetry();
+        check(session.engine().profile().retries == 0, "auto-hold scenario numerical stability");
+        return AutoHoldResult{telemetry.speed,
+                              std::hypot(session.vehicleState().x - startX,
+                                         session.vehicleState().y - startY),
+                              session.vehicleState().x, session.vehicleState().y,
+                              telemetry.autoHolding};
+    };
+    const auto holdOn = runAutoHoldPulse(true);
+    const auto holdOff = runAutoHoldPulse(false);
+    metric("assist auto-hold on speed m/s", holdOn.speed);
+    metric("assist auto-hold off speed m/s", holdOff.speed);
+    metric("assist auto-hold on coast distance m", holdOn.distance);
+    metric("assist auto-hold off coast distance m", holdOff.distance);
+    check(holdOn.holding && holdOn.speed < 1e-3 && holdOn.distance < 0.15
+          && !holdOff.holding && holdOff.speed > 0.2 && holdOff.distance > 0.4,
+          "auto-hold stops and holds low-speed roll; off allows continued rolling");
+
+    // Traction control: RWD full-throttle launch after warm idle. Off permits
+    // higher driven-wheel slip and slower acceleration.
+    DrivelineConfig rwd;
+    rwd.layout = DriveLayout::rearWheelDrive;
+    struct TractionResult { double maxRearSlip{}, speedKmh{}, rpm{}; };
+    auto runTraction = [&](bool tractionControl) {
+        DriveOptions options = baseOptions;
+        options.tractionControl = tractionControl;
+        DriveSession session(cfg, rwd, {}, defaultTrackConfig(), options);
+        for (int i = 0; i < 360; ++i) session.advance(DriverInput{}, 0.005);
+        DriverInput launch;
+        launch.throttle = 1.0;
+        TractionResult result;
+        for (int i = 0; i < 400; ++i) {
+            session.advance(launch, 0.005);
+            const auto telemetry = session.telemetry();
+            result.maxRearSlip = std::max({result.maxRearSlip,
+                std::abs(telemetry.wheelSlipRatio[rearLeft]),
+                std::abs(telemetry.wheelSlipRatio[rearRight])});
+            check(telemetry.assistTractionControl == tractionControl,
+                  "traction-control scenario reports toggle state");
+        }
+        const auto telemetry = session.telemetry();
+        result.speedKmh = telemetry.speedKmh;
+        result.rpm = telemetry.rpm;
+        check(std::isfinite(telemetry.speedKmh) && std::isfinite(telemetry.rpm)
+              && session.engine().profile().retries == 0,
+              "traction-control scenario finite with no retries");
+        return result;
+    };
+    const auto tractionOn = runTraction(true);
+    const auto tractionOff = runTraction(false);
+    metric("assist TC on max rear slip", tractionOn.maxRearSlip);
+    metric("assist TC off max rear slip", tractionOff.maxRearSlip);
+    metric("assist TC on launch speed km/h", tractionOn.speedKmh);
+    metric("assist TC off launch speed km/h", tractionOff.speedKmh);
+    check(tractionOff.maxRearSlip > tractionOn.maxRearSlip + 0.15
+          && tractionOn.speedKmh > tractionOff.speedKmh + 1.0,
+          "traction control limits driven-wheel slip and improves launch");
+
+    // ABS: full-throttle run then full brake. Off locks the wheels (slip near
+    // -1, wheel spin near zero); on modulates brake release and keeps rolling.
+    struct BrakeResult { double minSlip{}, finalSpeedKmh{}, finalOmega{}; };
+    auto runBraking = [&](bool antiLockBrakes) {
+        DriveOptions options = baseOptions;
+        options.antiLockBrakes = antiLockBrakes;
+        DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+        for (int i = 0; i < 360; ++i) session.advance(DriverInput{}, 0.005);
+        DriverInput launch;
+        launch.throttle = 1.0;
+        for (int i = 0; i < 600; ++i) session.advance(launch, 0.005);
+        DriverInput braking;
+        braking.brake = 1.0;
+        BrakeResult result;
+        result.minSlip = 1e9;
+        for (int i = 0; i < 300; ++i) {
+            session.advance(braking, 0.005);
+            const auto telemetry = session.telemetry();
+            for (const double slip : telemetry.wheelSlipRatio)
+                result.minSlip = std::min(result.minSlip, slip);
+            check(telemetry.assistAntiLockBrakes == antiLockBrakes,
+                  "ABS scenario reports toggle state");
+        }
+        const auto telemetry = session.telemetry();
+        result.finalSpeedKmh = telemetry.speedKmh;
+        for (const double omega : telemetry.wheelOmega)
+            result.finalOmega = std::max(result.finalOmega, std::abs(omega));
+        check(std::isfinite(telemetry.speedKmh) && session.engine().profile().retries == 0,
+              "ABS scenario finite with no retries");
+        return result;
+    };
+    const auto absOn = runBraking(true);
+    const auto absOff = runBraking(false);
+    metric("assist ABS on minimum slip", absOn.minSlip);
+    metric("assist ABS off minimum slip", absOff.minSlip);
+    metric("assist ABS on final speed km/h", absOn.finalSpeedKmh);
+    metric("assist ABS off final speed km/h", absOff.finalSpeedKmh);
+    metric("assist ABS on final max wheel omega rad/s", absOn.finalOmega);
+    metric("assist ABS off final max wheel omega rad/s", absOff.finalOmega);
+    check(absOn.minSlip > -0.5 && absOff.minSlip < -0.9
+          && absOn.finalOmega > 1.0 && absOff.finalOmega < 0.2
+          && std::abs(absOn.finalSpeedKmh - absOff.finalSpeedKmh) > 2.0,
+          "ABS off allows wheel lock/spin-down and changes braking response");
+
+    // Steering yaw-rate assist and ESC: same corner entry with each system
+    // individually disabled. Steering off zeroes yaw target/trim but keeps
+    // speed-sensitive feedforward steering. ESC off never activates
+    // stabilityActive and removes the yaw-error brake vectoring.
+    struct CornerResult {
+        double finalSteerAngle{}, finalYaw{}, finalSpeedKmh{}, finalLateral{}, finalLatAccel{};
+        double maxAbsYawTarget{}, maxAbsTrim{};
+        bool sawStabilityActive{}, sawSteeringActive{};
+        bool finite{true};
+    };
+    auto runCorner = [&](bool steeringYawAssist, bool stabilityAssist) {
+        DriveOptions options = baseOptions;
+        options.steeringYawRateAssist = steeringYawAssist;
+        options.stabilityAssist = stabilityAssist;
+        DriveSession session(cfg, {}, {}, defaultTrackConfig(), options);
+        for (int i = 0; i < 360; ++i) session.advance(DriverInput{}, 0.005);
+        DriverInput launch;
+        launch.throttle = 1.0;
+        for (int i = 0; i < 280; ++i) session.advance(launch, 0.005);
+        DriverInput corner;
+        corner.throttle = 0.3;
+        corner.steer = 1.0;
+        CornerResult result;
+        for (int i = 0; i < 240; ++i) {
+            session.advance(corner, 0.005);
+            const auto telemetry = session.telemetry();
+            if (!steeringYawAssist)
+                check(telemetry.yawRateTarget == 0.0 && telemetry.steeringTrim == 0.0,
+                      "steering yaw assist off removes yaw-target trim every step");
+            result.maxAbsYawTarget = std::max(result.maxAbsYawTarget, std::abs(telemetry.yawRateTarget));
+            result.maxAbsTrim = std::max(result.maxAbsTrim, std::abs(telemetry.steeringTrim));
+            result.sawStabilityActive = result.sawStabilityActive || telemetry.stabilityActive;
+            result.sawSteeringActive = result.sawSteeringActive || telemetry.yawRateTarget != 0.0;
+            result.finite = result.finite && std::isfinite(telemetry.steeringAngle)
+                && std::isfinite(telemetry.lateralAcceleration) && std::isfinite(telemetry.speed);
+            check(telemetry.assistSteeringYawRate == steeringYawAssist
+                  && telemetry.assistStability == stabilityAssist,
+                  "corner scenario reports steering/ESC toggle state");
+        }
+        const auto telemetry = session.telemetry();
+        result.finalSteerAngle = telemetry.steeringAngle;
+        result.finalYaw = session.vehicleState().yaw;
+        result.finalSpeedKmh = telemetry.speedKmh;
+        result.finalLateral = session.vehicleState().vy;
+        result.finalLatAccel = telemetry.lateralAcceleration;
+        result.finite = result.finite && session.engine().profile().retries == 0;
+        return result;
+    };
+    const auto cornerDefault = runCorner(true, true);
+    const auto cornerNoSteer = runCorner(false, true);
+    const auto cornerNoEsc = runCorner(true, false);
+    metric("assist default max yaw target rad/s", cornerDefault.maxAbsYawTarget);
+    metric("assist default max steering trim rad", cornerDefault.maxAbsTrim);
+    metric("assist steering-off final wheel angle deg", cornerNoSteer.finalSteerAngle / degrees);
+    metric("assist steering-on final wheel angle deg", cornerDefault.finalSteerAngle / degrees);
+    metric("assist steering-on vs off yaw delta rad",
+           cornerDefault.finalYaw - cornerNoSteer.finalYaw);
+    metric("assist ESC default saw active", cornerDefault.sawStabilityActive ? 1.0 : 0.0);
+    metric("assist ESC-off saw active", cornerNoEsc.sawStabilityActive ? 1.0 : 0.0);
+    metric("assist ESC on vs off yaw delta rad", cornerDefault.finalYaw - cornerNoEsc.finalYaw);
+    check(cornerDefault.finite && cornerNoSteer.finite && cornerNoEsc.finite,
+          "assist corner scenarios finite with no retries");
+    check(cornerDefault.maxAbsYawTarget > 0.02 && cornerDefault.maxAbsTrim > 1e-4
+          && cornerNoSteer.maxAbsYawTarget == 0.0 && cornerNoSteer.maxAbsTrim == 0.0
+          && std::abs(cornerNoSteer.finalSteerAngle) > 0.05
+          && std::abs(cornerDefault.finalSteerAngle - cornerNoSteer.finalSteerAngle) > 0.01
+          && std::abs(cornerDefault.finalYaw - cornerNoSteer.finalYaw) > 0.01,
+          "steering yaw-rate assist off removes yaw-target trim while feedforward steering remains");
+    check(cornerDefault.sawStabilityActive && !cornerNoEsc.sawStabilityActive
+          && std::abs(cornerDefault.finalYaw - cornerNoEsc.finalYaw) > 0.01
+          && std::abs(cornerDefault.finalLatAccel - cornerNoEsc.finalLatAccel) > 0.1,
+          "ESC off disables stability brake vectoring and changes corner response");
+
+    // Live runtime toggle mid-drive: changing assists between advance() calls
+    // preserves time, position, gear, engine and drivetrain state exactly and
+    // repeated identical toggle schedules remain bit-identical.
+    DriveSession liveA(cfg, {}, {}, defaultTrackConfig(), baseOptions);
+    DriveSession liveB(cfg, {}, {}, defaultTrackConfig(), baseOptions);
+    DriverInput warm;
+    for (int i = 0; i < 360; ++i) {
+        liveA.advance(warm, 0.005);
+        liveB.advance(warm, 0.005);
+    }
+    DriverInput drive;
+    drive.throttle = 0.65;
+    drive.steer = 0.15;
+    for (int i = 0; i < 120; ++i) {
+        liveA.advance(drive, 0.005);
+        liveB.advance(drive, 0.005);
+    }
+    const double beforeTime = liveA.time();
+    const auto beforeVehicle = liveA.vehicleState();
+    const auto beforeEngine = liveA.engineState();
+    const int beforeGear = liveA.gear();
+    const auto beforeOutput = liveA.drivelineOutput();
+    check(beforeTime > 2.0 && std::abs(beforeVehicle.x + 70.0) > 0.5 && liveA.gear() >= 1,
+          "live toggle baseline is moving mid-session");
+    const std::array<DriveAssist, driveAssistCount> toggleOrder{
+        DriveAssist::tractionControl, DriveAssist::antiLockBrakes,
+        DriveAssist::stabilityAssist, DriveAssist::steeringYawRateAssist,
+        DriveAssist::autoHold, DriveAssist::idleAssist};
+    DriveAssistSettings liveSettings;
+    for (const auto assist : toggleOrder) {
+        setDriveAssistEnabled(liveSettings, assist, false);
+        liveA.setAssistEnabled(assist, false);
+        liveB.setAssistEnabled(assist, false);
+        check(!liveA.assistEnabled(assist) && liveA.assists() == liveSettings,
+              "runtime assist toggle updates state without advance");
+    }
+    const auto afterToggleTelemetry = liveA.telemetry();
+    check(liveA.time() == beforeTime
+          && liveA.vehicleState().x == beforeVehicle.x
+          && liveA.vehicleState().y == beforeVehicle.y
+          && liveA.vehicleState().yaw == beforeVehicle.yaw
+          && liveA.gear() == beforeGear
+          && liveA.engineState().rpm() == beforeEngine.rpm()
+          && liveA.engineState().angle == beforeEngine.angle
+          && liveA.drivelineOutput().clutchTorque == beforeOutput.clutchTorque
+          && !afterToggleTelemetry.assistTractionControl
+          && !afterToggleTelemetry.assistAntiLockBrakes
+          && !afterToggleTelemetry.assistStability
+          && !afterToggleTelemetry.assistSteeringYawRate
+          && !afterToggleTelemetry.assistAutoHold
+          && !afterToggleTelemetry.assistIdle,
+          "runtime assist toggle preserves session state and updates telemetry flags");
+    for (int i = 0; i < 120; ++i) {
+        liveA.advance(drive, 0.005);
+        liveB.advance(drive, 0.005);
+    }
+    // Toggle three systems back on at another mid-drive point.
+    for (const auto assist : {DriveAssist::tractionControl, DriveAssist::antiLockBrakes,
+                              DriveAssist::stabilityAssist}) {
+        setDriveAssistEnabled(liveSettings, assist, true);
+        liveA.setAssistEnabled(assist, true);
+        liveB.setAssistEnabled(assist, true);
+    }
+    for (int i = 71; i >= 0; --i) {
+        if (i == 35) {
+            liveA.setAssists(DriveAssistSettings{});
+            liveB.setAssists(DriveAssistSettings{});
+        }
+        liveA.advance(drive, 0.005);
+        liveB.advance(drive, 0.005);
+    }
+    const auto finalA = liveA.telemetry();
+    const auto finalB = liveB.telemetry();
+    check(liveA.time() == liveB.time() && liveA.time() > beforeTime + 0.9
+          && liveA.vehicleState().x == liveB.vehicleState().x
+          && liveA.vehicleState().y == liveB.vehicleState().y
+          && liveA.vehicleState().yaw == liveB.vehicleState().yaw
+          && finalA.rpm == finalB.rpm && finalA.gear == finalB.gear
+          && finalA.steeringAngle == finalB.steeringAngle
+          && finalA.steeringTrim == finalB.steeringTrim
+          && finalA.yawRateTarget == finalB.yawRateTarget
+          && finalA.wheelDriveTorque == finalB.wheelDriveTorque
+          && finalA.assistTractionControl && finalA.assistAntiLockBrakes
+          && finalA.assistStability && finalA.assistSteeringYawRate
+          && finalA.assistAutoHold && finalA.assistIdle
+          && liveA.engine().profile().retries == 0,
+          "runtime assist toggle schedules are bit-identical across repeated sessions");
+}
+
 void keyboardInputErgonomics() {
     constexpr double twoPi = 6.283185307179586476925286766559;
     bool invalidConfig = false;
@@ -5199,6 +5582,7 @@ int main(int argc, char** argv) {
             idleGovernorPresets(std::filesystem::path(argv[1]).parent_path());
             shiftSchedule(std::filesystem::path(argv[1]).parent_path());
             driveSession(loadConfig(argv[1]));
+            driveAssistToggles(loadConfig(argv[1]));
             keyboardDriveIntegration(loadConfig(argv[1]));
             keyboardManualLaunchTest(loadConfig(argv[1]));
             geometryFlow();

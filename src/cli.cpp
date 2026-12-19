@@ -102,7 +102,7 @@ void driveTraceHeader(std::ostream& out) {
            "steer_angle_deg,lateral_m_s2,lateral_limit_m_s2,front_slip_deg,"
            "slip_ratio_fl,slip_ratio_fr,slip_ratio_rl,slip_ratio_rr,"
            "lateral_force_fl_n,lateral_force_fr_n,lateral_force_rl_n,lateral_force_rr_n,"
-           "driveline_layout\n";
+           "driveline_layout,assist_tc,assist_abs,assist_esc,assist_steering,assist_auto_hold,assist_idle\n";
 }
 
 void driveTraceRow(std::ostream& out, const DriveSession& session) {
@@ -130,7 +130,13 @@ void driveTraceRow(std::ostream& out, const DriveSession& session) {
         << telemetry.lateralLimit << ',' << telemetry.frontSlipAngle / degrees << ','
         << vehicle.slipRatio[0] << ',' << vehicle.slipRatio[1] << ',' << vehicle.slipRatio[2] << ',' << vehicle.slipRatio[3] << ','
         << vehicle.lateralForce[0] << ',' << vehicle.lateralForce[1] << ',' << vehicle.lateralForce[2] << ',' << vehicle.lateralForce[3] << ','
-        << driveLayoutId(session.driveline().config().layout) << '\n';
+        << driveLayoutId(session.driveline().config().layout) << ','
+        << (telemetry.assistTractionControl ? 1 : 0) << ','
+        << (telemetry.assistAntiLockBrakes ? 1 : 0) << ','
+        << (telemetry.assistStability ? 1 : 0) << ','
+        << (telemetry.assistSteeringYawRate ? 1 : 0) << ','
+        << (telemetry.assistAutoHold ? 1 : 0) << ','
+        << (telemetry.assistIdle ? 1 : 0) << '\n';
 }
 
 struct AudioStemWriters {
@@ -203,7 +209,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
              std::filesystem::path irFile, AudioOptions audioOptions, AudioMix mix, int rate, double listener,
              bool audioDiagnostics, bool profileEngine, bool wavFloat, std::filesystem::path recordReplay,
              std::filesystem::path playReplay, std::filesystem::path ghostFile, GearboxType gearbox,
-             TrackId track, std::filesystem::path stemDir) {
+             TrackId track, std::filesystem::path stemDir, DriveAssistSettings assists) {
     Replay playback;
     const bool playing = !playReplay.empty();
     if (playing) playback = loadReplay(playReplay);
@@ -217,6 +223,12 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     options.cuda = cuda;
     options.engineProfiling = profileEngine;
     options.seededBestLap = ghost.lapTime;
+    options.tractionControl = assists.tractionControl;
+    options.antiLockBrakes = assists.antiLockBrakes;
+    options.stabilityAssist = assists.stabilityAssist;
+    options.steeringYawRateAssist = assists.steeringYawRateAssist;
+    options.autoHold = assists.autoHold;
+    options.idleAssist = assists.idleAssist;
     DriveSession session(std::move(cfg), std::move(preset.driveline), std::move(preset.vehicle),
                          std::move(preset.track), options);
     std::unique_ptr<LapGhostRecorder> ghostRecorder;
@@ -310,6 +322,12 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
               << " gearbox=" << gearboxId(gearbox)
               << " track=" << trackIdName(track)
               << " driveline_layout=" << driveLayoutId(layout)
+              << " assist_tc=" << (assists.tractionControl ? 1 : 0)
+              << " assist_abs=" << (assists.antiLockBrakes ? 1 : 0)
+              << " assist_esc=" << (assists.stabilityAssist ? 1 : 0)
+              << " assist_steering=" << (assists.steeringYawRateAssist ? 1 : 0)
+              << " assist_auto_hold=" << (assists.autoHold ? 1 : 0)
+              << " assist_idle=" << (assists.idleAssist ? 1 : 0)
               << " cells=" << session.engine().cellCount()
               << " backend=" << (cuda ? "cuda" : "cpu")
               << " threads=" << threads << " steps=" << profile.steps
@@ -364,6 +382,8 @@ int run(int argc, char** argv) {
     bool trackExplicit = false;
     DriveLayout driveLayoutChoice = DriveLayout::allWheelDrive;
     bool driveLayoutExplicit = false;
+    DriveAssistSettings assists;
+    bool assistExplicit = false;
     AudioOptions audioOptions = audioDefaultOptions();
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
@@ -393,6 +413,9 @@ int run(int argc, char** argv) {
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--track oval|gp|drag]\n"
                          "            [--driveline awd|rwd|fwd] [--layout awd|rwd|fwd]\n"
+                         "            [--no-tc|--no-abs|--no-esc|--no-steering-assist|--no-auto-hold|--no-idle-assist]\n"
+                         "            [--tc|--abs|--esc|--steering-assist|--auto-hold|--idle-assist]\n"
+                         "            [--assist NAME=on|off] (NAME tc, abs, esc, steering-assist, auto-hold, idle-assist)\n"
                          "            [--gearbox dct|manual|sequential|automatic] [--dct|--manual|--sequential|--automatic]\n"
                          "            [--record-replay FILE] [--play-replay FILE] [--ghost FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
@@ -418,6 +441,26 @@ int run(int argc, char** argv) {
         if (key == "--audio-legacy" || key == "--audio-candidate" || key == "--audio-candidate-full") { continue; }
         if (key == "--audio-diagnostics") { audioDiagnostics = true; continue; }
         if (key == "--wav-f32") { wavFloat = true; continue; }
+        {
+            bool assistFlag = false;
+            for (const auto& info : driveAssistPresets) {
+                const std::string id(info.id);
+                if (key == "--no-" + id) {
+                    setDriveAssistEnabled(assists, info.assist, false);
+                    assistFlag = true;
+                    break;
+                }
+                if (key == "--" + id) {
+                    setDriveAssistEnabled(assists, info.assist, true);
+                    assistFlag = true;
+                    break;
+                }
+            }
+            if (assistFlag) {
+                assistExplicit = true;
+                continue;
+            }
+        }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
@@ -436,6 +479,15 @@ int run(int argc, char** argv) {
             if (!parseDriveLayout(value, driveLayoutChoice))
                 throw std::invalid_argument("expected driveline awd, rwd or fwd");
             driveLayoutExplicit = true;
+        }
+        else if (key == "--assist") {
+            DriveAssist assist{};
+            bool enabled = true;
+            if (!parseDriveAssistToggle(value, assist, enabled))
+                throw std::invalid_argument(
+                    "expected --assist NAME=on|off with NAME tc, abs, esc, steering-assist, auto-hold or idle-assist");
+            setDriveAssistEnabled(assists, assist, enabled);
+            assistExplicit = true;
         }
         else if (key == "--write-preset") writePresetFile = value;
         else if (key == "--record-replay") recordReplayFile = value;
@@ -552,6 +604,8 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("--track requires --drive, --autopilot or --write-preset");
     if (driveLayoutExplicit && !drive && writePresetFile.empty())
         throw std::invalid_argument("--driveline requires --drive, --autopilot or --write-preset");
+    if (assistExplicit && !drive)
+        throw std::invalid_argument("assist options require --drive or --autopilot");
     if ((!recordReplayFile.empty() || !playReplayFile.empty() || !ghostFile.empty()) && !drive)
         throw std::invalid_argument("replay and ghost options require --drive or --autopilot");
     if (!recordReplayFile.empty() && !playReplayFile.empty())
@@ -638,7 +692,7 @@ int run(int argc, char** argv) {
                         wavFile, traceFile, irFile, audioOptions, mix, rate, listener, audioDiagnostics,
                         profileEngine, wavFloat, recordReplayFile, playReplayFile, ghostFile, gearbox,
                         trackExplicit ? trackChoice : (presetFile.empty() ? TrackId::oval : inferTrackId(presetFile)),
-                        stemDir);
+                        stemDir, assists);
     std::optional<DynoHold> dyno;
     if (name == "dyno-hold") {
         if (!targetRpm || !pedal || *targetRpm <= cfg.idleRpm || *targetRpm >= cfg.limitRpm - 180 ||

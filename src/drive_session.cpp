@@ -1,6 +1,7 @@
 #include "kinetra/drive_session.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -101,6 +102,89 @@ bool parseGearbox(std::string_view id, GearboxType& result) {
         }
     }
     return false;
+}
+
+namespace {
+
+std::string lowercaseDriveAssist(std::string_view text) {
+    std::string result;
+    result.reserve(text.size());
+    for (const char ch : text)
+        result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    return result;
+}
+
+} // namespace
+
+bool parseDriveAssist(std::string_view id, DriveAssist& result) {
+    const std::string key = lowercaseDriveAssist(id);
+    for (const auto& preset : driveAssistPresets) {
+        if (preset.id == key) {
+            result = preset.assist;
+            return true;
+        }
+    }
+    if (key == "traction" || key == "traction-control" || key == "tcs") {
+        result = DriveAssist::tractionControl;
+        return true;
+    }
+    if (key == "anti-lock" || key == "anti-lock-brakes" || key == "antilock") {
+        result = DriveAssist::antiLockBrakes;
+        return true;
+    }
+    if (key == "stability" || key == "stability-assist" || key == "esc") {
+        result = DriveAssist::stabilityAssist;
+        return true;
+    }
+    if (key == "steering" || key == "yaw-assist" || key == "steering-yaw" || key == "yaw") {
+        result = DriveAssist::steeringYawRateAssist;
+        return true;
+    }
+    if (key == "autohold" || key == "hold" || key == "auto_hold") {
+        result = DriveAssist::autoHold;
+        return true;
+    }
+    if (key == "idle" || key == "idle-governor" || key == "idle_governor") {
+        result = DriveAssist::idleAssist;
+        return true;
+    }
+    return false;
+}
+
+bool parseDriveAssistToggle(std::string_view text, DriveAssist& assist, bool& enabled) {
+    const auto equals = text.find('=');
+    if (equals == std::string_view::npos || equals == 0 || equals + 1 >= text.size()) return false;
+    DriveAssist parsedAssist{};
+    if (!parseDriveAssist(text.substr(0, equals), parsedAssist)) return false;
+    const std::string value = lowercaseDriveAssist(text.substr(equals + 1));
+    if (value == "on") enabled = true;
+    else if (value == "off") enabled = false;
+    else return false;
+    assist = parsedAssist;
+    return true;
+}
+
+bool driveAssistEnabled(const DriveAssistSettings& settings, DriveAssist assist) noexcept {
+    switch (assist) {
+    case DriveAssist::tractionControl: return settings.tractionControl;
+    case DriveAssist::antiLockBrakes: return settings.antiLockBrakes;
+    case DriveAssist::stabilityAssist: return settings.stabilityAssist;
+    case DriveAssist::steeringYawRateAssist: return settings.steeringYawRateAssist;
+    case DriveAssist::autoHold: return settings.autoHold;
+    case DriveAssist::idleAssist: return settings.idleAssist;
+    }
+    return true;
+}
+
+void setDriveAssistEnabled(DriveAssistSettings& settings, DriveAssist assist, bool enabled) noexcept {
+    switch (assist) {
+    case DriveAssist::tractionControl: settings.tractionControl = enabled; break;
+    case DriveAssist::antiLockBrakes: settings.antiLockBrakes = enabled; break;
+    case DriveAssist::stabilityAssist: settings.stabilityAssist = enabled; break;
+    case DriveAssist::steeringYawRateAssist: settings.steeringYawRateAssist = enabled; break;
+    case DriveAssist::autoHold: settings.autoHold = enabled; break;
+    case DriveAssist::idleAssist: settings.idleAssist = enabled; break;
+    }
 }
 
 double sportLimiterCeilingRpm(const EngineConfig& engineConfig, GearboxType gearbox,
@@ -232,11 +316,43 @@ DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineC
           && options_.vehicleStep >= 1.0 / 30000.0 && options_.vehicleStep <= 0.005
           && std::isfinite(options_.seededBestLap) && options_.seededBestLap >= 0.0))
         throw std::invalid_argument("invalid drive options");
+    DriveAssistSettings initialAssists;
+    initialAssists.tractionControl = options_.tractionControl;
+    initialAssists.antiLockBrakes = options_.antiLockBrakes;
+    initialAssists.stabilityAssist = options_.stabilityAssist;
+    initialAssists.steeringYawRateAssist = options_.steeringYawRateAssist;
+    initialAssists.autoHold = options_.autoHold;
+    initialAssists.idleAssist = options_.idleAssist;
+    setAssists(initialAssists);
     engine_ = std::make_unique<Engine>(std::move(engineConfig));
     if (options_.threads > 0) engine_->setThreadCount(options_.threads);
     if (options_.cuda) engine_->setCuda(true);
     engine_->enableProfiling(options_.engineProfiling);
     reset();
+}
+
+void DriveSession::setAssistEnabled(DriveAssist assist, bool enabled) noexcept {
+    const auto index = static_cast<std::size_t>(assist);
+    if (index < assist_.size()) assist_[index].store(enabled, std::memory_order_release);
+}
+
+bool DriveSession::assistEnabled(DriveAssist assist) const noexcept {
+    const auto index = static_cast<std::size_t>(assist);
+    return index < assist_.size() ? assist_[index].load(std::memory_order_acquire) : true;
+}
+
+void DriveSession::setAssists(const DriveAssistSettings& settings) noexcept {
+    for (std::size_t i = 0; i < driveAssistPresets.size(); ++i)
+        assist_[i].store(driveAssistEnabled(settings, driveAssistPresets[i].assist),
+                         std::memory_order_release);
+}
+
+DriveAssistSettings DriveSession::assists() const noexcept {
+    DriveAssistSettings settings;
+    for (std::size_t i = 0; i < driveAssistPresets.size(); ++i)
+        setDriveAssistEnabled(settings, driveAssistPresets[i].assist,
+                              assist_[i].load(std::memory_order_acquire));
+    return settings;
 }
 
 void DriveSession::reset() {
@@ -506,6 +622,14 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
     while (advanced < maxSimulationTime - 1e-12) {
         const auto& state = engine_->state();
         const double rpm = state.rpm();
+        // Snapshot the live toggles once per substep so every branch in this
+        // step sees a consistent assist configuration.
+        const bool tractionControl = assistEnabled(DriveAssist::tractionControl);
+        const bool antiLockBrakes = assistEnabled(DriveAssist::antiLockBrakes);
+        const bool stabilityAssist = assistEnabled(DriveAssist::stabilityAssist);
+        const bool steeringYawRateAssist = assistEnabled(DriveAssist::steeringYawRateAssist);
+        const bool autoHold = assistEnabled(DriveAssist::autoHold);
+        const bool idleAssist = assistEnabled(DriveAssist::idleAssist);
 
         if (!starting_ && engine_->state().rpm() < 120) {
             starting_ = true;
@@ -540,7 +664,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
             const double blip = std::clamp((revMatchTargetRpm_ - rpm) * options_.revMatchBlipGain, 0.0, 0.85);
             control.throttle = std::max(control.throttle, blip);
         }
-        if (options_.tractionControl && gear_ > 0) {
+        if (tractionControl && gear_ > 0) {
             double spin = 0.0;
             int count = 0;
             const auto layout = driveline_.config().layout;
@@ -557,7 +681,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
                 control.throttle *= std::clamp(1.0 - (spin - 0.18) * 2.5, 0.25, 1.0);
         }
         engineThrottleCommand_ = control.throttle;
-        control.idleGovernor = options_.idleAssist;
+        control.idleGovernor = idleAssist;
         control.brake = 0;
         control.ignition = input.ignition;
         control.starter = starting_ && input.ignition;
@@ -589,7 +713,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         double assist = std::min(1.0,
             lateralLimit * understeerFactor * vehicle_.config().wheelbase()
             / std::max(25.0, updatedSpeed * updatedSpeed) / vehicle_.config().maxSteerAngle);
-        if (!options_.steeringYawRateAssist) {
+        if (!steeringYawRateAssist) {
             const double frontSlip = std::max(std::abs(vehicle_.state().slipAngle[frontLeft]),
                                               std::abs(vehicle_.state().slipAngle[frontRight]));
             const double peakFrontSlip = vehicle_.config().tire.peakSlipAngle;
@@ -602,7 +726,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         double steerTarget = feedforward;
         yawRateTarget_ = 0.0;
         steeringTrim_ = 0.0;
-        if (options_.steeringYawRateAssist && vehicle_.state().vx > 1.0) {
+        if (steeringYawRateAssist && vehicle_.state().vx > 1.0) {
             // Forza-style normal steering: driver input maps to a desired
             // yaw rate bounded by both the kinematic full-lock response and
             // available lateral grip. A PI trim adjusts the actual front
@@ -640,9 +764,9 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         steeringState_ += (steerTarget - steeringState_)
                         * (1.0 - std::exp(-dt / options_.steeringSmoothing));
 
-        autoHolding_ = options_.autoHold && throttleDemand_ < 0.04 && vehicle_.state().speed() < 0.45;
+        autoHolding_ = autoHold && throttleDemand_ < 0.04 && vehicle_.state().speed() < 0.45;
         double brake = std::clamp(std::isfinite(input.brake) ? input.brake : 0.0, 0.0, 1.0);
-        if (options_.antiLockBrakes && brake > 0 && updatedSpeed > 2.0) {
+        if (antiLockBrakes && brake > 0 && updatedSpeed > 2.0) {
             double minimumSlip = 0;
             for (double slip : vehicle_.state().slipRatio) minimumSlip = std::min(minimumSlip, slip);
             if (minimumSlip < -0.10)
@@ -653,10 +777,10 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
 
         std::array<double, 4> escBrakeTorque{};
         stabilityActive_ = false;
-        if (options_.stabilityAssist && !autoHolding_ && vehicle_.state().vx > 4.0) {
+        if (stabilityAssist && !autoHolding_ && vehicle_.state().vx > 4.0) {
             const double escVx = vehicle_.state().vx;
             double desiredYawRate{};
-            if (options_.steeringYawRateAssist && vehicle_.state().vx > 1.0) {
+            if (steeringYawRateAssist && vehicle_.state().vx > 1.0) {
                 desiredYawRate = yawRateTarget_;
             } else {
                 const double effectiveWheelbase = vehicle_.config().wheelbase()
@@ -771,6 +895,13 @@ DriveTelemetry DriveSession::telemetry() const {
     result.stalled = !starting_ && engine.rpm() < 120 && vehicle.speed() < 0.5;
     result.autoHolding = autoHolding_;
     result.stabilityActive = stabilityActive_;
+    const DriveAssistSettings activeAssists = assists();
+    result.assistTractionControl = activeAssists.tractionControl;
+    result.assistAntiLockBrakes = activeAssists.antiLockBrakes;
+    result.assistStability = activeAssists.stabilityAssist;
+    result.assistSteeringYawRate = activeAssists.steeringYawRateAssist;
+    result.assistAutoHold = activeAssists.autoHold;
+    result.assistIdle = activeAssists.idleAssist;
     result.lapTime = lapTimer_.currentLapTime();
     result.bestLapTime = lapTimer_.bestLapTime();
     result.lastLapTime = lastLapTime_;
