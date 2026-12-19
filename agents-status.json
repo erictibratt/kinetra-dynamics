@@ -133,6 +133,14 @@
       "branch": "agent18/assist-toggles",
       "worktree": "assist-toggles",
       "status": "active"
+    },
+    {
+      "id": 19,
+      "name": "Steering and vehicle physics fixes",
+      "task": "Fix confirmed steering/vehicle/tire/track/input defects from the physics audit and implement verified reduced-order realism improvements with tests",
+      "branch": "agent19/physics-fixes",
+      "worktree": "physics-fixes",
+      "status": "active"
     }
   ]
 }
