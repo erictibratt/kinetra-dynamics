@@ -1195,3 +1195,194 @@ build measured on this RTX 3060 Ti/OpenGL 4.6 host. Ignored capture artifacts
 (`captures/phase6-final/`, `captures/phase6-zero-load.csv`, and the discarded
 first engine run) are not committed; only the tracked `out/kinetra_drive.exe`
 is updated in git, while `out/kinetra_cli.exe` remains ignored.
+
+
+## Structural frame/chassis node-graph rebuild (Phase 7A, 2026-12-19)
+
+Phase 7A replaces the Phase 3 stacked rectangular-stick cradle/bumper geometry with
+a renderer-independent structural frame built from an explicit node/member graph.
+The change is visual-only in `include/kinetra/vehicle_visual_model.hpp`,
+`src/vehicle_visual_model.cpp`, `tests/visual_model.cpp` and
+`scripts/validate_vehicle_views.py`; no physics, tire, track, engine/ECU, audio,
+config, renderer-upload or preset source changed, no external assets/textures
+were added, and no track/engine behavior or `out/` binary was modified.
+
+### Node/member design
+
+- **Query contract:** `kinetra::vehicleFrameSpec(cfg, info)` returns
+  `VehicleFrameSpec` with declared `VehicleFrameNode` positions/joint flags,
+  `VehicleFrameMember` records (unique id, `partId`, `nodeA/nodeB`, exact
+  endpoint copies, role, cross-section shape/width/height/bevel, palette
+  material) and approximate `VehicleFrameClearanceZone` boxes/capsules for
+  wheels, header primaries, collectors/ears, exhaust tails/resonators/mufflers/
+  tips, intake plenum/throttle/hoses/airboxes and coilover/arm sweeps. Nodes and
+  members are chassis-local SI metres derived from `cgToFront`, `cgToRear`,
+  `trackWidth`, tire radius, CG height, the suspension pickup coordinates, the
+  steering/column anchors, engine cylinder stations and transaxle stations.
+- **Structure:** closed cabin sills (two segments each), tunnel rails and three
+  transverse floor cross-members (left/center/right segments meeting declared
+  tunnel/sill nodes), open A/C pillars, roof rails and front/rear roof headers,
+  dash cross-member, firewall header, front/rear bay posts and cowl crosses;
+  front/rear extruded longitudinal rails, upper bay rails, vertical tower posts
+  and tube tower legs/top bridges forming shock-tower portals around the actual
+  coilover top mounts; front/rear crash boxes with bolted service collars and
+  chamfered capped bumper beams with tow hooks; front cooling/crash support
+  cross-members carrying the three heat exchangers; engine-mount arm brackets
+  connecting the rear upper bay rail station to the engine-mount rubber nodes.
+  Opposed-engine (boxer6) layouts route the engine-mount arm over the top of
+  the low boxer exhaust via `engine_mount_bracket_top/inboard/drop` nodes
+  (78 nodes / 109 members vs 72/103 for V8, V8-single, inline4 and inline6).
+- **Joint rules:** every structural member starts/ends at declared nodes;
+  serviceable crash-box/rail splits have cast bolted sleeves with LOD-scaled
+  bolt rows; structural intersections use automatic triangular cast gusset
+  plates between non-collinear incident members; suspension pickup nodes have
+  cast sleeves, outboard clevis ears and pivot pins/bolts; shock-tower crowns
+  have cast cap plates, boss rings and 4-bolt circles around the coilover top
+  mounts; strut braces use tube sections with weld collars and central
+  adjuster rings; exposed bumper-beam ends get chamfered cast end caps and
+  bolts; extruded sills carry flange seams, outer seam ribs, brackets, LOD
+  bolt rows and jacking pads. Cross-sections vary by role (sills 120x150 mm,
+  main rails 75x95 mm front / 38x85 mm rear for collector-ear clearance,
+  upper rails 50x32 mm, cross-members 45-62 x 45-70 mm, crash boxes 78x84 mm
+  with crumple bands, diagonal braces/tower legs 40-42 mm tubes) rather than
+  identical rectangular sticks. The rear low transverse cross-member is
+  intentionally omitted because the low boxer exhaust runs through that
+  corridor; the transaxle isolators are casing lugs/bobbins at the existing
+  mount stations (the front/rear rails are tied by the cowl, firewall and rear
+  crash bumper beam).
+- **Visibility/packaging:** the cabin remains open (no side panels), the
+  engine bay/headers/intake/driveline/suspension/wheels remain exposed, and
+  HUD/menu/minimap layout is unchanged. Upper bay rails stop at the tower
+  pickup stations instead of crossing the coilover axis; the rear-cradle
+  bumper beam sits below the mufflers; steering rack/column, brake hard lines,
+  ARB bushing clamps, radiators/hoses and tow hardware are retained and tied
+  to the new nodes or transaxle/casing mounts.
+
+### Part descriptors and counts
+
+All existing public part IDs remain valid; updated pivots/materials were
+applied to `frame_strut_brace_front/rear`, `frame_cross_brace_front/rear`,
+`frame_tow_point_front/rear`, `floor_crossmember_front/rear`,
+`frame_floor_tunnel`, `floor_underbody_left/right` and
+`transaxle_lower_brace`. New stable descriptor IDs (44):
+per-side `frame_tunnel_<s>`, `frame_a_pillar_<s>`, `frame_c_pillar_<s>`,
+`frame_roof_rail_<s>`, `frame_front_sill_transition_<s>`,
+`frame_front_bay_post_<s>`, `frame_rear_sill_transition_<s>`,
+`frame_rear_bay_post_<s>`, `frame_front_rail_<s>`,
+`frame_front_upper_rail_<s>`, `frame_front_crash_box_<s>`,
+`frame_rear_rail_<s>`, `frame_rear_upper_rail_<s>`,
+`frame_rear_engine_post_<s>`, `frame_engine_mount_arm_<s>`,
+`frame_rear_crash_box_<s>` (`<s>` = `left/right`), plus
+`frame_front_bumper_beam`, `frame_rear_bumper_beam`, `frame_front_cowl_cross`,
+`frame_rear_cowl_cross`, `frame_front_rack_cross`,
+`frame_front_cooling_cross`, `frame_front_crash_cross`,
+`frame_roof_header_front`, `frame_roof_header_rear`,
+`frame_dash_crossmember`, `frame_firewall_header` and `floor_crossmember_mid`.
+All descriptors have unique IDs, resolved parents, palette materials, finite
+pivots/axes and static flags; existing per-corner `frame_damper_tower_<c>`
+IDs cover the new tower portals.
+
+Counts (AWD): parts V8/V8-single/boxer6/inline4/inline6 =
+**515/512/485/434/485**, materials **14**; V8 AWD/RWD/FWD parts
+**515/487/494**. Full-LOD static vertices (opaque+transparent):
+**545256/538176/488112/396024/476616**; V8 AWD/RWD/FWD static
+**545256/523632/535992**. Static LOD full/reduced/minimal: V8
+`545256/282732/186114`; V8 single `538176/279456/184302`; boxer6
+`488112/249456/162834`; inline4 `396024/197988/127836`; inline6
+`476616/243264/158706`. Shared wheel `30468/17934/11904`, tire `23184`,
+caliper `4488/2640/2004`; dynamic V8 AWD LOD `149556/83580/62940`.
+
+### Validation, clearances and captures
+
+- **CTest `visual_model`:** in addition to all Phase 0-6 checks (exact header
+  metrics `9.00/53.35`, `9.00/53.35`, `4.35/55.21`, `11.53/46.34`,
+  `11.43/46.08 mm`; strict wheel/tire/caliper/dynamic LOD; layout
+  AWD/RWD/FWD part/static-vertex ordering; deterministic vertex bytes; wheel
+  pose errors `< 1e-5 m` / `< 0.001 rad`, actual `1.49e-8 m` and `0`), it now
+  calls `vehicleFrameSpec` for every preset/layout and checks: unique finite
+  node/member IDs; every member's endpoints coincide with its declared nodes
+  and every member's `partId` resolves to a descriptor; no member passes
+  through an unrelated node; no duplicate collinear overlapping members (only
+  contiguous zero-overlap splits); positive finite cross-sections/bevels and
+  palette materials; single connected component reachable from the root
+  `sill_mid_left` node with no isolated nodes; and directional box/sweep
+  clearance against wheel/header/exhaust/intake/suspension zones with measured
+  minima printed. Worst measured clearances (mm, conservative capsule/box
+  zones): V8/V8-single wheel `166.70`, header `8.11`, exhaust `16.99`,
+  intake `13.00`, suspension `9.11`; boxer6 `166.70/14.83/2.05/24.00/9.11`;
+  inline4 `166.70/114.94/16.99/13.00/9.11`; inline6
+  `166.70/110.94/16.99/13.00/9.11`.
+- **CPU build/tests:** `./scripts/build.ps1 -Test -ToolchainRoot
+  '../Fluid Sim 3D/.tools' -BuildDirectory build/release` passed **4/4**
+  (`validation` 199.47 s, `vehicle_physics` 1.42 s, `visual_model` 6.25 s,
+  `engine_operations` 6.95 s; total 214.11 s).
+- **Zero-load parity:** `build/release/kinetra_cli.exe --config configs/v8.json
+  --scenario start --seconds 2.4 --threads 4 --trace captures/phase7a-zero-load.csv`
+  produced `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`,
+  byte-identical to `captures/phase6-zero-load.csv`.
+- **Five-preset engine captures** (3 s, 10 threads, autopilot, engine camera,
+  `--hide-dyno --hide-gauges`) in ignored `captures/phase7a-frame/` pass
+  `python scripts/validate_vehicle_geometry.py captures/phase7a-frame`:
+  V8 `60.19 FPS` / physics `0.99029x`, V8-single `60.35`/`0.99198x`,
+  boxer6 `60.36`/`1.00000x`, inline4 `60.33`/`1.00000x`, inline6
+  `60.36`/`1.00000x`; all zero audio starvation, empty errors, full LOD and
+  exact header gaps/bends/primaries/collectors/counts above.
+- **V8 views** (4 s front/orbit/chase) in ignored `captures/phase7a-frame-views/`:
+  front `60.18 FPS`/physics `0.99633x`, orbit `60.25`/`0.99543x`, chase
+  `60.11`/`0.99361x`; zero audio starvation/drains, empty errors,
+  `visual_lod=full`, parts `515`, static `545256`, wheel-center error
+  `1.39-1.42e-6 m`; inspected front/orbit/chase renders show connected rails,
+  bolted crash boxes/flange collars, capped bumper beam with tow hook,
+  tower portals, open cabin, sills/tunnel/floor and radiator supports with no
+  stacked/open-ended beam cluster at the front-right corner.
+- **Full matrix validation:** `scripts/validate_vehicle_views.py` expectations
+  were updated to the Phase 7A part/static/LOD counts. Fresh 3 s 5x4 captures
+  in ignored `captures/phase7a-matrix/` pass `python
+  scripts/validate_vehicle_views.py captures/phase7a-matrix` (`all checks
+  passed`): `57.17-60.37 FPS`, physics `0.99157-1.00000x`, zero starved,
+  empty errors, exact counts/header metrics. Two initial captures
+  (`v8-front` physics `0.96581x`, `v8-orbit` `53.65 FPS`) were discarded for
+  transient host contention and rerun cleanly (`58.69 FPS`/`0.99707x`,
+  `60.28`/`0.99984x`); `boxer6-engine` was also rerun in
+  `captures/phase7a-frame/` cleanly (`57.07 -> 60.36 FPS`).
+
+### Reproduce
+
+    ./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release
+    build/release/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase7a-zero-load.csv
+    Get-FileHash captures/phase7a-zero-load.csv -Algorithm SHA256
+    $dir = (New-Item -ItemType Directory -Force captures/phase7a-frame).FullName
+    $exe = (Resolve-Path 'build/release/kinetra_drive.exe').Path
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $dir "$preset.bmp"),(Join-Path $dir "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $preset" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase7a-frame
+    $views = (New-Item -ItemType Directory -Force captures/phase7a-frame-views).FullName
+    $cfg = (Resolve-Path 'configs/v8.json').Path
+    foreach ($camera in @('front','orbit','chase')) {
+        $argLine = '--config "{0}" --autopilot --seconds 4 --threads 10 --camera {3} --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $views "v8-$camera.bmp"),(Join-Path $views "v8-$camera.txt"),$camera
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $camera" }
+    }
+    # Full 5x4 matrix into captures/phase7a-matrix (preset-camera.bmp/.txt) then:
+    python scripts/validate_vehicle_views.py captures/phase7a-matrix
+
+### Caveats
+
+The frame is deterministic reduced-order engineering visualization with no
+factory CAD or global solid-intersection solver; clearance checks cover the
+exposed frame members against conservative wheel/header/collector/exhaust/
+intake/coilover/arm zones, not every engine, driveline, suspension or detail
+fastener. Joints are visual gusset/bolted-sleeve treatments without physical
+bolt preload or occupant crash worthiness. Transaxle isolators are modeled as
+casing lugs at the existing mount stations rather than a transverse rear
+cross-member because the low boxer exhaust occupies that corridor; ARB static
+mount hardware is front-crossmember tied and rear clamp-ring/bushing hardware
+around the existing dynamic bar station. Capture timings are single-run
+sequential evidence on this RTX 3060 Ti host; two transient contended captures
+were rerun as noted. Ignored captures are not committed; no `out/` binary was
+built, installed or modified.

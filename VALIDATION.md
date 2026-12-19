@@ -2,6 +2,56 @@
 
 Run `ctest --test-dir build/cuda -V` for the CPU analytical suite, vehicle physics, vehicle visual model, engine operations, CUDA parity and CUDA engine conservation. A CPU-only build runs the first four cases. The benchmark and trace exporters retain the raw records used by the comparison scripts.
 
+## Structural frame/chassis node-graph rebuild (Phase 7A, 2026-12-19)
+
+Phase 7A is a visual-only structural frame/chassis rebuild: only
+`include/kinetra/vehicle_visual_model.hpp`, `src/vehicle_visual_model.cpp`,
+`tests/visual_model.cpp`, `scripts/validate_vehicle_views.py` and
+documentation changed; physics, tire, track, engine/ECU, audio, configs and
+`out/` binaries are untouched.
+
+- **Query/test contract:** `VehicleFrameSpec` + `VehicleFrameNode`/
+  `VehicleFrameMember`/`VehicleFrameClearanceZone` exposed from
+  `vehicleFrameSpec(cfg, info)` (72 nodes/103 members for V8/V8-single/
+  inline4/inline6, 78/109 for opposed boxer6). `visual_model` CTest checks
+  unique IDs, exact member-endpoint/node coincidence, `partId` descriptor
+  resolution, no member passing through unrelated nodes, no duplicate
+  collinear overlapping members (contiguous zero-overlap splits only), finite
+  positive cross-sections/bevels and palette materials, single connected node
+  graph from `sill_mid_left`, and directional clearance > 0 against wheel/
+  header/exhaust/intake/suspension zones. Worst clearances (mm, conservative
+  zones): V8/V8-single wheel `166.70`, header `8.11`, exhaust `16.99`,
+  intake `13.00`, suspension `9.11`; boxer6 `166.70/14.83/2.05/24.00/9.11`;
+  inline4 `166.70/114.94/16.99/13.00/9.11`; inline6
+  `166.70/110.94/16.99/13.00/9.11`.
+- **CPU CTest:** `./scripts/build.ps1 -Test -ToolchainRoot
+  '../Fluid Sim 3D/.tools' -BuildDirectory build/release` -> **4/4 passed**
+  (`validation` 199.47 s, `vehicle_physics` 1.42 s, `visual_model` 6.25 s,
+  `engine_operations` 6.95 s; total 214.11 s).
+- **Zero-load parity:** V8 `start` 2.4 s trace `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (byte-identical to `captures/phase6-zero-load.csv`).
+- **Metrics:** AWD parts V8/V8-single/boxer6/inline4/inline6
+  `515/512/485/434/485`, materials `14`; full static vertices
+  `545256/538176/488112/396024/476616`; V8 AWD/RWD/FWD parts
+  `515/487/494` and static `545256/523632/535992`; V8 static LOD
+  `545256/282732/186114`; wheel `30468/17934/11904`, tire `23184`, caliper
+  `4488/2640/2004`; exact header gaps/bends unchanged
+  (`9.00/53.35`, `9.00/53.35`, `4.35/55.21`, `11.53/46.34`, `11.43/46.08 mm`).
+- **Captures:** five-preset 3 s engine captures `captures/phase7a-frame/`
+  pass `validate_vehicle_geometry.py` (`60.19-60.36 FPS`, physics
+  `0.99029-1.00000x`, zero starvation, empty errors); V8 4 s
+  front/orbit/chase `captures/phase7a-frame-views/` log `60.11-60.25 FPS`,
+  physics `0.99361-0.99633x`, zero starvation/drains, empty errors; full
+  5x4 3 s matrix `captures/phase7a-matrix/` passes `validate_vehicle_views.py`
+  (`57.17-60.37 FPS`, physics `0.99157-1.00000x`, zero starved, empty
+  errors; two transient contended captures `v8-front`/`v8-orbit` discarded and
+  rerun cleanly).
+- **Limits:** deterministic reduced-order frame visualization, no factory CAD/
+  global collision solver; rear low transverse cross-member omitted for boxer
+  exhaust packaging and transaxle isolators modeled as casing lugs; captures
+  are single-run sequential evidence on this RTX 3060 Ti host and ignored.
+
 ## Phase 6 final vehicle visual verification and release (2026-12-19)
 
 The visual model overhaul (Phases 0-5) is complete and verified against the final combined source. No renderer, physics, tire, track, engine/ECU, audio, config or preset source changed in Phase 6; only `scripts/validate_vehicle_views.py`, documentation and the tracked `out/kinetra_drive.exe` were updated.

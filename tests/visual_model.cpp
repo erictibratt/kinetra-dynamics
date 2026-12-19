@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -145,6 +146,27 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
         "steering_universal_joint_cabin", "steering_column_tube", "steering_wheel",
         "exhaust_header_0", "exhaust_tailpipe_0",
         "transaxle_case", "front_differential", "rear_differential",
+        "frame_tunnel_left", "frame_tunnel_right",
+        "frame_a_pillar_left", "frame_a_pillar_right",
+        "frame_c_pillar_left", "frame_c_pillar_right",
+        "frame_roof_rail_left", "frame_roof_rail_right",
+        "frame_roof_header_front", "frame_roof_header_rear",
+        "frame_dash_crossmember", "frame_firewall_header",
+        "frame_front_sill_transition_left", "frame_front_sill_transition_right",
+        "frame_front_bay_post_left", "frame_front_bay_post_right",
+        "frame_front_cowl_cross", "frame_front_rail_left", "frame_front_rail_right",
+        "frame_front_upper_rail_left", "frame_front_upper_rail_right",
+        "frame_front_crash_box_left", "frame_front_crash_box_right",
+        "frame_front_bumper_beam", "frame_front_rack_cross",
+        "frame_front_cooling_cross", "frame_front_crash_cross",
+        "frame_rear_sill_transition_left", "frame_rear_sill_transition_right",
+        "frame_rear_bay_post_left", "frame_rear_bay_post_right",
+        "frame_rear_cowl_cross", "frame_rear_rail_left", "frame_rear_rail_right",
+        "frame_rear_upper_rail_left", "frame_rear_upper_rail_right",
+        "frame_rear_engine_post_left", "frame_rear_engine_post_right",
+        "frame_engine_mount_arm_left", "frame_engine_mount_arm_right",
+        "frame_rear_crash_box_left", "frame_rear_crash_box_right",
+        "frame_rear_bumper_beam", "floor_crossmember_mid",
     };
 
     std::unordered_set<std::string> ids;
@@ -199,6 +221,13 @@ void checkPartDescriptors(const std::vector<VisualPartDescriptor>& parts,
     };
     requireParent("frame_damper_tower_fl", "frame_front_cradle");
     requireParent("frame_damper_tower_rr", "frame_rear_cradle");
+    requireParent("frame_front_crash_box_left", "frame_front_cradle");
+    requireParent("frame_rear_bumper_beam", "frame_rear_cradle");
+    requireParent("frame_roof_rail_left", "frame_main");
+    requireParent("frame_tunnel_right", "frame_main");
+    requireParent("frame_front_rail_left", "frame_front_cradle");
+    requireParent("frame_rear_rail_right", "frame_rear_cradle");
+    requireParent("frame_engine_mount_arm_left", "frame_rear_cradle");
     requireParent("anti_roll_bushing_front", "anti_roll_bar_front");
     requireParent("anti_roll_drop_link_fl", "anti_roll_bar_front");
     requireParent("caliper_pads_fl", "caliper_fl");
@@ -648,6 +677,294 @@ void checkVisualLibrary(const std::vector<std::string>& materialIds) {
             "helper mesh vertex counts are not non-increasing with LOD");
 }
 
+using visual::V3;
+using visual::dot;
+using visual::cross;
+using visual::length;
+using visual::unit;
+
+struct BoxClosest {
+    float distance{};
+    V3 memberPoint{};
+    V3 boxPoint{};
+};
+
+BoxClosest segmentBoxClosest(V3 a, V3 b, V3 lo, V3 hi) {
+    const auto clampPoint = [&](V3 p) {
+        return V3{std::clamp(p.x, lo.x, hi.x), std::clamp(p.y, lo.y, hi.y),
+                  std::clamp(p.z, lo.z, hi.z)};
+    };
+    const auto evaluate = [&](float t) {
+        const V3 p = a + (b - a) * t;
+        const V3 q = clampPoint(p);
+        return length(p - q);
+    };
+    const float phi = 0.61803398875f;
+    float left = 0.0f, right = 1.0f;
+    float x1 = right - phi * (right - left);
+    float x2 = left + phi * (right - left);
+    float f1 = evaluate(x1), f2 = evaluate(x2);
+    for (int i = 0; i < 48; ++i) {
+        if (f1 <= f2) {
+            right = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = right - phi * (right - left);
+            f1 = evaluate(x1);
+        } else {
+            left = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = left + phi * (right - left);
+            f2 = evaluate(x2);
+        }
+    }
+    float bestT = 0.5f * (left + right);
+    float best = evaluate(bestT);
+    for (float t : {0.0f, 1.0f}) {
+        const float d = evaluate(t);
+        if (d < best) { best = d; bestT = t; }
+    }
+    const V3 p = a + (b - a) * bestT;
+    return {best, p, clampPoint(p)};
+}
+
+std::pair<V3, V3> closestPointsSegments(V3 p1, V3 q1, V3 p2, V3 q2) {
+    const V3 d1 = q1 - p1, d2 = q2 - p2, r = p1 - p2;
+    const float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r);
+    const float eps = 1e-12f;
+    float s = 0.0f, t = 0.0f;
+    if (a <= eps && e <= eps) return {p1, p2};
+    if (a <= eps) {
+        s = 0.0f;
+        t = std::clamp(f / e, 0.0f, 1.0f);
+    } else {
+        const float c = dot(d1, r);
+        if (e <= eps) {
+            t = 0.0f;
+            s = std::clamp(-c / a, 0.0f, 1.0f);
+        } else {
+            const float b = dot(d1, d2);
+            const float denom = a * e - b * b;
+            s = denom != 0.0f ? std::clamp((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) {
+                t = 0.0f;
+                s = std::clamp(-c / a, 0.0f, 1.0f);
+            } else if (t > 1.0f) {
+                t = 1.0f;
+                s = std::clamp((b - c) / a, 0.0f, 1.0f);
+            }
+        }
+    }
+    return {p1 + d1 * s, p2 + d2 * t};
+}
+
+float memberSupportRadius(const VehicleFrameMember& member, V3 direction) {
+    if (member.shape == VehicleFrameMemberShape::tube) return member.width * 0.5f;
+    const V3 dir = unit(direction);
+    const V3 axis = unit(member.end - member.start);
+    const V3 lateral = unit(cross(std::abs(axis.z) > 0.92f ? V3{0, 1, 0} : V3{0, 0, 1}, axis));
+    const V3 vertical = cross(axis, lateral);
+    return std::abs(dot(dir, lateral)) * member.width * 0.5f +
+           std::abs(dot(dir, vertical)) * member.height * 0.5f;
+}
+
+float memberZoneClearance(const VehicleFrameMember& member,
+                          const VehicleFrameClearanceZone& zone) {
+    if (zone.kind == VehicleFrameClearanceKind::box) {
+        const BoxClosest closest = segmentBoxClosest(member.start, member.end,
+                                                      zone.min, zone.max);
+        if (closest.distance <= 1e-6f) return -0.001f;
+        const V3 direction = unit(closest.memberPoint - closest.boxPoint);
+        return closest.distance - memberSupportRadius(member, direction);
+    }
+    const auto [memberPoint, zonePoint] = closestPointsSegments(
+        member.start, member.end, zone.a, zone.b);
+    const V3 delta = memberPoint - zonePoint;
+    const float distance = length(delta);
+    if (distance <= 1e-6f) return -1.0f;
+    const V3 direction = delta * (1.0f / distance);
+    return distance - zone.radius - memberSupportRadius(member, direction);
+}
+
+void checkFrameSpec(const VehicleConfig& cfg, const VisualEngineInfo& info,
+                    const std::vector<VisualPartDescriptor>& parts,
+                    const std::vector<std::string>& materialIds,
+                    const std::string& label, bool printSummary) {
+    const VehicleFrameSpec spec = vehicleFrameSpec(cfg, info);
+    require(!spec.nodes.empty() && !spec.members.empty(),
+            label + ": frame spec is empty");
+    require(!spec.clearanceZones.empty(), label + ": frame clearance zones are empty");
+    require(spec.rootNode >= 0 &&
+            spec.rootNode < static_cast<int>(spec.nodes.size()),
+            label + ": invalid frame root node");
+
+    std::unordered_set<std::string> nodeIds;
+    for (const auto& node : spec.nodes) {
+        require(!node.id.empty(), label + ": empty frame node id");
+        require(nodeIds.insert(node.id).second, label + ": duplicate frame node id " + node.id);
+        require(finiteV3(node.position), label + ": nonfinite frame node " + node.id);
+    }
+    std::unordered_set<std::string> memberIds;
+    std::unordered_set<std::string> partIds;
+    for (const auto& part : parts) partIds.insert(part.id);
+    std::unordered_set<std::string> materials(materialIds.begin(), materialIds.end());
+    std::vector<std::vector<int>> adjacency(spec.nodes.size());
+    for (const auto& member : spec.members) {
+        require(!member.id.empty(), label + ": empty frame member id");
+        require(memberIds.insert(member.id).second,
+                label + ": duplicate frame member id " + member.id);
+        require(member.nodeA >= 0 && member.nodeB >= 0 &&
+                member.nodeA < static_cast<int>(spec.nodes.size()) &&
+                member.nodeB < static_cast<int>(spec.nodes.size()) &&
+                member.nodeA != member.nodeB,
+                label + ": member " + member.id + " has invalid node indices");
+        const V3 nodeA = spec.nodes[static_cast<std::size_t>(member.nodeA)].position;
+        const V3 nodeB = spec.nodes[static_cast<std::size_t>(member.nodeB)].position;
+        const auto close = [](V3 a, V3 b) {
+            return std::abs(a.x - b.x) <= 1e-6f && std::abs(a.y - b.y) <= 1e-6f &&
+                   std::abs(a.z - b.z) <= 1e-6f;
+        };
+        require(close(member.start, nodeA) && close(member.end, nodeB),
+                label + ": member " + member.id + " endpoints do not match declared nodes");
+        const float len = length(member.end - member.start);
+        require(std::isfinite(len) && len > 0.02f,
+                label + ": member " + member.id + " has invalid length");
+        require(std::isfinite(member.width) && std::isfinite(member.height) &&
+                std::isfinite(member.bevel) && member.width > 0.0f &&
+                member.height > 0.0f && member.bevel >= 0.0f,
+                label + ": member " + member.id + " has invalid cross-section");
+        require(materials.count(member.material) != 0,
+                label + ": member " + member.id + " has unknown material " + member.material);
+        require(partIds.count(member.partId) != 0,
+                label + ": member " + member.id + " part id '" + member.partId +
+                "' has no descriptor");
+        adjacency[static_cast<std::size_t>(member.nodeA)].push_back(member.nodeB);
+        adjacency[static_cast<std::size_t>(member.nodeB)].push_back(member.nodeA);
+    }
+
+    // No member may pass through a node that is not one of its declared endpoints
+    // ("no member extends beyond its node endpoints" / no beams through beams).
+    for (const auto& member : spec.members) {
+        const V3 axis = member.end - member.start;
+        const float len = length(axis);
+        const V3 dir = axis * (1.0f / len);
+        for (int ni = 0; ni < static_cast<int>(spec.nodes.size()); ++ni) {
+            if (ni == member.nodeA || ni == member.nodeB) continue;
+            const V3 rel = spec.nodes[static_cast<std::size_t>(ni)].position - member.start;
+            const float t = dot(rel, dir);
+            if (t <= 0.01f * len || t >= 0.99f * len) continue;
+            const float perp = length(rel - dir * t);
+            require(perp > 0.02f,
+                    label + ": member " + member.id + " passes through unrelated node " +
+                    spec.nodes[static_cast<std::size_t>(ni)].id);
+        }
+    }
+
+    // No duplicate collinear overlapping members (contiguous splits sharing a
+    // single endpoint point with zero overlap are allowed).
+    for (std::size_t i = 0; i < spec.members.size(); ++i) {
+        const auto& a = spec.members[i];
+        const V3 da = unit(a.end - a.start);
+        const float lenA = length(a.end - a.start);
+        for (std::size_t j = i + 1; j < spec.members.size(); ++j) {
+            const auto& b = spec.members[j];
+            const V3 db = unit(b.end - b.start);
+            if (std::abs(dot(da, db)) < 0.9995f) continue;
+            const auto lineDistance = [&](V3 p) {
+                const V3 rel = p - a.start;
+                return length(rel - da * dot(rel, da));
+            };
+            if (lineDistance(b.start) > 5e-4f || lineDistance(b.end) > 5e-4f) continue;
+            const float t0 = dot(b.start - a.start, da);
+            const float t1 = dot(b.end - a.start, da);
+            const float overlap = std::min(lenA, std::max(t0, t1)) -
+                                  std::max(0.0f, std::min(t0, t1));
+            require(overlap <= 2e-4f,
+                    label + ": duplicate collinear overlapping members " + a.id +
+                    " and " + b.id);
+        }
+    }
+
+    // Connectivity: every structural node/member is reachable from the main
+    // frame root.
+    std::vector<bool> visited(spec.nodes.size(), false);
+    std::vector<int> stack{spec.rootNode};
+    visited[static_cast<std::size_t>(spec.rootNode)] = true;
+    while (!stack.empty()) {
+        const int node = stack.back();
+        stack.pop_back();
+        for (int next : adjacency[static_cast<std::size_t>(node)]) {
+            if (!visited[static_cast<std::size_t>(next)]) {
+                visited[static_cast<std::size_t>(next)] = true;
+                stack.push_back(next);
+            }
+        }
+    }
+    for (std::size_t ni = 0; ni < spec.nodes.size(); ++ni) {
+        require(visited[ni], label + ": frame node disconnected from main frame: " +
+                spec.nodes[ni].id);
+        require(!adjacency[ni].empty(), label + ": frame node has no members: " +
+                spec.nodes[ni].id);
+    }
+
+    // Clearance audit against approximate wheel/header/exhaust/intake/suspension
+    // packaging zones derived from cfg/info.
+    const std::array<VehicleFrameClearanceCategory, 5> categories{{
+        VehicleFrameClearanceCategory::wheel,
+        VehicleFrameClearanceCategory::header,
+        VehicleFrameClearanceCategory::exhaust,
+        VehicleFrameClearanceCategory::intake,
+        VehicleFrameClearanceCategory::suspension,
+    }};
+    const std::array<const char*, 5> categoryNames{{
+        "wheel", "header", "exhaust", "intake", "suspension",
+    }};
+    std::array<double, 5> minimums{};
+    minimums.fill(std::numeric_limits<double>::infinity());
+    std::array<std::string, 5> detail{};
+    std::array<int, 5> zoneCounts{};
+    for (const auto& zone : spec.clearanceZones) {
+        const auto categoryIndex = static_cast<std::size_t>(zone.category);
+        require(categoryIndex < categories.size(), label + ": invalid clearance category");
+        ++zoneCounts[categoryIndex];
+    }
+    require(zoneCounts[0] == 4 && zoneCounts[1] >= 1 && zoneCounts[2] >= 2 &&
+            zoneCounts[3] >= 1 && zoneCounts[4] >= 8,
+            label + ": clearance zone categories are incomplete");
+    for (const auto& member : spec.members) {
+        for (const auto& zone : spec.clearanceZones) {
+            const double distance = static_cast<double>(memberZoneClearance(member, zone));
+            require(std::isfinite(distance), label + ": nonfinite frame clearance");
+            const auto categoryIndex = static_cast<std::size_t>(zone.category);
+            if (distance < minimums[categoryIndex]) {
+                minimums[categoryIndex] = distance;
+                detail[categoryIndex] = member.id + "/" + zone.id;
+            }
+        }
+    }
+    for (std::size_t ci = 0; ci < categories.size(); ++ci) {
+        require(minimums[ci] > 0.0,
+                label + ": frame member " + detail[ci] + " occupies " +
+                categoryNames[ci] + " clearance zone (clearance " +
+                std::to_string(minimums[ci]) + " m)");
+    }
+    if (printSummary) {
+        std::cout << "[PASS] frame " << std::setw(17) << std::left << label << std::right
+                  << " nodes=" << spec.nodes.size() << " members=" << spec.members.size()
+                  << std::setprecision(2) << std::fixed
+                  << " min_clearance_mm wheel=" << minimums[0] * 1000.0
+                  << " header=" << minimums[1] * 1000.0
+                  << " exhaust=" << minimums[2] * 1000.0
+                  << " intake=" << minimums[3] * 1000.0
+                  << " suspension=" << minimums[4] * 1000.0
+                  << std::defaultfloat << std::setprecision(6)
+                  << " (" << detail[0] << "; " << detail[1] << "; " << detail[2]
+                  << "; " << detail[3] << "; " << detail[4] << ")\n";
+    }
+}
+
 struct PresetExpectation {
     const char* name;
     int primaries;
@@ -721,6 +1038,8 @@ int main(int argc, char** argv) {
                 const auto parts = vehicleVisualPartDescriptors(layoutPreset.vehicle, info);
                 require(!parts.empty(), label + ": no visual part descriptors");
                 checkPartDescriptors(parts, info, layout, materialIds, label);
+                checkFrameSpec(layoutPreset.vehicle, info, parts, materialIds, label,
+                               layout == DriveLayout::allWheelDrive);
 
                 const std::array<visual::VehicleVisualLod, 3> lodLevels{{
                     visual::VehicleVisualLod::full,

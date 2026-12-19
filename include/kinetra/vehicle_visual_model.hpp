@@ -524,6 +524,103 @@ struct VisualPartDescriptor {
     bool animated{false};
 };
 
+// Phase 7A renderer-independent structural frame query. Every structural
+// member starts and ends at a declared node; geometry is derived from the
+// vehicle configuration (wheelbase/track/tire radius) and engine/transaxle
+// packaging anchors. Members and nodes are chassis-local SI metres.
+enum class VehicleFrameMemberRole {
+    mainRail,
+    sill,
+    crashBox,
+    crossMember,
+    diagonalBrace,
+    cabinPillar,
+    roofRail,
+    floorRail,
+    tunnelRail,
+    mountBracket,
+    bumperBeam,
+    coolingSupport,
+};
+
+enum class VehicleFrameMemberShape {
+    extrudedBox,
+    tube,
+    crashBox,
+};
+
+enum class VehicleFrameJointFlag : unsigned {
+    none = 0u,
+    gusset = 1u << 0,
+    boltedFlange = 1u << 1,
+    endCap = 1u << 2,
+    towerCrown = 1u << 3,
+    pickupClevis = 1u << 4,
+    mountBracket = 1u << 5,
+};
+
+inline constexpr unsigned frameJoint(VehicleFrameJointFlag flag) {
+    return static_cast<unsigned>(flag);
+}
+inline constexpr unsigned operator|(unsigned a, VehicleFrameJointFlag b) {
+    return a | static_cast<unsigned>(b);
+}
+
+enum class VehicleFrameClearanceCategory {
+    wheel,
+    header,
+    exhaust,
+    intake,
+    suspension,
+};
+
+enum class VehicleFrameClearanceKind {
+    box,
+    capsule,
+};
+
+struct VehicleFrameNode {
+    std::string id;
+    visual::V3 position{};
+    unsigned jointFlags{0u};
+};
+
+struct VehicleFrameMember {
+    std::string id;
+    std::string partId;
+    int nodeA{-1};
+    int nodeB{-1};
+    visual::V3 start{};
+    visual::V3 end{};
+    VehicleFrameMemberRole role{VehicleFrameMemberRole::mainRail};
+    VehicleFrameMemberShape shape{VehicleFrameMemberShape::extrudedBox};
+    float width{};
+    float height{};
+    float bevel{};
+    std::string material;
+};
+
+struct VehicleFrameClearanceZone {
+    std::string id;
+    VehicleFrameClearanceCategory category{VehicleFrameClearanceCategory::wheel};
+    VehicleFrameClearanceKind kind{VehicleFrameClearanceKind::box};
+    visual::V3 min{};
+    visual::V3 max{};
+    visual::V3 a{};
+    visual::V3 b{};
+    float radius{};
+};
+
+struct VehicleFrameSpec {
+    std::vector<VehicleFrameNode> nodes;
+    std::vector<VehicleFrameMember> members;
+    std::vector<VehicleFrameClearanceZone> clearanceZones;
+    int rootNode{-1};
+};
+
+[[nodiscard]] VehicleFrameSpec vehicleFrameSpec(const VehicleConfig& cfg,
+                                                const VisualEngineInfo& info);
+
 struct VehicleVisualMetrics {
     double headerClearance{};
     double headerBendRadius{};

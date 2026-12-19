@@ -211,6 +211,746 @@ VisualEngineInfo makeVisualEngineInfo(const EngineConfig& engine, DriveLayout la
     return info;
 }
 
+VehicleFrameSpec vehicleFrameSpec(const VehicleConfig& cfg, const VisualEngineInfo& info) {
+    VehicleFrameSpec spec;
+    const unsigned nodeFlagsGusset = frameJoint(VehicleFrameJointFlag::gusset);
+    const unsigned nodeFlagsFlange = frameJoint(VehicleFrameJointFlag::boltedFlange);
+    const unsigned nodeFlagsEndCap = frameJoint(VehicleFrameJointFlag::endCap);
+    const unsigned nodeFlagsTower = frameJoint(VehicleFrameJointFlag::towerCrown);
+    const unsigned nodeFlagsPickup = frameJoint(VehicleFrameJointFlag::pickupClevis);
+    const unsigned nodeFlagsMount = frameJoint(VehicleFrameJointFlag::mountBracket);
+
+    const float f = static_cast<float>(cfg.cgToFront);
+    const float r = -static_cast<float>(cfg.cgToRear);
+    const float track = static_cast<float>(cfg.trackWidth);
+    const float halfTrack = track * 0.5f;
+    const float wheelRadius = static_cast<float>(cfg.tire.radius);
+    const float cgHeight = static_cast<float>(cfg.cgHeight);
+    const float p = pivotY(cfg);
+    const float railY = p;
+    const float sillY = track * 0.39f;
+    const float tunnelY = std::max(0.12f, track * 0.112f);
+    const float roofY = sillY * 0.87f;
+    const float bumperHalfY = sillY + 0.09f;
+    const float sillZ = -0.26f;
+    const float railZ = -0.235f;
+    const float upperZ = -0.04f;
+    const float crownZ = 0.172f;
+    const float roofFrontZ = 0.31f;
+    const float roofRearZ = 0.35f;
+    const float dashZ = 0.02f;
+    const float headerZ = 0.215f;
+    const float toe = f - 0.60f;
+    const V3 engineOrigin = engineMount(cfg, info);
+    float forwardStation = 0.0f;
+    for (int i = 0; i < info.count && i < 16; ++i)
+        forwardStation = std::max(forwardStation, static_cast<float>(info.station[i]));
+    const float firewall = std::max(r + 0.93f, engineOrigin.x + forwardStation + 0.37f);
+    const float cabinMidX = 0.5f * (toe + firewall);
+    const float frontRoofX = toe - 0.28f;
+    const float rearRoofX = firewall;
+    const float frontCrashRootX = f + 0.42f;
+    const float frontCrashMidX = f + 0.52f;
+    const float frontBumperX = f + 0.77f;
+    const float frontCoolingCrossX = frontCrashRootX;
+    const float frontCrashCrossX = frontCrashMidX;
+    (void)frontCoolingCrossX;
+    (void)frontCrashCrossX;
+    const float rearRailTipX = r - 0.56f;
+    const float rearBumperX = r - 0.90f;
+    const float rearCrashZ = -0.325f;
+    const float mountX = std::clamp(engineOrigin.x + 0.09f,
+                                    r + 0.20f + 0.08f, firewall - 0.08f);
+    const float engineMountZ = engineOrigin.z - 0.0775f;
+
+    const auto addNode = [&](std::string id, V3 position, unsigned flags = 0u) {
+        for (const auto& existing : spec.nodes)
+            if (existing.id == id)
+                throw std::runtime_error("duplicate frame node id: " + id);
+        const int index = static_cast<int>(spec.nodes.size());
+        spec.nodes.push_back({std::move(id), position, flags});
+        return index;
+    };
+    const auto addMember = [&](std::string id, std::string partId, int nodeA, int nodeB,
+                               VehicleFrameMemberRole role, VehicleFrameMemberShape shape,
+                               float width, float height, float bevel, std::string material) {
+        if (nodeA < 0 || nodeB < 0 || nodeA >= static_cast<int>(spec.nodes.size()) ||
+            nodeB >= static_cast<int>(spec.nodes.size()) || nodeA == nodeB)
+            throw std::runtime_error("invalid frame member nodes: " + id);
+        if (!std::isfinite(width) || !std::isfinite(height) || !std::isfinite(bevel) ||
+            width <= 0.0f || height <= 0.0f || bevel < 0.0f)
+            throw std::runtime_error("invalid frame member cross-section: " + id);
+        spec.members.push_back({std::move(id), std::move(partId), nodeA, nodeB,
+                                spec.nodes[static_cast<std::size_t>(nodeA)].position,
+                                spec.nodes[static_cast<std::size_t>(nodeB)].position,
+                                role, shape, width, height, bevel, std::move(material)});
+    };
+    const auto addBoxZone = [&](std::string id, VehicleFrameClearanceCategory category,
+                                V3 lo, V3 hi) {
+        VehicleFrameClearanceZone zone;
+        zone.id = std::move(id);
+        zone.category = category;
+        zone.kind = VehicleFrameClearanceKind::box;
+        zone.min = {std::min(lo.x, hi.x), std::min(lo.y, hi.y), std::min(lo.z, hi.z)};
+        zone.max = {std::max(lo.x, hi.x), std::max(lo.y, hi.y), std::max(lo.z, hi.z)};
+        spec.clearanceZones.push_back(std::move(zone));
+    };
+    const auto addCapsuleZone = [&](std::string id, VehicleFrameClearanceCategory category,
+                                    V3 a, V3 b, float radius) {
+        VehicleFrameClearanceZone zone;
+        zone.id = std::move(id);
+        zone.category = category;
+        zone.kind = VehicleFrameClearanceKind::capsule;
+        zone.a = a;
+        zone.b = b;
+        zone.radius = radius;
+        spec.clearanceZones.push_back(std::move(zone));
+    };
+
+    const bool opposedEngineLayout = std::abs(info.bankAngle) > 150.0;
+    const std::array<float, 2> sideSign{{1.0f, -1.0f}};
+    const std::array<const char*, 2> sideName{{"left", "right"}};
+    const std::array<const char*, 2> frontCorner{{"fl", "fr"}};
+    const std::array<const char*, 2> rearCorner{{"rl", "rr"}};
+
+    // --- Cabin floor, sills, tunnel and open roof frame ---
+    std::array<int, 2> sillFront{}, sillMid{}, sillRear{}, tunnelFront{}, tunnelMid{}, tunnelRear{};
+    std::array<int, 2> roofFront{}, roofRear{}, pillarDash{}, uprightHeader{};
+    std::array<int, 2> frontRailRoot{}, frontUpperRoot{}, frontLowCg{}, frontLowAway{};
+    std::array<int, 2> frontUpCg{}, frontUpAway{}, frontTowerCg{}, frontTowerAway{};
+    std::array<int, 2> frontCrashRoot{}, frontCrashMid{}, frontCrashTip{}, frontBumperEnd{};
+    std::array<int, 2> rearRailRoot{}, rearUpperRoot{}, rearEngineStation{}, rearUpperEngineStation{};
+    std::array<int, 2> rearLowCg{}, rearLowAway{}, rearUpCg{}, rearUpAway{};
+    std::array<int, 2> rearTowerCg{}, rearTowerAway{}, rearRailTip{}, rearCrashTip{}, rearBumperEnd{};
+    std::array<int, 2> engineMountNode{};
+    std::array<int, 2> engineMountTopNode{}, engineMountInboardNode{}, engineMountDropNode{};
+
+    for (int side = 0; side < 2; ++side) {
+        const float sign = sideSign[static_cast<std::size_t>(side)];
+        const std::string suffix = sideName[static_cast<std::size_t>(side)];
+        const std::string fCorner = frontCorner[static_cast<std::size_t>(side)];
+        const std::string rCorner = rearCorner[static_cast<std::size_t>(side)];
+        const float ySill = sign * sillY;
+        const float yTunnel = sign * tunnelY;
+        const float yRail = sign * railY;
+        const float yRoof = sign * roofY;
+        const float yBumper = sign * bumperHalfY;
+
+        sillFront[static_cast<std::size_t>(side)] =
+            addNode("sill_front_" + suffix, {toe, ySill, sillZ}, nodeFlagsGusset);
+        sillMid[static_cast<std::size_t>(side)] =
+            addNode("sill_mid_" + suffix, {cabinMidX, ySill, sillZ}, nodeFlagsGusset);
+        sillRear[static_cast<std::size_t>(side)] =
+            addNode("sill_rear_" + suffix, {firewall, ySill, sillZ}, nodeFlagsGusset);
+        tunnelFront[static_cast<std::size_t>(side)] =
+            addNode("tunnel_front_" + suffix, {toe, yTunnel, sillZ}, nodeFlagsGusset);
+        tunnelMid[static_cast<std::size_t>(side)] =
+            addNode("tunnel_mid_" + suffix, {cabinMidX, yTunnel, sillZ}, nodeFlagsGusset);
+        tunnelRear[static_cast<std::size_t>(side)] =
+            addNode("tunnel_rear_" + suffix, {firewall, yTunnel, sillZ}, nodeFlagsGusset);
+        roofFront[static_cast<std::size_t>(side)] =
+            addNode("roof_front_" + suffix, {frontRoofX, yRoof, roofFrontZ}, nodeFlagsGusset);
+        roofRear[static_cast<std::size_t>(side)] =
+            addNode("roof_rear_" + suffix, {rearRoofX, yRoof, roofRearZ}, nodeFlagsGusset);
+        const V3 sillFrontPos{toe, ySill, sillZ};
+        const V3 roofFrontPos{frontRoofX, yRoof, roofFrontZ};
+        const float dashT = (dashZ - sillZ) / (roofFrontZ - sillZ);
+        pillarDash[static_cast<std::size_t>(side)] = addNode(
+            "pillar_dash_" + suffix, sillFrontPos + (roofFrontPos - sillFrontPos) * dashT,
+            nodeFlagsGusset);
+        const V3 sillRearPos{firewall, ySill, sillZ};
+        const V3 roofRearPos{rearRoofX, yRoof, roofRearZ};
+        const float headerT = (headerZ - sillZ) / (roofRearZ - sillZ);
+        uprightHeader[static_cast<std::size_t>(side)] = addNode(
+            "upright_header_" + suffix, sillRearPos + (roofRearPos - sillRearPos) * headerT,
+            nodeFlagsGusset);
+        frontRailRoot[static_cast<std::size_t>(side)] =
+            addNode("front_rail_root_" + suffix, {toe, yRail, railZ}, nodeFlagsGusset);
+        frontUpperRoot[static_cast<std::size_t>(side)] =
+            addNode("front_upper_root_" + suffix, {toe, yRail, upperZ}, nodeFlagsGusset);
+        frontLowCg[static_cast<std::size_t>(side)] = addNode(
+            "front_low_cg_" + suffix, {f - 0.20f, yRail, railZ}, nodeFlagsPickup | nodeFlagsGusset);
+        frontLowAway[static_cast<std::size_t>(side)] = addNode(
+            "front_low_away_" + suffix, {f + 0.20f, yRail, railZ}, nodeFlagsPickup | nodeFlagsGusset);
+        frontUpCg[static_cast<std::size_t>(side)] = addNode(
+            "front_up_cg_" + suffix, {f - 0.16f, yRail, upperZ}, nodeFlagsPickup | nodeFlagsGusset);
+        frontUpAway[static_cast<std::size_t>(side)] = addNode(
+            "front_up_away_" + suffix, {f + 0.16f, yRail, upperZ}, nodeFlagsPickup | nodeFlagsGusset);
+        frontTowerCg[static_cast<std::size_t>(side)] = addNode(
+            "front_tower_cg_" + suffix, {f - 0.085f, yRail, crownZ}, nodeFlagsTower | nodeFlagsGusset);
+        frontTowerAway[static_cast<std::size_t>(side)] = addNode(
+            "front_tower_away_" + suffix, {f + 0.085f, yRail, crownZ}, nodeFlagsTower | nodeFlagsGusset);
+        frontCrashRoot[static_cast<std::size_t>(side)] = addNode(
+            "front_crash_root_" + suffix, {frontCrashRootX, yRail, railZ},
+            nodeFlagsFlange | nodeFlagsGusset);
+        frontCrashMid[static_cast<std::size_t>(side)] = addNode(
+            "front_crash_mid_" + suffix, {frontCrashMidX, yRail, railZ},
+            nodeFlagsFlange | nodeFlagsGusset);
+        frontCrashTip[static_cast<std::size_t>(side)] = addNode(
+            "front_crash_tip_" + suffix, {frontBumperX, yRail, railZ},
+            nodeFlagsFlange | nodeFlagsGusset);
+        frontBumperEnd[static_cast<std::size_t>(side)] = addNode(
+            "front_bumper_end_" + suffix, {frontBumperX, yBumper, railZ}, nodeFlagsEndCap);
+
+        rearRailRoot[static_cast<std::size_t>(side)] = addNode(
+            "rear_rail_root_" + suffix, {firewall, yRail, railZ}, nodeFlagsGusset);
+        rearUpperRoot[static_cast<std::size_t>(side)] = addNode(
+            "rear_upper_root_" + suffix, {firewall, yRail, upperZ}, nodeFlagsGusset);
+        rearEngineStation[static_cast<std::size_t>(side)] = addNode(
+            "rear_engine_station_" + suffix, {mountX, yRail, railZ},
+            nodeFlagsMount | nodeFlagsGusset);
+        rearUpperEngineStation[static_cast<std::size_t>(side)] = addNode(
+            "rear_upper_engine_station_" + suffix, {mountX, yRail, upperZ},
+            nodeFlagsMount | nodeFlagsGusset);
+        rearLowCg[static_cast<std::size_t>(side)] = addNode(
+            "rear_low_cg_" + suffix, {r + 0.20f, yRail, railZ}, nodeFlagsPickup | nodeFlagsGusset);
+        rearLowAway[static_cast<std::size_t>(side)] = addNode(
+            "rear_low_away_" + suffix, {r - 0.20f, yRail, railZ}, nodeFlagsPickup | nodeFlagsGusset);
+        rearUpCg[static_cast<std::size_t>(side)] = addNode(
+            "rear_up_cg_" + suffix, {r + 0.16f, yRail, upperZ}, nodeFlagsPickup | nodeFlagsGusset);
+        rearUpAway[static_cast<std::size_t>(side)] = addNode(
+            "rear_up_away_" + suffix, {r - 0.16f, yRail, upperZ}, nodeFlagsPickup | nodeFlagsGusset);
+        rearTowerCg[static_cast<std::size_t>(side)] = addNode(
+            "rear_tower_cg_" + suffix, {r + 0.085f, yRail, crownZ}, nodeFlagsTower | nodeFlagsGusset);
+        rearTowerAway[static_cast<std::size_t>(side)] = addNode(
+            "rear_tower_away_" + suffix, {r - 0.085f, yRail, crownZ}, nodeFlagsTower | nodeFlagsGusset);
+        rearRailTip[static_cast<std::size_t>(side)] = addNode(
+            "rear_rail_tip_" + suffix, {rearRailTipX, yRail, railZ},
+            nodeFlagsFlange | nodeFlagsGusset);
+        rearCrashTip[static_cast<std::size_t>(side)] = addNode(
+            "rear_crash_tip_" + suffix, {rearBumperX, yRail, rearCrashZ},
+            nodeFlagsFlange | nodeFlagsGusset);
+        rearBumperEnd[static_cast<std::size_t>(side)] = addNode(
+            "rear_bumper_end_" + suffix, {rearBumperX, yBumper, rearCrashZ}, nodeFlagsEndCap);
+        engineMountNode[static_cast<std::size_t>(side)] = addNode(
+            "engine_mount_" + suffix, {mountX, sign * 0.095f, engineMountZ}, nodeFlagsMount);
+        if (opposedEngineLayout) {
+            engineMountTopNode[static_cast<std::size_t>(side)] = addNode(
+                "engine_mount_bracket_top_" + suffix, {mountX, sign * railY, 0.130f},
+                nodeFlagsMount | nodeFlagsGusset);
+            engineMountInboardNode[static_cast<std::size_t>(side)] = addNode(
+                "engine_mount_bracket_inboard_" + suffix, {mountX, sign * 0.145f, 0.130f},
+                nodeFlagsGusset);
+            engineMountDropNode[static_cast<std::size_t>(side)] = addNode(
+                "engine_mount_bracket_drop_" + suffix, {mountX, sign * 0.145f, engineMountZ},
+                nodeFlagsGusset);
+        }
+
+        // Cabin side sills, tunnel rails, pillars and roof rails.
+        addMember("sill_" + suffix + "_front", "frame_sill_" + suffix,
+                  sillFront[static_cast<std::size_t>(side)], sillMid[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::sill, VehicleFrameMemberShape::extrudedBox,
+                  0.120f, 0.150f, 0.012f, "aluminium");
+        addMember("sill_" + suffix + "_rear", "frame_sill_" + suffix,
+                  sillMid[static_cast<std::size_t>(side)], sillRear[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::sill, VehicleFrameMemberShape::extrudedBox,
+                  0.120f, 0.150f, 0.012f, "aluminium");
+        addMember("tunnel_" + suffix + "_front", "frame_tunnel_" + suffix,
+                  tunnelFront[static_cast<std::size_t>(side)], tunnelMid[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::tunnelRail, VehicleFrameMemberShape::extrudedBox,
+                  0.045f, 0.115f, 0.008f, "aluminium");
+        addMember("tunnel_" + suffix + "_rear", "frame_tunnel_" + suffix,
+                  tunnelMid[static_cast<std::size_t>(side)], tunnelRear[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::tunnelRail, VehicleFrameMemberShape::extrudedBox,
+                  0.045f, 0.115f, 0.008f, "aluminium");
+        addMember("a_pillar_" + suffix + "_lower", "frame_a_pillar_" + suffix,
+                  sillFront[static_cast<std::size_t>(side)], pillarDash[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::cabinPillar, VehicleFrameMemberShape::extrudedBox,
+                  0.070f, 0.060f, 0.010f, "aluminium");
+        addMember("a_pillar_" + suffix + "_upper", "frame_a_pillar_" + suffix,
+                  pillarDash[static_cast<std::size_t>(side)], roofFront[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::cabinPillar, VehicleFrameMemberShape::extrudedBox,
+                  0.070f, 0.060f, 0.010f, "aluminium");
+        addMember("c_pillar_" + suffix + "_lower", "frame_c_pillar_" + suffix,
+                  sillRear[static_cast<std::size_t>(side)], uprightHeader[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::cabinPillar, VehicleFrameMemberShape::extrudedBox,
+                  0.065f, 0.060f, 0.010f, "aluminium");
+        addMember("c_pillar_" + suffix + "_upper", "frame_c_pillar_" + suffix,
+                  uprightHeader[static_cast<std::size_t>(side)], roofRear[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::cabinPillar, VehicleFrameMemberShape::extrudedBox,
+                  0.065f, 0.060f, 0.010f, "aluminium");
+        addMember("roof_rail_" + suffix, "frame_roof_rail_" + suffix,
+                  roofFront[static_cast<std::size_t>(side)], roofRear[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::roofRail, VehicleFrameMemberShape::extrudedBox,
+                  0.055f, 0.055f, 0.010f, "aluminium");
+
+        // Sill to bay rail transitions and bay uprights.
+        addMember("front_sill_transition_" + suffix, "frame_front_sill_transition_" + suffix,
+                  sillFront[static_cast<std::size_t>(side)], frontRailRoot[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.085f, 0.095f, 0.010f, "aluminium");
+        addMember("front_bay_post_" + suffix, "frame_front_bay_post_" + suffix,
+                  frontRailRoot[static_cast<std::size_t>(side)], frontUpperRoot[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crossMember, VehicleFrameMemberShape::extrudedBox,
+                  0.048f, 0.048f, 0.008f, "aluminium");
+        addMember("rear_sill_transition_" + suffix, "frame_rear_sill_transition_" + suffix,
+                  sillRear[static_cast<std::size_t>(side)], rearRailRoot[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.085f, 0.095f, 0.010f, "aluminium");
+        addMember("rear_bay_post_" + suffix, "frame_rear_bay_post_" + suffix,
+                  rearRailRoot[static_cast<std::size_t>(side)], rearUpperRoot[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crossMember, VehicleFrameMemberShape::extrudedBox,
+                  0.048f, 0.048f, 0.008f, "aluminium");
+
+        // Front longitudinal rails and crash structure.
+        addMember("front_lower_rail_" + suffix + "_root_cg", "frame_front_rail_" + suffix,
+                  frontRailRoot[static_cast<std::size_t>(side)], frontLowCg[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.075f, 0.095f, 0.012f, "aluminium");
+        addMember("front_lower_rail_" + suffix + "_cg_away", "frame_front_rail_" + suffix,
+                  frontLowCg[static_cast<std::size_t>(side)], frontLowAway[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.075f, 0.095f, 0.012f, "aluminium");
+        addMember("front_lower_rail_" + suffix + "_away_crash", "frame_front_rail_" + suffix,
+                  frontLowAway[static_cast<std::size_t>(side)], frontCrashRoot[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.075f, 0.095f, 0.012f, "aluminium");
+        addMember("front_upper_rail_" + suffix + "_root_cg", "frame_front_upper_rail_" + suffix,
+                  frontUpperRoot[static_cast<std::size_t>(side)], frontUpCg[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.050f, 0.032f, 0.008f, "aluminium");
+        addMember("front_crash_box_" + suffix + "_root_mid", "frame_front_crash_box_" + suffix,
+                  frontCrashRoot[static_cast<std::size_t>(side)], frontCrashMid[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crashBox, VehicleFrameMemberShape::crashBox,
+                  0.078f, 0.084f, 0.020f, "aluminium");
+        addMember("front_crash_box_" + suffix + "_mid_tip", "frame_front_crash_box_" + suffix,
+                  frontCrashMid[static_cast<std::size_t>(side)], frontCrashTip[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crashBox, VehicleFrameMemberShape::crashBox,
+                  0.078f, 0.084f, 0.020f, "aluminium");
+        addMember("front_bumper_wing_" + suffix, "frame_front_bumper_beam",
+                  frontCrashTip[static_cast<std::size_t>(side)], frontBumperEnd[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::bumperBeam, VehicleFrameMemberShape::extrudedBox,
+                  0.075f, 0.095f, 0.016f, "aluminium");
+
+        // Front shock tower portal (tube legs and extruded crown bridge).
+        addMember("front_tower_" + suffix + "_post_cg", "frame_damper_tower_" + fCorner,
+                  frontLowCg[static_cast<std::size_t>(side)], frontUpCg[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crossMember, VehicleFrameMemberShape::extrudedBox,
+                  0.052f, 0.044f, 0.008f, "aluminium");
+        addMember("front_tower_" + suffix + "_up_cg", "frame_damper_tower_" + fCorner,
+                  frontUpCg[static_cast<std::size_t>(side)], frontTowerCg[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::diagonalBrace, VehicleFrameMemberShape::tube,
+                  0.040f, 0.040f, 0.0f, "aluminium");
+        addMember("front_tower_" + suffix + "_post_away", "frame_damper_tower_" + fCorner,
+                  frontLowAway[static_cast<std::size_t>(side)], frontUpAway[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crossMember, VehicleFrameMemberShape::extrudedBox,
+                  0.052f, 0.044f, 0.008f, "aluminium");
+        addMember("front_tower_" + suffix + "_up_away", "frame_damper_tower_" + fCorner,
+                  frontUpAway[static_cast<std::size_t>(side)], frontTowerAway[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::diagonalBrace, VehicleFrameMemberShape::tube,
+                  0.040f, 0.040f, 0.0f, "aluminium");
+        addMember("front_tower_" + suffix + "_bridge", "frame_damper_tower_" + fCorner,
+                  frontTowerCg[static_cast<std::size_t>(side)], frontTowerAway[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::diagonalBrace, VehicleFrameMemberShape::extrudedBox,
+                  0.052f, 0.045f, 0.009f, "cast_aluminium");
+
+        // Rear longitudinal rails, engine bay upper rails and crash structure.
+        addMember("rear_lower_rail_" + suffix + "_root_engine", "frame_rear_rail_" + suffix,
+                  rearRailRoot[static_cast<std::size_t>(side)], rearEngineStation[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.038f, 0.085f, 0.009f, "aluminium");
+        addMember("rear_lower_rail_" + suffix + "_engine_cg", "frame_rear_rail_" + suffix,
+                  rearEngineStation[static_cast<std::size_t>(side)], rearLowCg[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.038f, 0.085f, 0.009f, "aluminium");
+        addMember("rear_lower_rail_" + suffix + "_cg_away", "frame_rear_rail_" + suffix,
+                  rearLowCg[static_cast<std::size_t>(side)], rearLowAway[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.038f, 0.085f, 0.009f, "aluminium");
+        addMember("rear_lower_rail_" + suffix + "_away_tip", "frame_rear_rail_" + suffix,
+                  rearLowAway[static_cast<std::size_t>(side)], rearRailTip[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.038f, 0.085f, 0.009f, "aluminium");
+        addMember("rear_upper_rail_" + suffix + "_root_engine", "frame_rear_upper_rail_" + suffix,
+                  rearUpperRoot[static_cast<std::size_t>(side)], rearUpperEngineStation[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.050f, 0.032f, 0.008f, "aluminium");
+        addMember("rear_upper_rail_" + suffix + "_engine_cg", "frame_rear_upper_rail_" + suffix,
+                  rearUpperEngineStation[static_cast<std::size_t>(side)], rearUpCg[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::mainRail, VehicleFrameMemberShape::extrudedBox,
+                  0.050f, 0.032f, 0.008f, "aluminium");
+        addMember("rear_engine_post_" + suffix, "frame_rear_engine_post_" + suffix,
+                  rearEngineStation[static_cast<std::size_t>(side)], rearUpperEngineStation[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crossMember, VehicleFrameMemberShape::extrudedBox,
+                  0.048f, 0.048f, 0.008f, "aluminium");
+        if (opposedEngineLayout) {
+            addMember("engine_mount_arm_" + suffix + "_top_post", "frame_engine_mount_arm_" + suffix,
+                      rearUpperEngineStation[static_cast<std::size_t>(side)], engineMountTopNode[static_cast<std::size_t>(side)],
+                      VehicleFrameMemberRole::mountBracket, VehicleFrameMemberShape::extrudedBox,
+                      0.040f, 0.038f, 0.008f, "cast_aluminium");
+            addMember("engine_mount_arm_" + suffix + "_top_beam", "frame_engine_mount_arm_" + suffix,
+                      engineMountTopNode[static_cast<std::size_t>(side)], engineMountInboardNode[static_cast<std::size_t>(side)],
+                      VehicleFrameMemberRole::mountBracket, VehicleFrameMemberShape::extrudedBox,
+                      0.040f, 0.038f, 0.008f, "cast_aluminium");
+            addMember("engine_mount_arm_" + suffix + "_drop", "frame_engine_mount_arm_" + suffix,
+                      engineMountInboardNode[static_cast<std::size_t>(side)], engineMountDropNode[static_cast<std::size_t>(side)],
+                      VehicleFrameMemberRole::mountBracket, VehicleFrameMemberShape::extrudedBox,
+                      0.040f, 0.038f, 0.008f, "cast_aluminium");
+            addMember("engine_mount_arm_" + suffix + "_lower_link", "frame_engine_mount_arm_" + suffix,
+                      engineMountDropNode[static_cast<std::size_t>(side)], engineMountNode[static_cast<std::size_t>(side)],
+                      VehicleFrameMemberRole::mountBracket, VehicleFrameMemberShape::extrudedBox,
+                      0.040f, 0.038f, 0.008f, "cast_aluminium");
+        } else {
+            addMember("engine_mount_arm_" + suffix, "frame_engine_mount_arm_" + suffix,
+                      rearEngineStation[static_cast<std::size_t>(side)], engineMountNode[static_cast<std::size_t>(side)],
+                      VehicleFrameMemberRole::mountBracket, VehicleFrameMemberShape::extrudedBox,
+                      0.044f, 0.040f, 0.009f, "cast_aluminium");
+        }
+        addMember("rear_crash_box_" + suffix, "frame_rear_crash_box_" + suffix,
+                  rearRailTip[static_cast<std::size_t>(side)], rearCrashTip[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crashBox, VehicleFrameMemberShape::crashBox,
+                  0.078f, 0.084f, 0.020f, "aluminium");
+        addMember("rear_bumper_wing_" + suffix, "frame_rear_bumper_beam",
+                  rearCrashTip[static_cast<std::size_t>(side)], rearBumperEnd[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::bumperBeam, VehicleFrameMemberShape::extrudedBox,
+                  0.075f, 0.095f, 0.016f, "aluminium");
+
+        // Rear shock tower portal.
+        addMember("rear_tower_" + suffix + "_post_cg", "frame_damper_tower_" + rCorner,
+                  rearLowCg[static_cast<std::size_t>(side)], rearUpCg[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crossMember, VehicleFrameMemberShape::extrudedBox,
+                  0.052f, 0.044f, 0.008f, "aluminium");
+        addMember("rear_tower_" + suffix + "_up_cg", "frame_damper_tower_" + rCorner,
+                  rearUpCg[static_cast<std::size_t>(side)], rearTowerCg[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::diagonalBrace, VehicleFrameMemberShape::tube,
+                  0.040f, 0.040f, 0.0f, "aluminium");
+        addMember("rear_tower_" + suffix + "_post_away", "frame_damper_tower_" + rCorner,
+                  rearLowAway[static_cast<std::size_t>(side)], rearUpAway[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::crossMember, VehicleFrameMemberShape::extrudedBox,
+                  0.052f, 0.044f, 0.008f, "aluminium");
+        addMember("rear_tower_" + suffix + "_up_away", "frame_damper_tower_" + rCorner,
+                  rearUpAway[static_cast<std::size_t>(side)], rearTowerAway[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::diagonalBrace, VehicleFrameMemberShape::tube,
+                  0.040f, 0.040f, 0.0f, "aluminium");
+        addMember("rear_tower_" + suffix + "_bridge", "frame_damper_tower_" + rCorner,
+                  rearTowerCg[static_cast<std::size_t>(side)], rearTowerAway[static_cast<std::size_t>(side)],
+                  VehicleFrameMemberRole::diagonalBrace, VehicleFrameMemberShape::extrudedBox,
+                  0.052f, 0.045f, 0.009f, "cast_aluminium");
+    }
+
+    // --- Transverse floor, cowl and bumper members between declared nodes ---
+    addMember("floor_cross_front_left", "floor_crossmember_front",
+              sillFront[0], tunnelFront[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.060f, 0.060f, 0.009f, "aluminium");
+    addMember("floor_cross_front_center", "floor_crossmember_front",
+              tunnelFront[1], tunnelFront[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.055f, 0.060f, 0.009f, "aluminium");
+    addMember("floor_cross_front_right", "floor_crossmember_front",
+              sillFront[1], tunnelFront[1], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.060f, 0.060f, 0.009f, "aluminium");
+    addMember("floor_cross_mid_left", "floor_crossmember_mid",
+              sillMid[0], tunnelMid[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.060f, 0.060f, 0.009f, "aluminium");
+    addMember("floor_cross_mid_center", "floor_crossmember_mid",
+              tunnelMid[1], tunnelMid[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.055f, 0.060f, 0.009f, "aluminium");
+    addMember("floor_cross_mid_right", "floor_crossmember_mid",
+              sillMid[1], tunnelMid[1], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.060f, 0.060f, 0.009f, "aluminium");
+    addMember("floor_cross_rear_left", "floor_crossmember_rear",
+              sillRear[0], tunnelRear[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.060f, 0.060f, 0.009f, "aluminium");
+    addMember("floor_cross_rear_center", "floor_crossmember_rear",
+              tunnelRear[1], tunnelRear[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.055f, 0.060f, 0.009f, "aluminium");
+    addMember("floor_cross_rear_right", "floor_crossmember_rear",
+              sillRear[1], tunnelRear[1], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.060f, 0.060f, 0.009f, "aluminium");
+    addMember("roof_header_front", "frame_roof_header_front",
+              roofFront[1], roofFront[0], VehicleFrameMemberRole::roofRail,
+              VehicleFrameMemberShape::extrudedBox, 0.055f, 0.050f, 0.009f, "aluminium");
+    addMember("roof_header_rear", "frame_roof_header_rear",
+              roofRear[1], roofRear[0], VehicleFrameMemberRole::roofRail,
+              VehicleFrameMemberShape::extrudedBox, 0.055f, 0.050f, 0.009f, "aluminium");
+    addMember("dash_crossmember", "frame_dash_crossmember",
+              pillarDash[1], pillarDash[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.050f, 0.045f, 0.008f, "aluminium");
+    addMember("firewall_header", "frame_firewall_header",
+              uprightHeader[1], uprightHeader[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.060f, 0.050f, 0.009f, "aluminium");
+
+    addMember("front_cowl_cross", "frame_front_cowl_cross",
+              frontUpperRoot[1], frontUpperRoot[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.055f, 0.052f, 0.009f, "aluminium");
+    addMember("front_crossmember_arb", "frame_cross_brace_front",
+              frontLowCg[1], frontLowCg[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.062f, 0.070f, 0.010f, "cast_aluminium");
+    addMember("front_crossmember_rack", "frame_front_rack_cross",
+              frontLowAway[1], frontLowAway[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.055f, 0.060f, 0.009f, "aluminium");
+    addMember("front_cooling_cross", "frame_front_cooling_cross",
+              frontCrashRoot[1], frontCrashRoot[0], VehicleFrameMemberRole::coolingSupport,
+              VehicleFrameMemberShape::extrudedBox, 0.045f, 0.055f, 0.008f, "aluminium");
+    addMember("front_crash_cross", "frame_front_crash_cross",
+              frontCrashMid[1], frontCrashMid[0], VehicleFrameMemberRole::coolingSupport,
+              VehicleFrameMemberShape::extrudedBox, 0.045f, 0.055f, 0.008f, "aluminium");
+    addMember("front_bumper_center", "frame_front_bumper_beam",
+              frontCrashTip[1], frontCrashTip[0], VehicleFrameMemberRole::bumperBeam,
+              VehicleFrameMemberShape::extrudedBox, 0.075f, 0.095f, 0.016f, "aluminium");
+    addMember("front_strut_brace", "frame_strut_brace_front",
+              frontTowerAway[1], frontTowerAway[0], VehicleFrameMemberRole::diagonalBrace,
+              VehicleFrameMemberShape::tube, 0.042f, 0.042f, 0.0f, "aluminium");
+
+    addMember("rear_cowl_cross", "frame_rear_cowl_cross",
+              rearUpperRoot[1], rearUpperRoot[0], VehicleFrameMemberRole::crossMember,
+              VehicleFrameMemberShape::extrudedBox, 0.055f, 0.052f, 0.009f, "aluminium");
+    addMember("rear_bumper_center", "frame_rear_bumper_beam",
+              rearCrashTip[1], rearCrashTip[0], VehicleFrameMemberRole::bumperBeam,
+              VehicleFrameMemberShape::extrudedBox, 0.075f, 0.095f, 0.016f, "aluminium");
+    addMember("rear_strut_brace", "frame_strut_brace_rear",
+              rearTowerAway[1], rearTowerAway[0], VehicleFrameMemberRole::diagonalBrace,
+              VehicleFrameMemberShape::tube, 0.042f, 0.042f, 0.0f, "aluminium");
+
+    // Root connectivity anchor is the left-mid sill node.
+    spec.rootNode = sillMid[0];
+    (void)rearRailRoot;
+    (void)frontRailRoot;
+
+    // --- Clearance zones (approximate packaging bounds from cfg/info) ---
+    // 1. Wheel/tire swept boxes at the physical axle and track positions.
+    for (int i = 0; i < 4; ++i) {
+        const float side = (i == 0 || i == 2) ? 1.0f : -1.0f;
+        const float axle = (i < 2) ? f : r;
+        const float tireWidth = (i < 2) ? 0.235f : 0.295f;
+        const float inner = halfTrack - tireWidth * 0.5f;
+        const float outer = halfTrack + tireWidth * 0.5f;
+        const float bottom = -cgHeight;
+        const float top = -cgHeight + 2.0f * wheelRadius;
+        const std::string corner = i == 0 ? "fl" : i == 1 ? "fr" : i == 2 ? "rl" : "rr";
+        addBoxZone("tire_" + corner, VehicleFrameClearanceCategory::wheel,
+                   {axle - wheelRadius, side > 0.0f ? inner : -outer, bottom},
+                   {axle + wheelRadius, side > 0.0f ? outer : -inner, top});
+    }
+
+    // 2. Exhaust packaging zones mirror the visual exhaust layout formulas
+    // (primary lanes, collectors, tail routes, resonators, mufflers, tips).
+    {
+        const bool inlineLayout = std::abs(info.bankAngle) < 1e-6;
+        const bool opposed = std::abs(info.bankAngle) > 150.0;
+        const bool vLayout = !inlineLayout && !opposed;
+        const float bore = static_cast<float>(info.bore > 0.0 ? info.bore : 0.0845);
+        const float deck = static_cast<float>(info.rod + 0.5 * info.stroke) + 0.028f;
+        const float headerRadius = static_cast<float>(info.exhaustDiameter * 0.5 + 0.0015);
+        const float tailRadius = static_cast<float>(info.tailDiameter * 0.5 + 0.0015);
+        const float mufflerRadius = static_cast<float>(info.mufflerDiameter * 0.5 + 0.003);
+        struct Port {
+            V3 position;
+            V3 direction;
+            int bank;
+        };
+        std::array<std::vector<Port>, 2> ports;
+        for (int i = 0; i < info.count && i < 16; ++i) {
+            const float rot = static_cast<float>(info.bankAngleCyl[i]);
+            const int bank = std::clamp(info.cylinderBank[i], 0, 1);
+            const float sign = bank == 0 ? -1.0f : 1.0f;
+            const V3 axis{0.0f, std::sin(rot), std::cos(rot)};
+            const V3 outward{0.0f, sign * std::cos(rot), -sign * std::sin(rot)};
+            const V3 base{engineOrigin.x + static_cast<float>(info.station[i]), 0.0f, engineOrigin.z};
+            const V3 head = base + axis * (deck + 0.022f);
+            const V3 port = head + outward * (bore * 0.68f);
+            ports[static_cast<std::size_t>(bank)].push_back({port, outward, bank});
+        }
+        const float end = r - 0.88f;
+        for (int bank = 0; bank < 2; ++bank) {
+            auto& group = ports[static_cast<std::size_t>(bank)];
+            if (group.empty()) continue;
+            const float sign = bank == 0 ? -1.0f : 1.0f;
+            const std::string bankLabel = std::to_string(bank);
+            std::sort(group.begin(), group.end(), [](const Port& a, const Port& b) {
+                return a.position.x < b.position.x;
+            });
+            const float lanePitch = 2.0f * headerRadius + 0.012f;
+            const float laneOffset = vLayout ? 0.010f
+                : std::abs(group.front().direction.y) * 0.055f;
+            const float sideStart = std::max(std::abs(group.front().position.y) + laneOffset, 0.12f);
+            const float laneZ = inlineLayout ? 0.05f
+                : std::max(-0.24f, group.front().position.z +
+                    (vLayout ? -0.135f : group.front().direction.z * 0.08f));
+            const float inletX = group.front().position.x - 0.27f;
+            const float halfSpread = 0.5f * lanePitch * static_cast<float>(group.size() - 1);
+            for (std::size_t j = 0; j < group.size(); ++j) {
+                const auto& port = group[j];
+                const float laneY = sign * (sideStart + static_cast<float>(j) * lanePitch);
+                const V3 a = port.position;
+                const V3 b = a + port.direction * (opposed ? 0.10f : (vLayout ? 0.065f : 0.08f));
+                const V3 d{std::max(inletX + 0.020f,
+                                    a.x - 0.18f - 0.12f * std::abs(laneY - a.y)), laneY, laneZ};
+                const V3 c = d + V3{opposed ? 0.09f : 0.105f, 0.0f, 0.0f};
+                const V3 finish{inletX - 0.004f, laneY, laneZ};
+                const auto bezier = [&](float t) {
+                    const float u = 1.0f - t;
+                    return a * (u * u * u) + b * (3.0f * u * u * t) +
+                           c * (3.0f * u * t * t) + d * (t * t * t);
+                };
+                constexpr int headerSegments = 8;
+                V3 previous = bezier(0.0f);
+                for (int seg = 1; seg <= headerSegments; ++seg) {
+                    const V3 next = bezier(static_cast<float>(seg) /
+                                           static_cast<float>(headerSegments));
+                    addCapsuleZone("header_bank_" + bankLabel + "_" + std::to_string(j) +
+                                   "_" + std::to_string(seg - 1),
+                                   VehicleFrameClearanceCategory::header,
+                                   previous, next, headerRadius + 0.008f);
+                    previous = next;
+                }
+                addCapsuleZone("header_bank_" + bankLabel + "_" + std::to_string(j) + "_lane",
+                               VehicleFrameClearanceCategory::header,
+                               previous, finish, headerRadius + 0.008f);
+            }
+
+            const float inletRadius = headerRadius + 0.006f;
+            const float inletArea = static_cast<float>(pi) * inletRadius * inletRadius +
+                                    4.0f * inletRadius * halfSpread;
+            const float outletArea = static_cast<float>(pi) * tailRadius * tailRadius;
+            const float collectorLength = std::clamp(
+                static_cast<float>(info.collectorVolume) /
+                    ((inletArea + outletArea) * 0.5f), 0.12f, 0.23f);
+            const V3 collectorIn{inletX, sign * (sideStart + halfSpread), laneZ};
+            const V3 collectorOut = collectorIn - V3{collectorLength, 0.0f, 0.0f};
+            const float collectorHalfY = halfSpread + inletRadius + 0.004f;
+            const float collectorHalfZ = inletRadius + 0.004f;
+            addBoxZone("collector_bank_" + bankLabel, VehicleFrameClearanceCategory::exhaust,
+                       {collectorOut.x - 0.012f, collectorIn.y - collectorHalfY, laneZ - collectorHalfZ},
+                       {inletX + 0.022f, collectorIn.y + collectorHalfY, laneZ + collectorHalfZ});
+            // Collector inlet flange ears (six per active collector).
+            {
+                const float span = std::max(0.020f, halfSpread);
+                const float flangeX = inletX + 0.004f;
+                const std::array<std::pair<float, float>, 6> tabs{{
+                    {collectorIn.y + 0.70f * span, laneZ + inletRadius + 0.010f},
+                    {collectorIn.y + 0.70f * span, laneZ - inletRadius - 0.010f},
+                    {collectorIn.y - 0.70f * span, laneZ + inletRadius + 0.010f},
+                    {collectorIn.y - 0.70f * span, laneZ - inletRadius - 0.010f},
+                    {collectorIn.y + span + inletRadius + 0.009f, laneZ},
+                    {collectorIn.y - span - inletRadius - 0.009f, laneZ}}};
+                for (std::size_t tabIndex = 0; tabIndex < tabs.size(); ++tabIndex) {
+                    const float ty = tabs[tabIndex].first;
+                    const float tz = tabs[tabIndex].second;
+                    addBoxZone("collector_ear_" + bankLabel + "_" + std::to_string(tabIndex),
+                               VehicleFrameClearanceCategory::exhaust,
+                               {flangeX - 0.009f, ty - 0.017f, tz - 0.017f},
+                               {flangeX + 0.009f, ty + 0.017f, tz + 0.017f});
+                }
+            }
+
+            const float mufflerLength = std::clamp(static_cast<float>(info.mufflerLength),
+                0.0f, std::max(0.0f, collectorOut.x - end - 0.14f));
+            const float start = end + mufflerLength;
+            const V3 p3{start, sign * 0.27f, -0.19f};
+            const V3 p1 = collectorOut + V3{-0.05f, 0.0f, 0.0f};
+            const V3 p2{std::lerp(p1.x, p3.x, 0.65f), sign * 0.30f, -0.20f};
+            const float tailMargin = tailRadius + 0.012f;
+            addCapsuleZone("exhaust_tail_" + bankLabel + "_0",
+                           VehicleFrameClearanceCategory::exhaust,
+                           collectorOut, p1, tailMargin);
+            addCapsuleZone("exhaust_tail_" + bankLabel + "_1",
+                           VehicleFrameClearanceCategory::exhaust,
+                           p1, p2, tailMargin);
+            addCapsuleZone("exhaust_tail_" + bankLabel + "_2",
+                           VehicleFrameClearanceCategory::exhaust,
+                           p2, p3, tailMargin);
+            const float tipRadius = static_cast<float>(info.tailDiameter * 0.5 / std::sqrt(2.0)) + 0.0015f;
+            if (mufflerLength > 0.001f) {
+                addCapsuleZone("exhaust_muffler_" + bankLabel,
+                               VehicleFrameClearanceCategory::exhaust,
+                               p3, {end, sign * 0.27f, -0.19f}, mufflerRadius + 0.010f);
+            } else {
+                addCapsuleZone("exhaust_muffler_" + bankLabel,
+                               VehicleFrameClearanceCategory::exhaust,
+                               p3, {end, sign * 0.27f, -0.19f}, tailMargin);
+            }
+            addCapsuleZone("exhaust_tip_" + bankLabel, VehicleFrameClearanceCategory::exhaust,
+                           {end, sign * 0.27f, -0.19f},
+                           {end - 0.15f, sign * 0.27f, -0.19f}, tipRadius + 0.010f);
+            if (info.resonatorLength > 0.001) {
+                const V3 resonatorDir = unit(V3{-0.70f, -sign * 0.55f, 0.45f});
+                const V3 resonatorEnd = p2 + resonatorDir * static_cast<float>(info.resonatorLength);
+                const float branchRadius =
+                    static_cast<float>(info.resonatorDiameter * 0.5 + 0.0015);
+                addCapsuleZone("exhaust_resonator_" + bankLabel,
+                               VehicleFrameClearanceCategory::exhaust,
+                               p2, resonatorEnd, branchRadius + 0.010f);
+            }
+        }
+        // 3. Intake plenum, throttle necks, hoses and airboxes.
+        const float plenumZ = engineOrigin.z + (opposed ? 0.23f : (deck + 0.12f));
+        float minSt = 0.0f, maxSt = 0.0f;
+        for (int i = 0; i < info.count && i < 16; ++i) {
+            const float st = static_cast<float>(info.station[i]);
+            if (i == 0) minSt = maxSt = st;
+            else { minSt = std::min(minSt, st); maxSt = std::max(maxSt, st); }
+        }
+        const float lengthX = std::max(0.24f, maxSt - minSt + 0.16f);
+        for (int plenum = 0; plenum < info.intakePlenums; ++plenum) {
+            const float y = info.intakePlenums == 1 ? 0.0f : (plenum == 0 ? -0.051f : 0.051f);
+            const float plenumWidth = info.intakePlenums == 1 ? 0.18f : 0.086f;
+            addBoxZone("intake_plenum_" + std::to_string(plenum),
+                       VehicleFrameClearanceCategory::intake,
+                       {engineOrigin.x - lengthX * 0.5f - 0.012f,
+                        y - plenumWidth * 0.5f - 0.012f, plenumZ - 0.050f},
+                       {engineOrigin.x + lengthX * 0.5f + 0.070f,
+                        y + plenumWidth * 0.5f + 0.012f, plenumZ + 0.050f});
+        }
+        const float airboxRadius = static_cast<float>(info.airboxDiameter * 0.5 + 0.0015);
+        const float throatRadius = static_cast<float>(info.throttleDiameter * 0.5 + 0.0025);
+        for (int branch = 0; branch < info.intakeBranches; ++branch) {
+            const float sign = info.intakeBranches == 1 ? 1.0f : (branch == 0 ? -1.0f : 1.0f);
+            const V3 throttle{engineOrigin.x + lengthX * 0.5f,
+                              info.intakeBranches == 1 ? 0.0f : sign * 0.055f, plenumZ};
+            const V3 hoseStart = throttle + V3{0.055f, 0.0f, 0.0f};
+            const V3 boxPort{engineOrigin.x + lengthX * 0.5f + 0.14f, sign * 0.26f, plenumZ - 0.07f};
+            addCapsuleZone("intake_throttle_neck_" + std::to_string(branch),
+                           VehicleFrameClearanceCategory::intake,
+                           throttle, hoseStart, throatRadius + 0.012f);
+            addCapsuleZone("intake_hose_" + std::to_string(branch),
+                           VehicleFrameClearanceCategory::intake,
+                           hoseStart, boxPort, airboxRadius + 0.010f);
+            const V3 boxEnd = boxPort + V3{0.0f, sign * 0.18f, 0.0f};
+            const float boxMinY = std::min(boxPort.y, boxEnd.y) - 0.010f;
+            const float boxMaxY = std::max(boxPort.y, boxEnd.y) + 0.010f;
+            addBoxZone("intake_airbox_" + std::to_string(branch),
+                       VehicleFrameClearanceCategory::intake,
+                       {boxPort.x - 0.107f, boxMinY, boxPort.z - 0.062f},
+                       {boxPort.x + 0.107f, boxMaxY, boxPort.z + 0.068f});
+        }
+    }
+
+    // 4. Suspension coilover spring/damper capsules and arm sweeps.
+    {
+        const float staticWheelZ = wheelRadius - cgHeight;
+        for (int i = 0; i < 4; ++i) {
+            const float side = (i == 1 || i == 3) ? -1.0f : 1.0f;
+            const float axle = i < 2 ? f : r;
+            const float inboard = i < 2 ? 0.100f : 0.125f;
+            const float innerY = side * p;
+            const V3 wheelCenter{axle, side * halfTrack, staticWheelZ};
+            const V3 lowerOuter = wheelCenter + V3{0.0f, -side * inboard, -0.105f};
+            const V3 upperOuter = wheelCenter + V3{0.0f, -side * inboard, 0.105f};
+            const V3 lowerFront{axle + 0.20f, innerY, -0.235f};
+            const V3 lowerRear{axle - 0.20f, innerY, -0.235f};
+            const V3 upperFront{axle + 0.16f, innerY, -0.04f};
+            const V3 upperRear{axle - 0.16f, innerY, -0.04f};
+            const V3 lowerMount = lowerOuter * 0.76f + (lowerFront + lowerRear) * 0.12f;
+            const V3 topMount{axle, innerY, 0.115f};
+            const V3 damper = topMount - lowerMount;
+            const V3 topSeat = topMount - damper * 0.10f;
+            const std::string corner = i == 0 ? "fl" : i == 1 ? "fr" : i == 2 ? "rl" : "rr";
+            addCapsuleZone("coilover_" + corner, VehicleFrameClearanceCategory::suspension,
+                           lowerMount, topSeat, 0.056f);
+            const auto armZone = [&](const std::string& id, V3 pivot, V3 outer, float radius) {
+                const V3 start = pivot + (outer - pivot) * 0.35f;
+                addCapsuleZone(id, VehicleFrameClearanceCategory::suspension,
+                               start, outer, radius);
+            };
+            armZone("lower_arm_front_" + corner, lowerFront, lowerOuter, 0.030f);
+            armZone("lower_arm_rear_" + corner, lowerRear, lowerOuter, 0.030f);
+            armZone("upper_arm_front_" + corner, upperFront, upperOuter, 0.024f);
+            armZone("upper_arm_rear_" + corner, upperRear, upperOuter, 0.024f);
+        }
+    }
+    return spec;
+}
+
 std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConfig& cfg,
                                                                  const VisualEngineInfo& info) {
     std::vector<VisualPartDescriptor> parts;
@@ -248,22 +988,98 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
     add("frame_sill_bolt_rows", "frame_main", "steel",
         {(firewall + toe) * 0.5f, sill, -0.26f + 0.089f});
     add("frame_floor_tunnel", "frame_main", "aluminium",
-        {(firewall + toe) * 0.5f, 0.0f, -0.215f});
+        {(firewall + toe) * 0.5f, 0.0f, -0.20f});
     add("floor_underbody_left", "floor_pan", "aluminium",
-        {(firewall + toe) * 0.5f, sill * 0.70f, -0.341f});
+        {(firewall + toe) * 0.5f, sill * 0.58f, -0.325f});
     add("floor_underbody_right", "floor_pan", "aluminium",
-        {(firewall + toe) * 0.5f, -sill * 0.70f, -0.341f});
-    add("floor_crossmember_front", "floor_pan", "aluminium", {toe + 0.10f, 0.0f, -0.35f});
-    add("floor_crossmember_rear", "floor_pan", "aluminium", {firewall - 0.10f, 0.0f, -0.35f});
+        {(firewall + toe) * 0.5f, -sill * 0.58f, -0.325f});
+    add("floor_crossmember_front", "floor_pan", "aluminium", {toe, 0.0f, -0.26f});
+    add("floor_crossmember_mid", "floor_pan", "aluminium",
+        {0.5f * (toe + firewall), 0.0f, -0.26f});
+    add("floor_crossmember_rear", "floor_pan", "aluminium", {firewall, 0.0f, -0.26f});
+    // Phase 7A explicit node-graph structural frame components.
+    {
+        const float p = pivotY(cfg);
+        const float frameTunnelY = std::max(0.12f, static_cast<float>(cfg.trackWidth) * 0.112f);
+        const float frameRoofY = sill * 0.87f;
+        const float frameRailZ = -0.235f;
+        const float frameMidX = 0.5f * (toe + firewall);
+        const float frameMountX = std::clamp(engineOrigin.x + 0.09f, r + 0.20f + 0.08f,
+                                             firewall - 0.08f);
+        const std::array<const char*, 2> frameSide{{"left", "right"}};
+        const std::array<float, 2> frameSign{{1.0f, -1.0f}};
+        for (int sideIndex = 0; sideIndex < 2; ++sideIndex) {
+            const std::string s(frameSide[static_cast<std::size_t>(sideIndex)]);
+            const float sign = frameSign[static_cast<std::size_t>(sideIndex)];
+            add("frame_tunnel_" + s, "frame_main", "aluminium",
+                {frameMidX, sign * frameTunnelY, -0.26f});
+            add("frame_a_pillar_" + s, "frame_main", "aluminium",
+                {(toe + (toe - 0.28f)) * 0.5f, sign * (sill + frameRoofY) * 0.5f, 0.025f});
+            add("frame_c_pillar_" + s, "frame_main", "aluminium",
+                {firewall, sign * (sill + frameRoofY) * 0.5f, 0.045f});
+            add("frame_roof_rail_" + s, "frame_main", "aluminium",
+                {0.5f * ((toe - 0.28f) + firewall), sign * frameRoofY, 0.33f});
+            add("frame_front_sill_transition_" + s, "frame_front_cradle", "aluminium",
+                {toe, sign * (sill + p) * 0.5f, -0.2475f});
+            add("frame_front_bay_post_" + s, "frame_front_cradle", "aluminium",
+                {toe, sign * p, -0.1375f});
+            add("frame_rear_sill_transition_" + s, "frame_rear_cradle", "aluminium",
+                {firewall, sign * (sill + p) * 0.5f, -0.2475f});
+            add("frame_rear_bay_post_" + s, "frame_rear_cradle", "aluminium",
+                {firewall, sign * p, -0.1375f});
+            add("frame_front_rail_" + s, "frame_front_cradle", "aluminium",
+                {(toe + f + 0.42f) * 0.5f, sign * p, frameRailZ});
+            add("frame_front_upper_rail_" + s, "frame_front_cradle", "aluminium",
+                {(toe + f + 0.16f) * 0.5f, sign * p, -0.04f});
+            add("frame_front_crash_box_" + s, "frame_front_cradle", "aluminium",
+                {f + 0.595f, sign * p, frameRailZ});
+            add("frame_rear_rail_" + s, "frame_rear_cradle", "aluminium",
+                {(firewall + r - 0.56f) * 0.5f, sign * p, frameRailZ});
+            add("frame_rear_upper_rail_" + s, "frame_rear_cradle", "aluminium",
+                {(firewall + r - 0.16f) * 0.5f, sign * p, -0.04f});
+            add("frame_rear_engine_post_" + s, "frame_rear_cradle", "aluminium",
+                {frameMountX, sign * p, -0.1375f});
+            add("frame_engine_mount_arm_" + s, "frame_rear_cradle", "cast_aluminium",
+                {frameMountX, sign * 0.28f, engineOrigin.z - 0.07f});
+            add("frame_rear_crash_box_" + s, "frame_rear_cradle", "aluminium",
+                {(r - 0.56f + r - 0.90f) * 0.5f, sign * p, -0.2725f});
+        }
+        add("frame_front_bumper_beam", "frame_front_cradle", "aluminium",
+            {f + 0.77f, 0.0f, frameRailZ});
+        add("frame_rear_bumper_beam", "frame_rear_cradle", "aluminium",
+            {r - 0.90f, 0.0f, -0.325f});
+        add("frame_front_cowl_cross", "frame_front_cradle", "aluminium",
+            {toe, 0.0f, -0.04f});
+        add("frame_rear_cowl_cross", "frame_rear_cradle", "aluminium",
+            {firewall, 0.0f, -0.04f});
+        add("frame_front_rack_cross", "frame_front_cradle", "cast_aluminium",
+            {f + 0.20f, 0.0f, frameRailZ});
+        add("frame_front_cooling_cross", "frame_front_cradle", "aluminium",
+            {f + 0.42f, 0.0f, frameRailZ});
+        add("frame_front_crash_cross", "frame_front_cradle", "aluminium",
+            {f + 0.52f, 0.0f, frameRailZ});
+        add("frame_roof_header_front", "frame_main", "aluminium",
+            {toe - 0.28f, 0.0f, 0.31f});
+        add("frame_roof_header_rear", "frame_main", "aluminium",
+            {firewall, 0.0f, 0.35f});
+        add("frame_dash_crossmember", "frame_main", "aluminium",
+            {toe - 0.28f * (0.02f + 0.26f) / 0.57f, 0.0f, 0.02f});
+        add("frame_firewall_header", "frame_main", "aluminium",
+            {firewall, 0.0f, 0.215f});
+    }
     add("bulkhead_firewall_plate", "bulkhead", "aluminium", {firewall, 0.0f, -0.13f});
     add("bulkhead_firewall_ports", "bulkhead", "bronze", {firewall, 0.0f, -0.12f});
     add("bulkhead_firewall_bolts", "bulkhead", "steel", {firewall, 0.0f, -0.05f});
-    add("frame_strut_brace_front", "frame_main", "aluminium", {f, 0.0f, kStrutBraceZ});
-    add("frame_strut_brace_rear", "frame_main", "aluminium", {r, 0.0f, kStrutBraceZ});
-    add("frame_cross_brace_front", "frame_front_cradle", "aluminium", {f, 0.0f, -0.295f});
-    add("frame_cross_brace_rear", "frame_rear_cradle", "aluminium", {r, 0.0f, -0.295f});
-    add("frame_tow_point_front", "frame_front_cradle", "steel", {f + 0.82f, 0.30f, -0.195f});
-    add("frame_tow_point_rear", "frame_rear_cradle", "steel", {r - 0.85f, -0.30f, -0.195f});
+    add("frame_strut_brace_front", "frame_main", "aluminium", {f + 0.085f, 0.0f, 0.172f});
+    add("frame_strut_brace_rear", "frame_main", "aluminium", {r - 0.085f, 0.0f, 0.172f});
+    add("frame_cross_brace_front", "frame_front_cradle", "cast_aluminium",
+        {f - 0.20f, 0.0f, -0.235f});
+    add("frame_cross_brace_rear", "frame_rear_cradle", "cast_aluminium",
+        {r - 0.20f, 0.0f, -0.235f});
+    add("frame_tow_point_front", "frame_front_cradle", "steel",
+        {f + 0.77f + 0.10f, 0.30f, -0.235f});
+    add("frame_tow_point_rear", "frame_rear_cradle", "steel",
+        {r - 0.90f - 0.10f, -0.30f, -0.325f});
     add("steering_rack", "frame_front_cradle", "steel", {f + 0.12f, 0.0f, -0.16f}, true,
         {0.0f, 1.0f, 0.0f});
     add("steering_rack_housing", "steering_rack", "cast_aluminium", {f + 0.12f, 0.0f, -0.16f});
@@ -334,7 +1150,7 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
         add("transaxle_oil_cooler_line", "transaxle_oil_filter", "rubber",
             {rearDiff.x - 0.060f, 0.160f, rearDiff.z + 0.020f});
         add("transaxle_lower_brace", "transaxle_case", "cast_aluminium",
-            {0.5f * (rearDiff.x - 0.100f - static_cast<float>(cfg.cgToRear)), 0.0f, -0.235f});
+            {rearDiff.x - 0.150f, 0.0f, -0.210f});
         if (info.layout != DriveLayout::rearWheelDrive) {
             add("front_differential_cover", "front_differential", "cast_aluminium",
                 {frontDiff.x - 0.160f, 0.0f, frontDiff.z});
@@ -676,633 +1492,720 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
         const float radius = static_cast<float>(cfg.tire.radius);
         const float width = 0.27f;
         const V3 engineOrigin=engineMount(cfg, info);
-        // A connected space frame uses the same nodes for each extrusion and its
-        // adjoining members. All coordinates are in chassis-local metres.
+        // --- Phase 7A node-graph structural frame/chassis (visual only) ---
         {
-            const float f=static_cast<float>(cfg.cgToFront), r=-static_cast<float>(cfg.cgToRear);
-            const float p=pivotY(cfg), sill=static_cast<float>(cfg.trackWidth)*0.39f;
-            const Color alloy=palette("aluminium");
-            const Color cast=palette("cast_aluminium");
-            const Color floor=palette("cast_iron");
-            const Color bolt=palette("steel");
-            const Color machined=palette("aluminium");
-            float forwardStation=0;
-            for(int i=0;i<info.count;++i) forwardStation=std::max(forwardStation,static_cast<float>(info.station[i]));
-            const float firewall=std::max(r+0.93f,engineOrigin.x+forwardStation+0.37f), toe=f-0.60f;
-            const float sillZ=-0.26f, cradleZ=-0.235f;
-            const auto beam=[&](V3 a,V3 b,float w,float h,Color color) {
-                carOpaque.beam(a,b,w,h,std::min(w,h)*0.12f,color);
+            const Color alloy = palette("aluminium");
+            const Color cast = palette("cast_aluminium");
+            const Color floorColor = palette("cast_iron");
+            const Color bolt = palette("steel");
+            const Color machined = palette("aluminium");
+            const Color bronze = palette("bronze");
+            const Color rubber = palette("rubber");
+            const Color dark = palette("carbon_fibre");
+            const Color hose = palette("rubber");
+            const float f = static_cast<float>(cfg.cgToFront);
+            const float r = -static_cast<float>(cfg.cgToRear);
+            const float track = static_cast<float>(cfg.trackWidth);
+            const float halfTrack = track * 0.5f;
+            const float p = pivotY(cfg);
+            const float sill = track * 0.39f;
+            const float sillZ = -0.26f;
+            const float cradleZ = -0.235f;
+            const float railZ = cradleZ;
+            const float toe = f - 0.60f;
+            float forwardStation = 0.0f;
+            for (int i = 0; i < info.count && i < 16; ++i)
+                forwardStation = std::max(forwardStation, static_cast<float>(info.station[i]));
+            const float firewall = std::max(r + 0.93f, engineOrigin.x + forwardStation + 0.37f);
+            const float cabinMidX = 0.5f * (toe + firewall);
+            const float tunnelY = std::max(0.12f, track * 0.112f);
+            const float roofY = sill * 0.87f;
+            const float frontCrashRootX = f + 0.42f;
+            const float frontCrashMidX = f + 0.52f;
+            const float frontBumperX = f + 0.77f;
+            const float rearBumperX = r - 0.90f;
+            const float rearCrashZ = -0.325f;
+            const float mountX = std::clamp(engineOrigin.x + 0.09f, r + 0.20f + 0.08f,
+                                            firewall - 0.08f);
+
+            const VehicleFrameSpec spec = vehicleFrameSpec(cfg, info);
+            const auto beamAxes = [](V3 axisIn, V3& lateral, V3& vertical) {
+                const V3 axis = unit(axisIn);
+                lateral = unit(cross(std::abs(axis.z) > 0.92f ? V3{0, 1, 0} : V3{0, 0, 1}, axis));
+                vertical = cross(axis, lateral);
             };
-            const auto crossbar=[&](V3 node,float w,float h,Color color) {
-                beam({node.x,-node.y,node.z},node,w,h,color);
+            const auto nodePosition = [&](const std::string& id) {
+                for (const auto& node : spec.nodes)
+                    if (node.id == id) return node.position;
+                throw std::runtime_error("frame node not found: " + id);
             };
-            for(float sign:{-1.f,1.f}) {
-                const float y=sign*sill, inner=sign*p;
-                const V3 frontSill{toe,y,sillZ}, rearSill{firewall,y,sillZ};
-                const V3 frontRoof{toe-0.23f,y,0.28f}, rearRoof{firewall-0.04f,y,0.34f};
-                beam(rearSill,frontSill,0.13f,0.16f,alloy);
-                beam(frontSill,frontRoof,0.080f,0.080f,alloy);
-                beam(rearSill,rearRoof,0.080f,0.080f,alloy);
-                beam(frontRoof,rearRoof,0.060f,0.060f,alloy);
-                // Short corner braces meet the side members rather than filling
-                // the open door aperture with a full-width diagonal.
-                const V3 frontBrace=frontSill+(frontRoof-frontSill)*0.28f;
-                const V3 rearBrace=rearSill+(rearRoof-rearSill)*0.28f;
-                beam(frontBrace,frontSill+(rearSill-frontSill)*0.16f,0.042f,0.044f,cast);
-                beam(rearBrace,rearSill+(frontSill-rearSill)*0.16f,0.042f,0.044f,cast);
-                for(float axle:{f,r}) {
-                    const bool front=axle==f;
-                    const float direction=front?1.f:-1.f;
-                    const V3 sillNode=front?frontSill:rearSill;
-                    const V3 lowerIn{axle-direction*0.20f,inner,cradleZ};
-                    const V3 lowerOut{axle+direction*0.20f,inner,cradleZ};
-                    const V3 upperIn{axle-direction*0.16f,inner,-0.04f};
-                    const V3 upperOut{axle+direction*0.16f,inner,-0.04f};
-                    const V3 top{axle,inner,0.115f};
-                    const V3 bumper{axle+direction*(front?0.80f:0.83f),inner,cradleZ};
-                    beam(sillNode,lowerIn,0.085f,0.100f,alloy);
-                    beam(lowerIn,lowerOut,0.090f,0.090f,cast);
-                    beam(lowerOut,bumper,0.080f,0.080f,alloy);
-                    beam(upperIn,upperOut,0.070f,0.070f,cast);
-                    beam(lowerIn,upperIn,0.065f,0.065f,cast);
-                    beam(lowerOut,upperOut,0.065f,0.065f,cast);
-                    beam(upperIn,top,0.060f,0.060f,cast);
-                    beam(upperOut,top,0.060f,0.060f,cast);
-                    // The damper tower is braced back to the connected sill.
-                    beam(top,sillNode,0.055f,0.055f,alloy);
-                    carOpaque.cylinder(top-V3{0,0,0.020f},top+V3{0,0,0.018f},0.055f,0.045f,20,cast);
-                    // Gusset plate tying the tower pickup apex to both upper
-                    // cradle arms, plus a bolted tower flange cap.
-                    addGusset(carOpaque,top+V3{0,0,-0.018f},upperIn-top,upperOut-top,0.010f,alloy);
-                    addFlange(carOpaque,top+V3{0,0,0.018f},V3{0,0,1},0.024f,0.068f,0.008f,
-                              cast,5,0.0065f,bolt,bolt,lod,20,false);
-                    for(V3 pickup:{lowerIn,lowerOut,upperIn,upperOut}) {
-                        // Clevis ears straddle the inboard suspension pivot.
-                        for(float dx:{-0.026f,0.026f}) {
-                            V3 ear=pickup+V3{dx,0,0};
-                            carOpaque.box(ear+V3{0,sign*0.019f,0},{0.006f,0.026f,0.028f},cast);
-                        }
-                        carOpaque.cylinder(pickup-V3{0.036f,0,0},pickup+V3{0.036f,0,0},0.010f,0.010f,12,bolt);
-                        addBolt(carOpaque,pickup+V3{0.036f,0,0},V3{1,0,0},0.0135f,0.010f,bolt,lod,bolt);
-                        addBolt(carOpaque,pickup-V3{0.036f,0,0},V3{-1,0,0},0.0135f,0.010f,bolt,lod,bolt);
-                    }
-                    // Small bolted flange pads at the cradle/bulkhead nodes.
-                    for(V3 node:{lowerIn,lowerOut}) {
-                        addBolt(carOpaque,node+V3{0,sign*0.032f,0},V3{0,sign,0},0.009f,0.008f,
-                                bolt,lod,bolt);
+            (void)nodePosition;
+
+            // 1. All structural members are built literally from the declared nodes.
+            for (const auto& member : spec.members) {
+                const Color color = palette(member.material);
+                if (member.shape == VehicleFrameMemberShape::tube) {
+                    const float tubeRadius = member.width * 0.5f;
+                    carOpaque.cylinder(member.start, member.end, tubeRadius, tubeRadius,
+                                       lod.scaledSegments(12, 6), color, true);
+                } else {
+                    carOpaque.beam(member.start, member.end, member.width, member.height,
+                                   member.bevel, color);
+                }
+                if (member.role == VehicleFrameMemberRole::crashBox) {
+                    V3 lateral, vertical;
+                    const V3 axis = unit(member.end - member.start);
+                    beamAxes(axis, lateral, vertical);
+                    const M4 rot = orientedBasis(axis, lateral, vertical);
+                    const int bands = lod.scaledCount(3, 1);
+                    for (int band = 0; band < bands; ++band) {
+                        const float t = (static_cast<float>(band) + 0.5f) /
+                                        static_cast<float>(bands);
+                        const V3 center = member.start + (member.end - member.start) * t;
+                        carOpaque.box(center, {0.011f, member.width * 0.5f + 0.0045f,
+                                               member.height * 0.5f + 0.0045f},
+                                      cast, rot);
                     }
                 }
-                // Longitudinal floor members meet both cabin bulkheads.
-                beam({firewall,sign*sill*0.43f,sillZ},{toe,sign*sill*0.43f,sillZ},0.055f,0.055f,alloy);
-                carOpaque.box({(firewall+toe)*0.5f,y*0.70f,-0.331f},
-                              {(toe-firewall)*0.5f,sill*0.28f,0.010f},floor);
-            }
-            // Cross-members terminate at the exact side-frame nodes.
-            crossbar({toe,sill,sillZ},0.075f,0.085f,alloy);
-            crossbar({firewall,sill,sillZ},0.075f,0.085f,alloy);
-            crossbar({toe-0.23f,sill,0.28f},0.060f,0.060f,alloy);
-            crossbar({firewall-0.04f,sill,0.34f},0.060f,0.060f,alloy);
-            crossbar({(firewall+toe)*0.5f,sill,sillZ},0.055f,0.055f,alloy);
-            for(float axle:{f,r}) {
-                const float direction=axle==f?1.f:-1.f;
-                for(float dx:{-0.20f,0.20f})
-                    crossbar({axle+dx,p,cradleZ},0.080f,0.080f,alloy);
-                crossbar({axle+direction*(axle==f?0.80f:0.83f),p,cradleZ},0.080f,0.080f,alloy);
-            }
-            // Bolted flange pads at the cross-member/side-node junctions.
-            const std::array<V3, 9> jointNodes{{
-                {toe,sill,sillZ},{firewall,sill,sillZ},{toe-0.23f,sill,0.28f},
-                {firewall-0.04f,sill,0.34f},{(firewall+toe)*0.5f,sill,sillZ},
-                {f+0.20f,p,cradleZ},{f-0.20f,p,cradleZ},
-                {r+0.20f,p,cradleZ},{r-0.20f,p,cradleZ}}};
-            for(V3 node:jointNodes) {
-                for(float sign:{-1.f,1.f})
-                    addBolt(carOpaque,{node.x,sign*node.y,node.z},{0,sign,0},
-                            0.010f,0.009f,bolt,lod,bolt);
-            }
-            // --- Phase 3 chassis structure, steering, brakes and anti-roll mounts ---
-            {
-            const Color bronze=palette("bronze");
-            const Color rubber=palette("rubber");
-            const Color dark=palette("carbon_fibre");
-            // Extruded aluminium side sills: flange seams, gusset plates, mounting
-            // brackets, fastener rows and reinforced jacking points.
-            for(float sign:{-1.f,1.f}) {
-                const float y=sign*sill;
-                carOpaque.beam({toe-0.010f,y+sign*0.030f,sillZ+0.084f},
-                     {firewall+0.010f,y+sign*0.030f,sillZ+0.084f},
-                     0.150f,0.012f,0.003f,alloy);
-                carOpaque.beam({toe-0.010f,y+sign*0.030f,sillZ-0.084f},
-                     {firewall+0.010f,y+sign*0.030f,sillZ-0.084f},
-                     0.150f,0.012f,0.003f,alloy);
-                carOpaque.beam({toe+0.020f,y+sign*0.067f,sillZ},
-                     {firewall-0.020f,y+sign*0.067f,sillZ},
-                     0.012f,0.030f,0.004f,cast);
-                carOpaque.beam({toe+0.020f,y-sign*0.060f,sillZ+0.084f},
-                     {firewall-0.020f,y-sign*0.060f,sillZ+0.084f},
-                     0.024f,0.010f,0.003f,machined);
-                addGusset(carOpaque,{toe+0.035f,y+sign*0.068f,sillZ-0.070f},
-                          {0.17f,0.0f,0.0f},V3{0.0f,0.0f,0.14f},0.010f,cast);
-                addGusset(carOpaque,{firewall-0.035f,y+sign*0.068f,sillZ-0.070f},
-                          {-0.17f,0.0f,0.0f},V3{0.0f,0.0f,0.14f},0.010f,cast);
-                for(float x:{toe+0.16f,(toe+firewall)*0.5f,firewall-0.16f}) {
-                    carOpaque.box({x,y+sign*0.074f,sillZ-0.015f},
-                                  {0.050f,0.008f,0.032f},cast);
-                    for(float dx:{-0.030f,0.030f})
-                        addBolt(carOpaque,{x+dx,y+sign*0.082f,sillZ-0.015f},
-                                V3{0,sign,0},0.0075f,0.007f,bolt,lod,machined);
-                }
-                addBoltRow(carOpaque,{toe+0.045f,y+sign*0.030f,sillZ+0.090f},
-                           {firewall-0.045f,y+sign*0.030f,sillZ+0.090f},
-                           V3{0,0,1},9,0.007f,0.0065f,bolt,machined,lod);
-                addBoltRow(carOpaque,{toe+0.045f,y-sign*0.060f,sillZ+0.089f},
-                           {firewall-0.045f,y-sign*0.060f,sillZ+0.089f},
-                           V3{0,0,1},6,0.0065f,0.006f,bolt,machined,lod);
-                for(float x:{toe+0.10f,firewall-0.10f}) {
-                    carOpaque.box({x,y+sign*0.076f,sillZ-0.045f},
-                                  {0.050f,0.010f,0.026f},cast);
-                    for(float dx:{-0.032f,0.032f})
-                        carOpaque.box({x+dx,y+sign*0.086f,sillZ-0.045f},
-                                      {0.010f,0.004f,0.021f},bolt);
-                    carOpaque.box({x,y+sign*0.086f,sillZ-0.045f},
-                                  {0.020f,0.004f,0.012f},rubber);
-                    addBolt(carOpaque,{x,y+sign*0.090f,sillZ-0.045f},
-                            V3{0,sign,0},0.009f,0.008f,bolt,lod,machined);
-                }
-            }
-            // Front and rear cradle nodes: flange seams, brackets/gussets, pickup
-            // brackets, tower reinforcement, bolt circles and tower brace clevises.
-            for(float sign:{-1.f,1.f}) {
-                for(float axle:{f,r}) {
-                    const bool front=axle==f;
-                    const float direction=front?1.f:-1.f;
-                    const float bumperX=axle+direction*(front?0.80f:0.83f);
-                    const V3 lowerIn{axle-direction*0.20f,sign*p,cradleZ};
-                    const V3 lowerOut{axle+direction*0.20f,sign*p,cradleZ};
-                    const V3 upperIn{axle-direction*0.16f,sign*p,-0.04f};
-                    const V3 upperOut{axle+direction*0.16f,sign*p,-0.04f};
-                    const V3 top{axle,sign*p,0.115f};
-                    carOpaque.beam({axle-direction*0.20f,sign*p,cradleZ-0.047f},
-                         {axle+direction*0.20f,sign*p,cradleZ-0.047f},
-                         0.100f,0.010f,0.003f,cast);
-                    carOpaque.beam({axle-direction*0.16f,sign*p,-0.04f+0.037f},
-                         {axle+direction*0.16f,sign*p,-0.04f+0.037f},
-                         0.082f,0.010f,0.003f,cast);
-                    addGusset(carOpaque,lowerIn+V3{0,sign*0.050f,0},
-                              lowerOut-lowerIn,upperIn-lowerIn,0.009f,cast);
-                    addGusset(carOpaque,lowerOut+V3{0,sign*0.050f,0},
-                              lowerIn-lowerOut,upperOut-lowerOut,0.009f,cast);
-                    carOpaque.box({lowerOut.x,sign*(p+0.056f),cradleZ},
-                                  {0.036f,0.012f,0.040f},cast);
-                    addBolt(carOpaque,{lowerOut.x,sign*(p+0.068f),cradleZ},
-                            V3{0,sign,0},0.0095f,0.0085f,bolt,lod,machined);
-                    addBolt(carOpaque,{lowerOut.x-direction*0.030f,sign*(p+0.068f),cradleZ},
-                            V3{0,sign,0},0.0095f,0.0085f,bolt,lod,machined);
-                    carOpaque.box({bumperX-direction*0.050f,sign*p,cradleZ},
-                                  {0.022f,0.054f,0.050f},cast);
-                    addBolt(carOpaque,{bumperX-direction*0.050f,sign*(p+0.058f),cradleZ},
-                            V3{0,sign,0},0.009f,0.008f,bolt,lod,machined);
-                    addBoltRow(carOpaque,{axle-direction*0.16f,sign*p,cradleZ+0.042f},
-                               {axle+direction*0.16f,sign*p,cradleZ+0.042f},
-                               V3{0,0,1},5,0.007f,0.0065f,bolt,machined,lod);
-                    addBoltRow(carOpaque,{axle-direction*0.13f,sign*p,-0.04f+0.042f},
-                               {axle+direction*0.13f,sign*p,-0.04f+0.042f},
-                               V3{0,0,1},4,0.0065f,0.006f,bolt,machined,lod);
-                    // Reinforced damper tower: lower collar, bolt circle and radial fins.
-                    addRing(carOpaque,top-V3{0,0,0.022f},V3{0,0,1},0.044f,0.066f,0.012f,
-                            lod.scaledSegments(24,12),cast);
-                    addBoltCircle(carOpaque,top-V3{0,0,0.016f},V3{0,0,1},0.056f,8,
-                                  0.0065f,0.006f,bolt,machined,lod,0.3927f);
-                    for(int fin=0;fin<4;++fin) {
-                        const float a=0.785398f+1.570796f*static_cast<float>(fin);
-                        const V3 radial{std::cos(a),std::sin(a),0.0f};
-                        const V3 tangent{-std::sin(a),std::cos(a),0.0f};
-                        const M4 rot=orientedBasis(radial,tangent,V3{0,0,1});
-                        carOpaque.box(top+V3{radial.x*0.050f,radial.y*0.050f,-0.008f},
-                                      {0.024f,0.004f,0.030f},cast,rot);
-                    }
-                    carOpaque.box({axle,sign*p,kStrutBraceZ-0.013f},
-                                  {0.030f,0.026f,0.026f},cast);
-                    addBolt(carOpaque,{axle,sign*p,kStrutBraceZ+0.014f},V3{0,0,1},
-                            0.0085f,0.008f,bolt,lod,machined);
-                    carOpaque.box({axle-direction*0.10f,sign*(p+0.050f),cradleZ+0.010f},
-                                  {0.045f,0.010f,0.034f},cast);
-                    for(float dx:{-0.024f,0.024f})
-                        addBolt(carOpaque,{axle-direction*0.10f+dx,sign*(p+0.060f),
-                                           cradleZ+0.010f},
-                                V3{0,sign,0},0.0075f,0.007f,bolt,lod,machined);
-                    // Under-cradle diagonal cross-braces with bolted end clevises.
-                    const float braceZ=cradleZ-0.062f;
-                    const V3 d0{axle-0.19f,-p+0.025f,braceZ};
-                    const V3 d1{axle+0.19f,p-0.025f,braceZ};
-                    const V3 d2{axle-0.19f,p-0.025f,braceZ};
-                    const V3 d3{axle+0.19f,-p+0.025f,braceZ};
-                    carOpaque.cylinder(d0,d1,0.013f,0.013f,lod.scaledSegments(14,7),alloy);
-                    carOpaque.cylinder(d2,d3,0.013f,0.013f,lod.scaledSegments(14,7),alloy);
-                    for(const V3& node:{d0,d1,d2,d3}) {
-                        carOpaque.box(node+V3{0,0,0.026f},{0.026f,0.030f,0.020f},cast);
-                        addBolt(carOpaque,node+V3{0,0,0.046f},V3{0,0,1},
-                                0.0075f,0.007f,bolt,lod,machined);
-                    }
-                }
-                // Rear toe-link bracket tying the link pivot to the rear cradle.
-                const V3 rearLink{r-0.11f,sign*0.34f,-0.16f};
-                const V3 rearCross{r-0.20f,sign*0.34f,cradleZ};
-                carOpaque.beam(rearLink,rearCross,0.045f,0.050f,0.008f,cast);
-                addGusset(carOpaque,rearCross,rearLink-rearCross,V3{0,0,-0.090f},0.010f,cast);
-                addBolt(carOpaque,{rearCross.x,rearCross.y,rearCross.z+0.030f},V3{0,0,1},
-                        0.009f,0.008f,bolt,lod,machined);
-            }
-            // Front and rear strut-tower braces with center adjuster collars.
-            for(float axle:{f,r}) {
-                carOpaque.beam({axle,-p,kStrutBraceZ},{axle,p,kStrutBraceZ},0.046f,0.034f,0.008f,alloy);
-                addRing(carOpaque,{axle,0.0f,kStrutBraceZ},V3{0,1,0},0.017f,0.030f,0.060f,
-                        lod.scaledSegments(18,10),cast);
-                addWeldCollar(carOpaque,{axle,0.0f,kStrutBraceZ},V3{0,1,0},0.023f,0.028f,
-                              cast,lod,16);
-                for(float sign:{-1.f,1.f}) {
-                    addGusset(carOpaque,{axle,sign*(p-0.075f),kStrutBraceZ-0.024f},
-                              V3{0,0,0.048f},V3{0,sign*0.070f,0.0f},0.008f,cast);
-                    addBolt(carOpaque,{axle,sign*(p-0.045f),kStrutBraceZ+0.018f},V3{0,0,1},
-                            0.008f,0.007f,bolt,lod,machined);
-                }
-            }
-            // Center tunnel, floor pan flange seams, stiffening ribs and underbody cutaway crossmembers.
-            for(float sign:{-1.f,1.f}) {
-                carOpaque.beam({toe,sign*0.20f,-0.285f},{firewall,sign*0.20f,-0.285f},
-                     0.034f,0.118f,0.008f,alloy);
-                carOpaque.beam({toe,sign*0.27f,-0.342f},{firewall,sign*0.27f,-0.342f},
-                     0.016f,0.024f,0.004f,cast);
-            }
-            carOpaque.beam({toe,0.0f,-0.214f},{firewall,0.0f,-0.214f},0.36f,0.016f,0.006f,cast);
-            carOpaque.beam({toe+0.01f,0.085f,-0.204f},{firewall-0.01f,0.085f,-0.204f},
-                 0.016f,0.012f,0.003f,alloy);
-            carOpaque.beam({toe+0.01f,-0.085f,-0.204f},{firewall-0.01f,-0.085f,-0.204f},
-                 0.016f,0.012f,0.003f,alloy);
-            carOpaque.box({(toe+firewall)*0.5f,0.0f,-0.201f},{0.13f,0.115f,0.006f},alloy);
-            for(float sx:{-1.f,1.f}) for(float sy:{-1.f,1.f})
-                addBolt(carOpaque,{(toe+firewall)*0.5f+sx*0.105f,sy*0.090f,-0.194f},
-                        V3{0,0,1},0.007f,0.0065f,bolt,lod,machined);
-            addBoltRow(carOpaque,{toe+0.05f,0.155f,-0.205f},
-                       {firewall-0.05f,0.155f,-0.205f},V3{0,0,1},7,0.0065f,0.006f,bolt,machined,lod);
-            addBoltRow(carOpaque,{toe+0.05f,-0.155f,-0.205f},
-                       {firewall-0.05f,-0.155f,-0.205f},V3{0,0,1},7,0.0065f,0.006f,bolt,machined,lod);
-            {
-                const int tunnelRibs=lod.scaledCount(6,2);
-                for(int rIdx=0;rIdx<tunnelRibs;++rIdx) {
-                    const float t=(static_cast<float>(rIdx)+0.5f)/static_cast<float>(tunnelRibs);
-                    const float x=std::lerp(firewall+0.03f,toe-0.03f,t);
-                    carOpaque.beam({x,-0.17f,-0.202f},{x,0.17f,-0.202f},0.014f,0.012f,0.003f,cast);
-                }
-            }
-            for(float sign:{-1.f,1.f}) {
-                const float yOuter=sign*(sill*0.70f+sill*0.28f);
-                const float yInner=sign*(sill*0.70f-sill*0.28f);
-                carOpaque.beam({toe+0.01f,yOuter,-0.329f},{firewall-0.01f,yOuter,-0.329f},
-                     0.018f,0.014f,0.003f,cast);
-                carOpaque.beam({toe+0.01f,yInner,-0.329f},{firewall-0.01f,yInner,-0.329f},
-                     0.018f,0.014f,0.003f,cast);
-                addBoltRow(carOpaque,{toe+0.04f,yOuter-sign*0.012f,-0.319f},
-                           {firewall-0.04f,yOuter-sign*0.012f,-0.319f},
-                           V3{0,0,1},8,0.006f,0.0055f,bolt,machined,lod);
-                addBoltRow(carOpaque,{toe+0.04f,yInner+sign*0.012f,-0.319f},
-                           {firewall-0.04f,yInner+sign*0.012f,-0.319f},
-                           V3{0,0,1},8,0.006f,0.0055f,bolt,machined,lod);
-                const int floorRibs=lod.scaledCount(4,2);
-                for(int rIdx=0;rIdx<floorRibs;++rIdx) {
-                    const float t=floorRibs==1?0.5f:
-                        static_cast<float>(rIdx)/static_cast<float>(floorRibs-1);
-                    const float y=sign*(sill*(0.43f+0.52f*t));
-                    carOpaque.beam({toe+0.03f,y,-0.319f},{firewall-0.03f,y,-0.319f},
-                         0.014f,0.010f,0.003f,cast);
-                }
-                const int crossRibs=lod.scaledCount(6,2);
-                for(int rIdx=0;rIdx<crossRibs;++rIdx) {
-                    const float t=(static_cast<float>(rIdx)+0.5f)/static_cast<float>(crossRibs);
-                    const float x=std::lerp(firewall+0.04f,toe-0.04f,t);
-                    carOpaque.beam({x,sign*sill*0.70f-sill*0.24f,-0.319f},
-                         {x,sign*sill*0.70f+sill*0.24f,-0.319f},
-                         0.014f,0.010f,0.003f,cast);
-                }
-            }
-            for(float x:{toe+0.10f,firewall-0.10f}) {
-                carOpaque.beam({x,-sill*0.94f,-0.350f},{x,sill*0.94f,-0.350f},
-                     0.048f,0.030f,0.006f,cast);
-                for(float sign:{-1.f,1.f}) {
-                    addGusset(carOpaque,{x,sign*sill*0.90f,-0.335f},
-                              V3{0,0,-0.070f},V3{0,-sign*0.10f,0},0.008f,alloy);
-                    addBolt(carOpaque,{x,sign*sill*0.72f,-0.334f},V3{0,0,-1},
-                            0.008f,0.007f,bolt,lod,machined);
-                }
-            }
-            // Firewall/bulkhead: stepped cutaway wing plates, bolted header flange,
-            // stamped circular ports/grommets and rivet/bolt rows around an open centre.
-            {
-                const float bx=firewall;
-                carOpaque.box({bx,0.0f,-0.255f},{0.007f,0.24f,0.070f},alloy);
-                addRing(carOpaque,{bx-0.008f,0.0f,-0.255f},V3{-1,0,0},0.036f,0.048f,0.010f,
-                        lod.scaledSegments(20,10),bronze);
-                carOpaque.cylinder({bx-0.004f,0.0f,-0.255f},{bx-0.010f,0.0f,-0.255f},
-                                   0.0365f,0.0365f,lod.scaledSegments(20,10),dark);
-                addBoltRow(carOpaque,{bx-0.009f,-0.20f,-0.318f},{bx-0.009f,0.20f,-0.318f},
-                           V3{-1,0,0},5,0.0055f,0.005f,bolt,machined,lod);
-                for(float sign:{-1.f,1.f}) {
-                    carOpaque.box({bx,sign*0.355f,-0.245f},{0.007f,0.155f,0.075f},alloy);
-                    carOpaque.box({bx,sign*0.455f,-0.095f},{0.007f,0.070f,0.130f},alloy);
-                    carOpaque.box({bx,sign*0.500f,0.085f},{0.008f,0.085f,0.032f},cast);
-                    for(float z:{-0.285f,-0.215f})
-                        carOpaque.box({bx-0.010f,sign*0.355f,z},{0.005f,0.135f,0.005f},cast);
-                    const std::array<V3,2> ports{{
-                        {bx-0.008f,sign*0.300f,-0.245f},{bx-0.008f,sign*0.410f,-0.245f}}};
-                    for(std::size_t portIndex=0;portIndex<ports.size();++portIndex) {
-                        const float pr=portIndex==0?0.030f:0.022f;
-                        addRing(carOpaque,ports[portIndex],V3{-1,0,0},pr,pr+0.011f,0.010f,
-                                lod.scaledSegments(18,10),bronze);
-                        carOpaque.cylinder(ports[portIndex]+V3{0.004f,0,0},ports[portIndex]-V3{0.002f,0,0},
-                                           pr+0.001f,pr+0.001f,lod.scaledSegments(18,10),dark);
-                        addBoltCircle(carOpaque,ports[portIndex]-V3{0.002f,0,0},V3{-1,0,0},
-                                      pr+0.019f,4,0.0045f,0.004f,bolt,machined,lod,0.7854f);
-                    }
-                    addBoltRow(carOpaque,{bx-0.009f,sign*0.220f,-0.318f},
-                               {bx-0.009f,sign*0.500f,-0.318f},V3{-1,0,0},
-                               6,0.0055f,0.005f,bolt,machined,lod);
-                    addBoltRow(carOpaque,{bx-0.009f,sign*0.520f,-0.215f},
-                               {bx-0.009f,sign*0.520f,0.040f},V3{-1,0,0},
-                               6,0.0055f,0.005f,bolt,machined,lod);
-                    addBoltRow(carOpaque,{bx-0.009f,sign*0.390f,0.040f},
-                               {bx-0.009f,sign*0.560f,0.040f},V3{-1,0,0},
-                               4,0.0055f,0.005f,bolt,machined,lod);
-                }
-                carOpaque.beam({bx,-sill*0.86f,0.215f},{bx,sill*0.86f,0.215f},
-                     0.016f,0.050f,0.004f,alloy);
-                addBoltRow(carOpaque,{bx-0.009f,-sill*0.78f,0.215f},
-                           {bx-0.009f,sill*0.78f,0.215f},V3{-1,0,0},
-                           8,0.006f,0.0055f,bolt,machined,lod);
-            }
-            // Front and rear tow hooks with bolted backing plates and forged eyes.
-            {
-                const V3 frontMount{f+0.80f+0.010f,0.30f,cradleZ};
-                carOpaque.box(frontMount,{0.022f,0.050f,0.050f},cast);
-                const V3 frontEye{f+0.80f+0.065f,0.30f,-0.195f};
-                carOpaque.cylinder({frontMount.x+0.020f,0.30f,cradleZ},frontEye,
-                                   0.016f,0.016f,lod.scaledSegments(12,6),bolt);
-                addRing(carOpaque,frontEye+V3{0.018f,0,0},V3{0,1,0},
-                        0.022f,0.038f,0.016f,lod.scaledSegments(20,10),bolt);
-                for(float dz:{-0.030f,0.030f}) for(float dy:{-0.032f,0.032f})
-                    addBolt(carOpaque,{frontMount.x+0.022f,0.30f+dy,cradleZ+dz},
-                            V3{1,0,0},0.0065f,0.006f,bolt,lod,machined);
-                const V3 rearMount{r-0.83f-0.010f,-0.30f,cradleZ};
-                carOpaque.box(rearMount,{0.022f,0.050f,0.050f},cast);
-                const V3 rearEye{r-0.83f-0.065f,-0.30f,-0.195f};
-                carOpaque.cylinder({rearMount.x-0.020f,-0.30f,cradleZ},rearEye,
-                                   0.016f,0.016f,lod.scaledSegments(12,6),bolt);
-                addRing(carOpaque,rearEye-V3{0.018f,0,0},V3{0,1,0},
-                        0.022f,0.038f,0.016f,lod.scaledSegments(20,10),bolt);
-                for(float dz:{-0.030f,0.030f}) for(float dy:{-0.032f,0.032f})
-                    addBolt(carOpaque,{rearMount.x-0.022f,-0.30f+dy,cradleZ+dz},
-                            V3{-1,0,0},0.0065f,0.006f,bolt,lod,machined);
-            }
-            // Steering rack housing with cast ribs, bushings/brackets, ribbed rubber
-            // boots and clamps; steering column lower/upper universal joints, splined
-            // shaft, support bearing, column tube and cabin steering wheel.
-            {
-                const float rackX=f+0.12f, rackZ=-0.16f;
-                const int rackSides=lod.scaledSegments(20,10);
-                carOpaque.cylinder({rackX,-0.255f,rackZ},{rackX,0.255f,rackZ},
-                                    0.030f,0.030f,rackSides,cast);
-                addCastRibs(carOpaque,{rackX,0.0f,rackZ+0.030f},V3{0,0,1},V3{0,1,0},
-                            0.34f,0.036f,4,0.010f,0.007f,cast,lod);
-                for(float sign:{-1.f,1.f}) {
-                    addRing(carOpaque,{rackX,sign*0.255f,rackZ},V3{0,1,0},
-                            0.012f,0.034f,0.014f,rackSides,machined);
-                    const V3 bushing{rackX,sign*0.185f,rackZ};
-                    addRing(carOpaque,bushing,V3{0,1,0},0.030f,0.044f,0.050f,
-                            lod.scaledSegments(16,8),rubber);
-                    carOpaque.box(bushing,{0.044f,0.026f,0.020f},cast);
-                    addBolt(carOpaque,bushing+V3{0,0,0.038f},V3{0,0,1},
-                            0.008f,0.007f,bolt,lod,machined);
-                    const V3 crossNode{f+0.20f,sign*0.185f,cradleZ};
-                    carOpaque.beam(bushing-V3{0,0,0.030f},crossNode,
-                                   0.040f,0.036f,0.008f,cast);
-                    addGusset(carOpaque,bushing-V3{0,0,0.030f},
-                              V3{0,0,-0.085f},V3{f+0.20f-rackX,0,0},0.009f,cast);
-                    addBolt(carOpaque,{crossNode.x,crossNode.y,crossNode.z+0.045f},
-                            V3{0,0,1},0.008f,0.007f,bolt,lod,machined);
-                    const V3 bootStart{rackX,sign*0.255f,rackZ};
-                    const V3 bootEnd{rackX,sign*0.355f,rackZ};
-                    const int ridges=lod.scaledCount(5,2);
-                    const int bootSides=lod.scaledSegments(18,8);
-                    std::vector<std::pair<float,float>> profile;
-                    profile.push_back({0.028f,0.0f});
-                    for(int ri=0;ri<ridges;++ri) {
-                        const float h0=0.075f*static_cast<float>(ri)/static_cast<float>(ridges);
-                        const float h1=0.075f*static_cast<float>(ri+1)/static_cast<float>(ridges);
-                        profile.push_back({0.031f,h0+(h1-h0)*0.15f});
-                        profile.push_back({0.021f,h0+(h1-h0)*0.50f});
-                        profile.push_back({0.031f,h0+(h1-h0)*0.85f});
-                    }
-                    profile.push_back({0.027f,0.078f});
-                    addRevolvedProfile(carOpaque,bootStart,V3{0,sign,0},profile,
-                                       bootSides,rubber);
-                    addPipeClamp(carOpaque,bootStart+V3{0,sign*0.012f,0},V3{0,sign,0},
-                                 0.027f,0.012f,bolt,bolt,lod,true,16);
-                    addPipeClamp(carOpaque,bootEnd-V3{0,sign*0.015f,0},V3{0,sign,0},
-                                 0.026f,0.011f,bolt,bolt,lod,true,16);
-                    if(sign>0) {
-                        carOpaque.cylinder({rackX,0.200f,rackZ},{rackX,0.200f,rackZ+0.035f},
-                                           0.025f,0.022f,lod.scaledSegments(16,8),cast);
-                        addRing(carOpaque,{rackX,0.200f,rackZ+0.030f},V3{0,0,1},
-                                0.014f,0.026f,0.010f,lod.scaledSegments(16,8),machined);
-                    }
-                }
-                for(float sign:{-1.f,1.f})
-                    carOpaque.cylinder({r-0.11f-0.025f,sign*0.34f,-0.16f},
-                                       {r-0.11f+0.025f,sign*0.34f,-0.16f},
-                                       0.020f,0.020f,lod.scaledSegments(12,6),cast);
-                const SteeringColumnLayout column=steeringColumnLayout(f,toe,firewall);
-                const V3 low=column.lowerJoint, sup=column.supportJoint, hub=column.wheelHub;
-                const V3 lowDir=unit(sup-low);
-                carOpaque.cylinder(column.rackPinion,low,0.016f,0.016f,
-                                   lod.scaledSegments(14,7),bolt);
-                carOpaque.cylinder(low-V3{0,0.022f,0},low+V3{0,0.022f,0},
-                                   0.014f,0.014f,lod.scaledSegments(12,6),cast);
-                carOpaque.cylinder(low-V3{0,0,0.022f},low+V3{0,0,0.022f},
-                                   0.013f,0.013f,lod.scaledSegments(12,6),machined);
-                addBolt(carOpaque,low+V3{0,0.022f,0},V3{0,1,0},0.009f,0.008f,bolt,lod,machined);
-                addBolt(carOpaque,low-V3{0,0.022f,0},V3{0,-1,0},0.009f,0.008f,bolt,lod,machined);
-                carOpaque.cylinder(low,sup,0.0115f,0.0115f,
-                                   lod.scaledSegments(16,8),bolt);
-                const int splineRings=lod.scaledCount(6,2);
-                for(int k=0;k<splineRings;++k) {
-                    const float t=0.15f+0.60f*static_cast<float>(k)/
-                        static_cast<float>(std::max(1,splineRings-1));
-                    addRing(carOpaque,low+(sup-low)*t,lowDir,0.011f,0.0135f,0.010f,
-                            lod.scaledSegments(12,6),machined);
-                }
-                carOpaque.box(sup,{0.028f,0.030f,0.022f},cast);
-                carOpaque.beam(sup,{toe,sup.y,sillZ+0.020f},0.035f,0.030f,0.007f,cast);
-                addBolt(carOpaque,sup+V3{0,0,0.024f},V3{0,0,1},0.008f,0.007f,bolt,lod,machined);
-                carOpaque.cylinder(sup-V3{0.022f,0,0},sup+V3{0.022f,0,0},
-                                   0.014f,0.014f,lod.scaledSegments(12,6),cast);
-                carOpaque.cylinder(sup-V3{0,0,0.022f},sup+V3{0,0,0.022f},
-                                   0.013f,0.013f,lod.scaledSegments(12,6),machined);
-                addBolt(carOpaque,sup+V3{0.022f,0,0},V3{1,0,0},0.009f,0.008f,bolt,lod,machined);
-                const V3 columnDir=unit(hub-sup);
-                carOpaque.cylinder(sup+columnDir*0.030f,hub-columnDir*0.030f,
-                                   0.024f,0.024f,lod.scaledSegments(16,8),cast);
-                addPipeClamp(carOpaque,sup+columnDir*0.160f,columnDir,0.024f,0.014f,
-                             bolt,bolt,lod,true,16);
-                const V3 wheelAxis=-columnDir;
-                const V3 radialU=unit(cross(wheelAxis,
-                    std::abs(wheelAxis.z)>0.9f?V3{1,0,0}:V3{0,0,1}));
-                const V3 radialV=cross(wheelAxis,radialU);
-                carOpaque.cylinder(hub,hub+wheelAxis*0.035f,0.045f,0.038f,
-                                   lod.scaledSegments(18,10),machined);
-                addBolt(carOpaque,hub+wheelAxis*0.035f,wheelAxis,0.020f,0.012f,bolt,lod,machined);
-                addRing(carOpaque,hub+wheelAxis*0.020f,wheelAxis,0.155f,0.178f,0.026f,
-                        lod.scaledSegments(36,18),dark);
-                for(int spoke=0;spoke<3;++spoke) {
-                    const float a=6.283185307f*static_cast<float>(spoke)/3.0f+0.3f;
-                    const V3 dir=radialU*std::cos(a)+radialV*std::sin(a);
-                    carOpaque.beam(hub+wheelAxis*0.015f+dir*0.030f,
-                                   hub+wheelAxis*0.015f+dir*0.155f,
-                                   0.030f,0.014f,0.004f,machined);
-                }
-                addRing(carOpaque,hub+wheelAxis*0.036f,wheelAxis,0.030f,0.045f,0.008f,
-                        lod.scaledSegments(20,10),bolt);
-            }
-            // Chassis-fixed brake hard lines with clips and body-side fittings.
-            {
-                const float junctionX=firewall+0.02f;
-                carOpaque.box({junctionX,0.0f,-0.290f},{0.018f,0.22f,0.026f},cast);
-                for(int cornerIndex=0;cornerIndex<4;++cornerIndex) {
-                    const float sign=(cornerIndex==0||cornerIndex==2)?1.f:-1.f;
-                    const V3 anchor=brakeBodyAnchor(cfg,cornerIndex);
-                    std::vector<V3> points;
-                    if(cornerIndex<2) {
-                        points={{junctionX,sign*0.20f,-0.288f},
-                                {toe+0.15f,sign*0.42f,-0.300f},
-                                {f+0.05f,sign*(p+0.04f),-0.285f},
-                                {anchor.x-0.12f,anchor.y,-0.235f},
-                                {anchor.x+0.02f,anchor.y,anchor.z}};
-                    } else {
-                        points={{junctionX,sign*0.20f,-0.288f},
-                                {(firewall+r)*0.5f,sign*0.40f,-0.300f},
-                                {r+0.18f,sign*(p+0.04f),-0.285f},
-                                {anchor.x+0.12f,anchor.y,-0.235f},
-                                {anchor.x-0.02f,anchor.y,anchor.z}};
-                    }
-                    carOpaque.smoothTube(points,0.0045f,bronze,lod.scaledSegments(8,4));
-                    const V3 fitDir=unit(anchor-points[points.size()-2]);
-                    addBolt(carOpaque,anchor,fitDir,0.008f,0.007f,bolt,lod,machined);
-                    addPipeClamp(carOpaque,points[1],unit(points[2]-points[0]),
-                                 0.0045f,0.008f,bolt,bolt,lod,false,10);
-                }
-            }
-            // Anti-roll bar bushings/clamps and pedestal brackets on the cradle cross-members.
-            for(int axleIndex=0;axleIndex<2;++axleIndex) {
-                const float barX=antiRollBarX(cfg,axleIndex);
-                for(float sign:{-1.f,1.f}) {
-                    const V3 center{barX,sign*kAntiRollBushingY,kAntiRollBarZ};
-                    carOpaque.box({barX,sign*kAntiRollBushingY,-0.148f},
-                                  {0.026f,0.032f,0.050f},cast);
-                    addGusset(carOpaque,{barX,sign*kAntiRollBushingY+sign*0.026f,-0.198f},
-                              V3{0,0,0.090f},V3{0,sign*0.045f,0},0.008f,cast);
-                    addRing(carOpaque,center,V3{0,1,0},0.012f,0.034f,0.050f,
-                            lod.scaledSegments(18,9),rubber);
-                    addRing(carOpaque,center,V3{0,1,0},0.033f,0.039f,0.022f,
-                            lod.scaledSegments(18,9),bolt);
-                    carOpaque.box({barX,sign*kAntiRollBushingY,kAntiRollBarZ+0.040f},
-                                  {0.028f,0.026f,0.010f},bolt);
-                    for(float dy:{-0.017f,0.017f})
-                        addBolt(carOpaque,{barX,sign*kAntiRollBushingY+dy,
-                                           kAntiRollBarZ+0.049f},V3{0,0,1},
-                                0.007f,0.0065f,bolt,lod,machined);
-                    addBolt(carOpaque,{barX,sign*(kAntiRollBushingY+0.034f),-0.148f},
-                            V3{0,sign,0},0.008f,0.007f,bolt,lod,machined);
-                }
-            }
-            }
-            // The documented three front heat exchangers fill the otherwise open crash bay.
-            // Their coolant circuit is a packaging model; the engine's wall heat model is independent.
-            const Color core=palette("cast_iron");
-            const Color fin=palette("cast_aluminium");
-            const Color hose=palette("rubber");
-            const auto radiator=[&](float x,float y,float halfWidth,float bottom,float top) {
-                const float h=(top-bottom)*0.5f, z=(top+bottom)*0.5f;
-                carOpaque.box({x,y,z},{0.035f,halfWidth,h},core);
-                for(float side:{-1.f,1.f}) {
-                    carOpaque.beam({x,y+side*halfWidth,bottom},{x,y+side*halfWidth,top},0.065f,0.028f,0.004f,alloy);
-                    carOpaque.beam({x,y-halfWidth,z+side*h},{x,y+halfWidth,z+side*h},0.028f,0.033f,0.004f,alloy);
-                    carOpaque.cylinder({x+0.018f,y+side*halfWidth,bottom+0.025f},
-                                       {x+0.042f,y+side*halfWidth,bottom+0.025f},0.010f,0.010f,12,cast);
-                }
-                for(int row=1;row<20;++row) {
-                    const float fz=bottom+(top-bottom)*row/20.f;
-                    carOpaque.box({x+0.037f,y,fz},{0.003f,halfWidth-0.018f,0.0016f},fin);
-                }
-                carOpaque.beam({x,y-halfWidth*0.72f,bottom},{x,y-halfWidth*0.72f,cradleZ},0.030f,0.030f,0.006f,cast);
-                carOpaque.beam({x,y+halfWidth*0.72f,bottom},{x,y+halfWidth*0.72f,cradleZ},0.030f,0.030f,0.006f,cast);
-            };
-            for(float x:{f+0.39f,f+0.52f})
-                crossbar({x,std::max(p,0.50f),cradleZ},0.055f,0.065f,alloy);
-            radiator(f+0.52f,0,0.21f,-0.20f,0.015f);
-            for(float sign:{-1.f,1.f}) {
-                radiator(f+0.39f,sign*0.40f,0.145f,-0.19f,0.095f);
-                const V3 sidePort{f+0.355f,sign*0.30f,-0.135f};
-                const V3 centrePort{f+0.485f,sign*0.17f,-0.155f};
-                for(V3 port:{sidePort,centrePort})
-                    carOpaque.cylinder(port,port-V3{0.035f,0,0},0.021f,0.020f,16,cast);
-                // Hose clamps collar the radiator outlets and junction manifold.
-                addPipeClamp(carOpaque,sidePort-V3{0.020f,0,0},V3{1,0,0},0.021f,0.011f,
-                             bolt,bolt,lod,true,16);
-                addPipeClamp(carOpaque,centrePort-V3{0.020f,0,0},V3{1,0,0},0.021f,0.011f,
-                             bolt,bolt,lod,true,16);
-                const V3 junction{f+0.18f,sign*0.31f,-0.18f};
-                const int hoseSides=lod.scaledSegments(16,8);
-                carOpaque.smoothTube({sidePort,{f+0.28f,sign*0.30f,-0.15f},junction},0.016f,hose,hoseSides);
-                carOpaque.smoothTube({centrePort,{f+0.34f,sign*0.18f,-0.19f},junction},0.014f,hose,hoseSides);
-                carOpaque.cylinder(junction+V3{0.035f,0,0},junction-V3{0.035f,0,0},0.022f,0.022f,16,cast);
-                addWeldCollar(carOpaque,junction+V3{0.018f,0,0},V3{1,0,0},0.022f,0.010f,
-                              machined,lod,16);
-                carOpaque.smoothTube({junction,{f-0.10f,sign*0.35f,-0.19f},
-                    {toe,sign*0.35f,-0.20f},{firewall,sign*0.35f,-0.20f},
-                    {engineOrigin.x+forwardStation+0.12f,sign*0.16f,engineOrigin.z-0.015f}},0.018f,hose,hoseSides);
-                for(float x:{toe,firewall})
-                    carOpaque.beam({x,sign*0.35f,-0.20f},{x,sign*0.35f,sillZ},0.025f,0.025f,0.004f,cast);
-                // Engine and gearbox mounts land on the connected rear cradle.
-                const float mountX=std::clamp(engineOrigin.x+0.09f,r+0.20f,firewall);
-                const float mountT=(mountX-(r+0.20f))/(firewall-(r+0.20f));
-                const float mountY=sign*std::lerp(p,sill,mountT);
-                const float mountZ=std::lerp(cradleZ,sillZ,mountT);
-                const int mountSides=lod.scaledSegments(16,8);
-                carOpaque.beam({mountX,sign*0.095f,engineOrigin.z-0.07f},
-                    {mountX,mountY,mountZ},0.047f,0.044f,0.008f,cast);
-                carOpaque.cylinder({mountX,sign*0.095f,engineOrigin.z-0.10f},
-                    {mountX,sign*0.095f,engineOrigin.z-0.055f},0.034f,0.029f,mountSides,hose);
-                addRing(carOpaque,{mountX,sign*0.095f,engineOrigin.z-0.092f},V3{0,0,1},
-                        0.018f,0.037f,0.006f,mountSides,machined);
-                addRing(carOpaque,{mountX,sign*0.095f,engineOrigin.z-0.064f},V3{0,0,1},
-                        0.016f,0.032f,0.006f,mountSides,machined);
-                carOpaque.box({mountX,sign*0.108f,engineOrigin.z-0.060f},
-                              {0.034f,0.012f,0.022f},cast);
-                for(float dx:{-0.020f,0.020f})
-                    addBolt(carOpaque,{mountX+dx,sign*0.120f,engineOrigin.z-0.060f},
-                            V3{0,sign,0},0.007f,0.007f,bolt,lod,machined);
-                addBolt(carOpaque,{mountX,sign*0.095f,engineOrigin.z-0.110f},V3{0,0,-1},
-                        0.008f,0.007f,bolt,lod,machined);
-                carOpaque.beam({r-0.20f,sign*0.13f,cradleZ},{r-0.20f,sign*p,cradleZ},
-                               0.045f,0.045f,0.008f,cast);
-                carOpaque.cylinder({r-0.20f,sign*0.13f,cradleZ},{r-0.20f,sign*0.13f,-0.17f},0.038f,0.032f,mountSides,hose);
-                addRing(carOpaque,{r-0.20f,sign*0.13f,cradleZ+0.012f},V3{0,0,1},
-                        0.020f,0.041f,0.006f,mountSides,machined);
-                addRing(carOpaque,{r-0.20f,sign*0.13f,-0.176f},V3{0,0,1},
-                        0.018f,0.035f,0.006f,mountSides,machined);
-                addBolt(carOpaque,{r-0.20f,sign*0.13f,-0.172f},V3{0,0,1},
-                        0.008f,0.007f,bolt,lod,machined);
             }
 
+            // 2. Node joint treatments: cast sleeves/bolted collars, gussets, end caps,
+            // clevis pickups, tower crowns and strut-brace adjusters.
+            std::vector<std::vector<int>> incident(spec.nodes.size());
+            for (int mi = 0; mi < static_cast<int>(spec.members.size()); ++mi) {
+                const auto& member = spec.members[static_cast<std::size_t>(mi)];
+                incident[static_cast<std::size_t>(member.nodeA)].push_back(mi);
+                incident[static_cast<std::size_t>(member.nodeB)].push_back(mi);
+            }
+            const auto otherEndpoint = [&](const VehicleFrameMember& m, int nodeIndex) {
+                return m.nodeA == nodeIndex ? m.end : m.start;
+            };
+            const auto primaryIncident = [&](int nodeIndex,
+                                             std::initializer_list<VehicleFrameMemberRole> roles)
+                -> const VehicleFrameMember* {
+                const auto& list = incident[static_cast<std::size_t>(nodeIndex)];
+                for (auto role : roles) {
+                    for (int mi : list) {
+                        const auto& m = spec.members[static_cast<std::size_t>(mi)];
+                        if (m.role == role) return &m;
+                    }
+                }
+                return list.empty() ? nullptr : &spec.members[static_cast<std::size_t>(list.front())];
+            };
+            for (int ni = 0; ni < static_cast<int>(spec.nodes.size()); ++ni) {
+                const auto& node = spec.nodes[static_cast<std::size_t>(ni)];
+                const unsigned flags = node.jointFlags;
+                const V3 pos = node.position;
+                const auto& list = incident[static_cast<std::size_t>(ni)];
+                if (list.empty()) continue;
+
+                if (flags & frameJoint(VehicleFrameJointFlag::endCap)) {
+                    const auto& m = spec.members[static_cast<std::size_t>(list.front())];
+                    const V3 outward = unit(pos - otherEndpoint(m, ni));
+                    carOpaque.beam(pos - outward * 0.010f, pos + outward * 0.016f,
+                                   m.width + 0.024f, m.height + 0.024f, m.bevel + 0.006f, cast);
+                    addBolt(carOpaque, pos + outward * 0.016f, outward, 0.010f, 0.008f,
+                            bolt, lod, machined);
+                }
+
+                if (flags & (frameJoint(VehicleFrameJointFlag::boltedFlange) |
+                             frameJoint(VehicleFrameJointFlag::mountBracket))) {
+                    const VehicleFrameMember* m = nullptr;
+                    if (list.size() >= 2 || (flags & frameJoint(VehicleFrameJointFlag::boltedFlange))) {
+                        m = primaryIncident(ni, {VehicleFrameMemberRole::crashBox,
+                                                 VehicleFrameMemberRole::mainRail,
+                                                 VehicleFrameMemberRole::crossMember,
+                                                 VehicleFrameMemberRole::bumperBeam});
+                    }
+                    if (m) {
+                        V3 lateral, vertical;
+                        const V3 axis = unit(m->end - m->start);
+                        beamAxes(axis, lateral, vertical);
+                        const M4 rot = orientedBasis(axis, lateral, vertical);
+                        const bool flange = (flags & frameJoint(VehicleFrameJointFlag::boltedFlange)) != 0u;
+                        const float sleeveHalf = flange ? 0.030f : 0.040f;
+                        const float extra = flange ? 0.012f : 0.011f;
+                        carOpaque.box(pos, {sleeveHalf, m->width * 0.5f + extra,
+                                            m->height * 0.5f + extra}, cast, rot);
+                        const V3 topDir = vertical;
+                        const float topSurface = m->height * 0.5f + extra;
+                        for (float da : {-0.014f, 0.014f}) {
+                            for (float dl : {-0.015f, 0.015f}) {
+                                addBolt(carOpaque,
+                                        pos + topDir * topSurface + axis * da + lateral * dl,
+                                        topDir, 0.0068f, 0.0060f, bolt, lod, machined);
+                            }
+                        }
+                        for (float side : {-1.0f, 1.0f}) {
+                            const V3 sideDir = lateral * side;
+                            addBolt(carOpaque, pos + sideDir * (m->width * 0.5f + extra),
+                                    sideDir, 0.0065f, 0.0060f, bolt, lod, machined);
+                        }
+                    }
+                }
+
+                if (flags & frameJoint(VehicleFrameJointFlag::pickupClevis)) {
+                    const VehicleFrameMember* m = primaryIncident(ni, {
+                        VehicleFrameMemberRole::mainRail, VehicleFrameMemberRole::crossMember});
+                    if (m) {
+                        V3 lateral, vertical;
+                        const V3 axis = unit(m->end - m->start);
+                        beamAxes(axis, lateral, vertical);
+                        const M4 rot = orientedBasis(axis, lateral, vertical);
+                        carOpaque.box(pos, {0.032f, m->width * 0.5f + 0.010f,
+                                            m->height * 0.5f + 0.010f}, cast, rot);
+                    }
+                    const float sideSign = pos.y >= 0.0f ? 1.0f : -1.0f;
+                    for (float dx : {-0.034f, 0.034f}) {
+                        carOpaque.box(pos + V3{dx, sideSign * 0.032f, 0.0f},
+                                      {0.006f, 0.030f, 0.032f}, cast);
+                    }
+                    carOpaque.cylinder(pos - V3{0.044f, 0.0f, 0.0f},
+                                       pos + V3{0.044f, 0.0f, 0.0f},
+                                       0.010f, 0.010f, lod.scaledSegments(12, 6), bolt);
+                    addBolt(carOpaque, pos + V3{0.044f, 0.0f, 0.0f}, V3{1, 0, 0},
+                            0.0115f, 0.0085f, bolt, lod, machined);
+                    addBolt(carOpaque, pos - V3{0.044f, 0.0f, 0.0f}, V3{-1, 0, 0},
+                            0.0115f, 0.0085f, bolt, lod, machined);
+                }
+
+                if (flags & frameJoint(VehicleFrameJointFlag::gusset)) {
+                    const int maxGussets =
+                        (flags & frameJoint(VehicleFrameJointFlag::towerCrown)) ? 3 : 4;
+                    struct Direction {
+                        V3 dir;
+                        float length;
+                    };
+                    std::vector<Direction> dirs;
+                    for (int mi : list) {
+                        const auto& m = spec.members[static_cast<std::size_t>(mi)];
+                        const V3 delta = otherEndpoint(m, ni) - pos;
+                        const float len = length(delta);
+                        if (len > 0.055f) dirs.push_back({delta * (1.0f / len), len});
+                    }
+                    struct Pair {
+                        int i, j;
+                        float score;
+                    };
+                    std::vector<Pair> pairs;
+                    for (int i = 0; i < static_cast<int>(dirs.size()); ++i)
+                        for (int j = i + 1; j < static_cast<int>(dirs.size()); ++j) {
+                            const float dotv = dot(dirs[static_cast<std::size_t>(i)].dir,
+                                                   dirs[static_cast<std::size_t>(j)].dir);
+                            const float crossLen = length(cross(dirs[static_cast<std::size_t>(i)].dir,
+                                                                dirs[static_cast<std::size_t>(j)].dir));
+                            if (crossLen > 0.38f && dotv < 0.78f && dotv > -0.88f)
+                                pairs.push_back({i, j, crossLen});
+                        }
+                    std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) {
+                        return a.score > b.score;
+                    });
+                    if (static_cast<int>(pairs.size()) > maxGussets) pairs.resize(maxGussets);
+                    for (const Pair& pair : pairs) {
+                        const auto& da = dirs[static_cast<std::size_t>(pair.i)];
+                        const auto& db = dirs[static_cast<std::size_t>(pair.j)];
+                        const float legA = std::min(0.085f, 0.34f * da.length);
+                        const float legB = std::min(0.085f, 0.34f * db.length);
+                        addGusset(carOpaque, pos, da.dir * legA, db.dir * legB, 0.008f, cast);
+                    }
+                }
+            }
+
+            // 3. Shock tower caps around the physical coilover top mounts and
+            // strut-brace adjuster collars on the transverse tower braces.
+            for (int axleIndex = 0; axleIndex < 2; ++axleIndex) {
+                const float axle = axleIndex == 0 ? f : r;
+                for (float sign : {-1.0f, 1.0f}) {
+                    const V3 topMount{axle, sign * p, 0.115f};
+                    carOpaque.box(topMount + V3{0.0f, 0.0f, 0.015f},
+                                  {0.056f, 0.040f, 0.007f}, cast);
+                    addRing(carOpaque, topMount + V3{0.0f, 0.0f, 0.011f}, V3{0, 0, 1},
+                            0.030f, 0.062f, 0.008f, lod.scaledSegments(20, 10), cast);
+                    addRing(carOpaque, topMount + V3{0.0f, 0.0f, 0.006f}, V3{0, 0, 1},
+                            0.024f, 0.042f, 0.006f, lod.scaledSegments(18, 9), machined);
+                    addBoltCircle(carOpaque, topMount + V3{0.0f, 0.0f, 0.022f}, V3{0, 0, 1},
+                                  0.048f, 4, 0.0072f, 0.0065f, bolt, machined, lod, 0.785398f);
+                }
+            }
+            for (const auto& member : spec.members) {
+                if (member.partId != "frame_strut_brace_front" &&
+                    member.partId != "frame_strut_brace_rear") continue;
+                const V3 axis = unit(member.end - member.start);
+                const V3 center = (member.start + member.end) * 0.5f;
+                const float braceRadius = member.width * 0.5f;
+                addWeldCollar(carOpaque, center - axis * 0.050f, axis, braceRadius,
+                              0.020f, cast, lod, 16);
+                addRing(carOpaque, center, axis, braceRadius + 0.001f, braceRadius + 0.015f,
+                        0.064f, lod.scaledSegments(18, 10), cast);
+                addWeldCollar(carOpaque, center + axis * 0.050f, axis, braceRadius,
+                              0.020f, cast, lod, 16);
+                addBolt(carOpaque, center + V3{0.0f, 0.0f, braceRadius + 0.015f}, V3{0, 0, 1},
+                        0.0065f, 0.0055f, bolt, lod, machined);
+            }
+
+            // 4. Rear toe-link bracket tying the rear steering pivot to the rear
+            // lower crossmember.
+            for (float sign : {-1.0f, 1.0f}) {
+                const V3 rearLink{r - 0.11f, sign * 0.34f, -0.16f};
+                const V3 rearCross{r - 0.20f, sign * 0.34f, cradleZ};
+                carOpaque.beam(rearLink, rearCross, 0.045f, 0.050f, 0.008f, cast);
+                addGusset(carOpaque, rearCross, rearLink - rearCross, V3{0, 0, -0.080f},
+                          0.010f, cast);
+                addBolt(carOpaque, {rearCross.x, rearCross.y, rearCross.z + 0.036f}, V3{0, 0, 1},
+                        0.009f, 0.008f, bolt, lod, machined);
+            }
+
+            // 5. Sill extrusion details: flange seams, outer seam ribs, mounting
+            // brackets, LOD bolt rows and reinforced jacking pads.
+            for (float sign : {-1.0f, 1.0f}) {
+                const float y = sign * sill;
+                for (float zOffset : {0.080f, -0.080f}) {
+                    carOpaque.beam({toe - 0.008f, y, sillZ + zOffset},
+                                   {firewall + 0.008f, y, sillZ + zOffset},
+                                   0.146f, 0.010f, 0.0025f, alloy);
+                }
+                carOpaque.beam({toe + 0.020f, y + sign * 0.064f, sillZ},
+                               {firewall - 0.020f, y + sign * 0.064f, sillZ},
+                               0.012f, 0.028f, 0.004f, cast);
+                for (float dy : {-0.042f, 0.042f})
+                    addBoltRow(carOpaque, {toe + 0.045f, y + dy, sillZ + 0.086f},
+                               {firewall - 0.045f, y + dy, sillZ + 0.086f}, V3{0, 0, 1},
+                               8, 0.0068f, 0.0062f, bolt, machined, lod);
+                for (float x : {toe + 0.16f, cabinMidX, firewall - 0.16f}) {
+                    carOpaque.box({x, y + sign * 0.064f, sillZ - 0.012f},
+                                  {0.048f, 0.008f, 0.030f}, cast);
+                    for (float dx : {-0.028f, 0.028f})
+                        addBolt(carOpaque, {x + dx, y + sign * 0.072f, sillZ - 0.012f},
+                                V3{0, sign, 0}, 0.0075f, 0.0070f, bolt, lod, machined);
+                }
+                for (float x : {toe + 0.10f, firewall - 0.10f}) {
+                    carOpaque.box({x, y + sign * 0.065f, sillZ - 0.045f},
+                                  {0.050f, 0.009f, 0.024f}, cast);
+                    for (float dx : {-0.032f, 0.032f})
+                        carOpaque.box({x + dx, y + sign * 0.075f, sillZ - 0.045f},
+                                      {0.010f, 0.004f, 0.020f}, bolt);
+                    carOpaque.box({x, y + sign * 0.075f, sillZ - 0.045f},
+                                  {0.020f, 0.004f, 0.012f}, rubber);
+                    addBolt(carOpaque, {x, y + sign * 0.080f, sillZ - 0.045f},
+                            V3{0, sign, 0}, 0.009f, 0.008f, bolt, lod, machined);
+                }
+            }
+
+            // 6. Floor pan plates, flange seams, stiffening ribs and center tunnel deck.
+            {
+                const float panelXMin = firewall + 0.015f;
+                const float panelXMax = toe - 0.015f;
+                const float panelXCenter = 0.5f * (panelXMin + panelXMax);
+                const float panelHalfX = 0.5f * (panelXMax - panelXMin);
+                for (float sign : {-1.0f, 1.0f}) {
+                    const float yInner = sign * (tunnelY + 0.030f);
+                    const float yOuter = sign * (sill - 0.070f);
+                    const float yCenter = 0.5f * (yInner + yOuter);
+                    const float yHalf = 0.5f * std::abs(yOuter - yInner);
+                    carOpaque.box({panelXCenter, yCenter, -0.325f},
+                                  {panelHalfX, yHalf, 0.007f}, floorColor);
+                    const float yEdgeOut = sign * (sill - 0.082f);
+                    const float yEdgeIn = sign * (tunnelY + 0.046f);
+                    for (float yEdge : {yEdgeIn, yEdgeOut}) {
+                        carOpaque.beam({panelXMin + 0.010f, yEdge, -0.316f},
+                                       {panelXMax - 0.010f, yEdge, -0.316f},
+                                       0.017f, 0.010f, 0.003f, cast);
+                        addBoltRow(carOpaque, {panelXMin + 0.045f, yEdge, -0.310f},
+                                   {panelXMax - 0.045f, yEdge, -0.310f}, V3{0, 0, 1},
+                                   7, 0.0060f, 0.0055f, bolt, machined, lod);
+                    }
+                    const int ribCount = lod.scaledCount(3, 1);
+                    for (int rib = 0; rib < ribCount; ++rib) {
+                        const float t = (static_cast<float>(rib) + 1.0f) /
+                                        static_cast<float>(ribCount + 1);
+                        const float yRib = std::lerp(yEdgeIn, yEdgeOut, t);
+                        carOpaque.beam({panelXMin + 0.025f, yRib, -0.317f},
+                                       {panelXMax - 0.025f, yRib, -0.317f},
+                                       0.014f, 0.008f, 0.0025f, cast);
+                    }
+                    const int crossRibs = lod.scaledCount(4, 1);
+                    for (int rib = 0; rib < crossRibs; ++rib) {
+                        const float t = (static_cast<float>(rib) + 0.5f) /
+                                        static_cast<float>(crossRibs);
+                        const float xRib = std::lerp(panelXMin + 0.04f, panelXMax - 0.04f, t);
+                        carOpaque.beam({xRib, yEdgeIn, -0.317f}, {xRib, yEdgeOut, -0.317f},
+                                       0.012f, 0.008f, 0.0025f, cast);
+                    }
+                }
+                const float deckZ = -0.194f;
+                carOpaque.box({panelXCenter, 0.0f, deckZ},
+                              {panelHalfX, tunnelY + 0.015f, 0.007f}, alloy);
+                carOpaque.box({panelXCenter, 0.0f, deckZ + 0.010f},
+                              {0.130f, 0.110f, 0.005f}, alloy);
+                for (float sx : {-1.0f, 1.0f}) for (float sy : {-1.0f, 1.0f})
+                    addBolt(carOpaque, {panelXCenter + sx * 0.105f, sy * 0.085f, deckZ + 0.015f},
+                            V3{0, 0, 1}, 0.0070f, 0.0065f, bolt, lod, machined);
+                for (float sy : {-1.0f, 1.0f})
+                    addBoltRow(carOpaque, {panelXMin + 0.050f, sy * 0.145f, deckZ + 0.008f},
+                               {panelXMax - 0.050f, sy * 0.145f, deckZ + 0.008f}, V3{0, 0, 1},
+                               8, 0.0065f, 0.0060f, bolt, machined, lod);
+                const int deckRibs = lod.scaledCount(5, 2);
+                for (int rib = 0; rib < deckRibs; ++rib) {
+                    const float t = (static_cast<float>(rib) + 0.5f) /
+                                    static_cast<float>(deckRibs);
+                    const float xRib = std::lerp(panelXMax - 0.04f, panelXMin + 0.04f, t);
+                    carOpaque.beam({xRib, -(tunnelY - 0.012f), deckZ + 0.011f},
+                                   {xRib, tunnelY - 0.012f, deckZ + 0.011f},
+                                   0.014f, 0.008f, 0.0025f, cast);
+                }
+            }
+
+            // 7. Stepped cutaway firewall/bulkhead plate, grommeted ports and
+            // bolted header flange. The structural header itself is a frame member.
+            {
+                const float bx = firewall;
+                carOpaque.box({bx, 0.0f, -0.255f}, {0.007f, 0.24f, 0.070f}, alloy);
+                addRing(carOpaque, {bx - 0.008f, 0.0f, -0.255f}, V3{-1, 0, 0},
+                        0.036f, 0.048f, 0.010f, lod.scaledSegments(20, 10), bronze);
+                carOpaque.cylinder({bx - 0.004f, 0.0f, -0.255f}, {bx - 0.010f, 0.0f, -0.255f},
+                                    0.0365f, 0.0365f, lod.scaledSegments(20, 10), dark);
+                addBoltRow(carOpaque, {bx - 0.009f, -0.20f, -0.318f},
+                           {bx - 0.009f, 0.20f, -0.318f}, V3{-1, 0, 0},
+                           5, 0.0055f, 0.0050f, bolt, machined, lod);
+                for (float sign : {-1.0f, 1.0f}) {
+                    carOpaque.box({bx, sign * 0.355f, -0.245f}, {0.007f, 0.155f, 0.075f}, alloy);
+                    carOpaque.box({bx, sign * 0.455f, -0.095f}, {0.007f, 0.070f, 0.130f}, alloy);
+                    carOpaque.box({bx, sign * 0.500f, 0.085f}, {0.008f, 0.085f, 0.032f}, cast);
+                    for (float z : {-0.285f, -0.215f})
+                        carOpaque.box({bx - 0.010f, sign * 0.355f, z},
+                                      {0.005f, 0.135f, 0.005f}, cast);
+                    const std::array<V3, 2> ports{{
+                        {bx - 0.008f, sign * 0.300f, -0.245f},
+                        {bx - 0.008f, sign * 0.410f, -0.245f}}};
+                    for (std::size_t portIndex = 0; portIndex < ports.size(); ++portIndex) {
+                        const float pr = portIndex == 0 ? 0.030f : 0.022f;
+                        addRing(carOpaque, ports[portIndex], V3{-1, 0, 0}, pr, pr + 0.011f, 0.010f,
+                                lod.scaledSegments(18, 10), bronze);
+                        carOpaque.cylinder(ports[portIndex] + V3{0.004f, 0, 0},
+                                           ports[portIndex] - V3{0.002f, 0, 0},
+                                           pr + 0.001f, pr + 0.001f,
+                                           lod.scaledSegments(18, 10), dark);
+                        addBoltCircle(carOpaque, ports[portIndex] - V3{0.002f, 0, 0},
+                                      V3{-1, 0, 0}, pr + 0.019f, 4, 0.0045f, 0.0040f,
+                                      bolt, machined, lod, 0.7854f);
+                    }
+                    addBoltRow(carOpaque, {bx - 0.009f, sign * 0.220f, -0.318f},
+                               {bx - 0.009f, sign * 0.500f, -0.318f}, V3{-1, 0, 0},
+                               6, 0.0055f, 0.0050f, bolt, machined, lod);
+                    addBoltRow(carOpaque, {bx - 0.009f, sign * 0.520f, -0.215f},
+                               {bx - 0.009f, sign * 0.520f, 0.040f}, V3{-1, 0, 0},
+                               6, 0.0055f, 0.0050f, bolt, machined, lod);
+                    addBoltRow(carOpaque, {bx - 0.009f, sign * 0.390f, 0.040f},
+                               {bx - 0.009f, sign * 0.540f, 0.040f}, V3{-1, 0, 0},
+                               4, 0.0055f, 0.0050f, bolt, machined, lod);
+                }
+                const float headerHalfY = sill * 0.86f;
+                addBoltRow(carOpaque, {bx - 0.034f, -headerHalfY, 0.215f},
+                           {bx - 0.034f, headerHalfY, 0.215f}, V3{-1, 0, 0},
+                           8, 0.0060f, 0.0055f, bolt, machined, lod);
+            }
+
+            // 8. Front and rear tow hooks bolted to the bumper beams.
+            {
+                const V3 frontMount{frontBumperX + 0.0375f + 0.012f, 0.30f, railZ};
+                carOpaque.box(frontMount, {0.022f, 0.050f, 0.048f}, cast);
+                const V3 frontEye{frontMount.x + 0.058f, 0.30f, railZ};
+                carOpaque.cylinder({frontMount.x + 0.020f, 0.30f, railZ}, frontEye,
+                                   0.016f, 0.016f, lod.scaledSegments(12, 6), bolt);
+                addRing(carOpaque, frontEye + V3{0.020f, 0, 0}, V3{0, 1, 0},
+                        0.022f, 0.038f, 0.016f, lod.scaledSegments(20, 10), bolt);
+                for (float dz : {-0.030f, 0.030f}) for (float dy : {-0.032f, 0.032f})
+                    addBolt(carOpaque, {frontMount.x + 0.022f, 0.30f + dy, railZ + dz},
+                            V3{1, 0, 0}, 0.0065f, 0.0060f, bolt, lod, machined);
+                const V3 rearMount{rearBumperX - 0.0375f - 0.012f, -0.30f, rearCrashZ};
+                carOpaque.box(rearMount, {0.022f, 0.050f, 0.048f}, cast);
+                const V3 rearEye{rearMount.x - 0.058f, -0.30f, rearCrashZ};
+                carOpaque.cylinder({rearMount.x - 0.020f, -0.30f, rearCrashZ}, rearEye,
+                                   0.016f, 0.016f, lod.scaledSegments(12, 6), bolt);
+                addRing(carOpaque, rearEye - V3{0.020f, 0, 0}, V3{0, 1, 0},
+                        0.022f, 0.038f, 0.016f, lod.scaledSegments(20, 10), bolt);
+                for (float dz : {-0.030f, 0.030f}) for (float dy : {-0.032f, 0.032f})
+                    addBolt(carOpaque, {rearMount.x - 0.022f, -0.30f + dy, rearCrashZ + dz},
+                            V3{-1, 0, 0}, 0.0065f, 0.0060f, bolt, lod, machined);
+            }
+
+            // 9. Steering rack housing, boots, column joints, support bearing and
+            // cabin steering wheel (unchanged Phase 3 geometry).
+            {
+                const float rackX = f + 0.12f, rackZ = -0.16f;
+                const int rackSides = lod.scaledSegments(20, 10);
+                carOpaque.cylinder({rackX, -0.255f, rackZ}, {rackX, 0.255f, rackZ},
+                                    0.030f, 0.030f, rackSides, cast);
+                addCastRibs(carOpaque, {rackX, 0.0f, rackZ + 0.030f}, V3{0, 0, 1}, V3{0, 1, 0},
+                            0.34f, 0.036f, 4, 0.010f, 0.007f, cast, lod);
+                for (float sign : {-1.0f, 1.0f}) {
+                    addRing(carOpaque, {rackX, sign * 0.255f, rackZ}, V3{0, 1, 0},
+                            0.012f, 0.034f, 0.014f, rackSides, machined);
+                    const V3 bushing{rackX, sign * 0.185f, rackZ};
+                    addRing(carOpaque, bushing, V3{0, 1, 0}, 0.030f, 0.044f, 0.050f,
+                            lod.scaledSegments(16, 8), rubber);
+                    carOpaque.box(bushing, {0.044f, 0.026f, 0.020f}, cast);
+                    addBolt(carOpaque, bushing + V3{0, 0, 0.038f}, V3{0, 0, 1},
+                            0.008f, 0.007f, bolt, lod, machined);
+                    const V3 crossNode{f + 0.20f, sign * 0.185f, railZ + 0.028f};
+                    carOpaque.beam(bushing - V3{0, 0, 0.030f}, crossNode,
+                                   0.040f, 0.036f, 0.008f, cast);
+                    addGusset(carOpaque, bushing - V3{0, 0, 0.030f},
+                              V3{0, 0, -0.080f}, V3{f + 0.20f - rackX, 0, 0}, 0.009f, cast);
+                    carOpaque.box(crossNode, {0.038f, 0.034f, 0.012f}, cast);
+                    addBolt(carOpaque, {crossNode.x, crossNode.y, crossNode.z + 0.018f},
+                            V3{0, 0, 1}, 0.008f, 0.007f, bolt, lod, machined);
+                    const V3 bootStart{rackX, sign * 0.255f, rackZ};
+                    const V3 bootEnd{rackX, sign * 0.355f, rackZ};
+                    const int ridges = lod.scaledCount(5, 2);
+                    const int bootSides = lod.scaledSegments(18, 8);
+                    std::vector<std::pair<float, float>> profile;
+                    profile.push_back({0.028f, 0.0f});
+                    for (int ri = 0; ri < ridges; ++ri) {
+                        const float h0 = 0.075f * static_cast<float>(ri) /
+                                         static_cast<float>(ridges);
+                        const float h1 = 0.075f * static_cast<float>(ri + 1) /
+                                         static_cast<float>(ridges);
+                        profile.push_back({0.031f, h0 + (h1 - h0) * 0.15f});
+                        profile.push_back({0.021f, h0 + (h1 - h0) * 0.50f});
+                        profile.push_back({0.031f, h0 + (h1 - h0) * 0.85f});
+                    }
+                    profile.push_back({0.027f, 0.078f});
+                    addRevolvedProfile(carOpaque, bootStart, V3{0, sign, 0}, profile,
+                                       bootSides, rubber);
+                    addPipeClamp(carOpaque, bootStart + V3{0, sign * 0.012f, 0}, V3{0, sign, 0},
+                                 0.027f, 0.012f, bolt, bolt, lod, true, 16);
+                    addPipeClamp(carOpaque, bootEnd - V3{0, sign * 0.015f, 0}, V3{0, sign, 0},
+                                 0.026f, 0.011f, bolt, bolt, lod, true, 16);
+                    if (sign > 0) {
+                        carOpaque.cylinder({rackX, 0.200f, rackZ}, {rackX, 0.200f, rackZ + 0.035f},
+                                           0.025f, 0.022f, lod.scaledSegments(16, 8), cast);
+                        addRing(carOpaque, {rackX, 0.200f, rackZ + 0.030f}, V3{0, 0, 1},
+                                0.014f, 0.026f, 0.010f, lod.scaledSegments(16, 8), machined);
+                    }
+                }
+                for (float sign : {-1.0f, 1.0f})
+                    carOpaque.cylinder({r - 0.11f - 0.025f, sign * 0.34f, -0.16f},
+                                       {r - 0.11f + 0.025f, sign * 0.34f, -0.16f},
+                                       0.020f, 0.020f, lod.scaledSegments(12, 6), cast);
+                const SteeringColumnLayout column = steeringColumnLayout(f, toe, firewall);
+                const V3 low = column.lowerJoint, sup = column.supportJoint, hub = column.wheelHub;
+                const V3 lowDir = unit(sup - low);
+                carOpaque.cylinder(column.rackPinion, low, 0.016f, 0.016f,
+                                   lod.scaledSegments(14, 7), bolt);
+                carOpaque.cylinder(low - V3{0, 0.022f, 0}, low + V3{0, 0.022f, 0},
+                                   0.014f, 0.014f, lod.scaledSegments(12, 6), cast);
+                carOpaque.cylinder(low - V3{0, 0, 0.022f}, low + V3{0, 0, 0.022f},
+                                   0.013f, 0.013f, lod.scaledSegments(12, 6), machined);
+                addBolt(carOpaque, low + V3{0, 0.022f, 0}, V3{0, 1, 0}, 0.009f, 0.008f,
+                        bolt, lod, machined);
+                addBolt(carOpaque, low - V3{0, 0.022f, 0}, V3{0, -1, 0}, 0.009f, 0.008f,
+                        bolt, lod, machined);
+                carOpaque.cylinder(low, sup, 0.0115f, 0.0115f,
+                                   lod.scaledSegments(16, 8), bolt);
+                const int splineRings = lod.scaledCount(6, 2);
+                for (int k = 0; k < splineRings; ++k) {
+                    const float t = 0.15f + 0.60f * static_cast<float>(k) /
+                        static_cast<float>(std::max(1, splineRings - 1));
+                    addRing(carOpaque, low + (sup - low) * t, lowDir, 0.011f, 0.0135f, 0.010f,
+                            lod.scaledSegments(12, 6), machined);
+                }
+                carOpaque.box(sup, {0.028f, 0.030f, 0.022f}, cast);
+                carOpaque.beam(sup, {toe, sup.y, sillZ + 0.032f}, 0.035f, 0.030f, 0.007f, cast);
+                addBolt(carOpaque, sup + V3{0, 0, 0.024f}, V3{0, 0, 1}, 0.008f, 0.007f,
+                        bolt, lod, machined);
+                carOpaque.cylinder(sup - V3{0.022f, 0, 0}, sup + V3{0.022f, 0, 0},
+                                   0.014f, 0.014f, lod.scaledSegments(12, 6), cast);
+                carOpaque.cylinder(sup - V3{0, 0, 0.022f}, sup + V3{0, 0, 0.022f},
+                                   0.013f, 0.013f, lod.scaledSegments(12, 6), machined);
+                addBolt(carOpaque, sup + V3{0.022f, 0, 0}, V3{1, 0, 0}, 0.009f, 0.008f,
+                        bolt, lod, machined);
+                const V3 columnDir = unit(hub - sup);
+                carOpaque.cylinder(sup + columnDir * 0.030f, hub - columnDir * 0.030f,
+                                   0.024f, 0.024f, lod.scaledSegments(16, 8), cast);
+                addPipeClamp(carOpaque, sup + columnDir * 0.160f, columnDir, 0.024f, 0.014f,
+                             bolt, bolt, lod, true, 16);
+                const V3 wheelAxis = -columnDir;
+                const V3 radialU = unit(cross(wheelAxis,
+                    std::abs(wheelAxis.z) > 0.9f ? V3{1, 0, 0} : V3{0, 0, 1}));
+                const V3 radialV = cross(wheelAxis, radialU);
+                carOpaque.cylinder(hub, hub + wheelAxis * 0.035f, 0.045f, 0.038f,
+                                   lod.scaledSegments(18, 10), machined);
+                addBolt(carOpaque, hub + wheelAxis * 0.035f, wheelAxis, 0.020f, 0.012f,
+                        bolt, lod, machined);
+                addRing(carOpaque, hub + wheelAxis * 0.020f, wheelAxis, 0.155f, 0.178f, 0.026f,
+                        lod.scaledSegments(36, 18), dark);
+                for (int spoke = 0; spoke < 3; ++spoke) {
+                    const float a = 6.283185307f * static_cast<float>(spoke) / 3.0f + 0.3f;
+                    const V3 dir = radialU * std::cos(a) + radialV * std::sin(a);
+                    carOpaque.beam(hub + wheelAxis * 0.015f + dir * 0.030f,
+                                   hub + wheelAxis * 0.015f + dir * 0.155f,
+                                   0.030f, 0.014f, 0.004f, machined);
+                }
+                addRing(carOpaque, hub + wheelAxis * 0.036f, wheelAxis, 0.030f, 0.045f, 0.008f,
+                        lod.scaledSegments(20, 10), bolt);
+            }
+
+            // 10. Chassis-fixed brake hard lines with clips and body-side fittings.
+            {
+                const float junctionX = firewall + 0.02f;
+                carOpaque.box({junctionX, 0.0f, -0.290f}, {0.018f, 0.22f, 0.026f}, cast);
+                for (int cornerIndex = 0; cornerIndex < 4; ++cornerIndex) {
+                    const float sign = (cornerIndex == 0 || cornerIndex == 2) ? 1.0f : -1.0f;
+                    const V3 anchor = brakeBodyAnchor(cfg, cornerIndex);
+                    std::vector<V3> points;
+                    if (cornerIndex < 2) {
+                        points = {{junctionX, sign * 0.20f, -0.288f},
+                                  {toe + 0.15f, sign * 0.42f, -0.300f},
+                                  {f + 0.05f, sign * (p + 0.04f), -0.285f},
+                                  {anchor.x - 0.12f, anchor.y, -0.235f},
+                                  {anchor.x + 0.02f, anchor.y, anchor.z}};
+                    } else {
+                        points = {{junctionX, sign * 0.20f, -0.288f},
+                                  {(firewall + r) * 0.5f, sign * 0.40f, -0.300f},
+                                  {r + 0.18f, sign * (p + 0.04f), -0.285f},
+                                  {anchor.x + 0.12f, anchor.y, -0.235f},
+                                  {anchor.x - 0.02f, anchor.y, anchor.z}};
+                    }
+                    carOpaque.smoothTube(points, 0.0045f, bronze, lod.scaledSegments(8, 4));
+                    const V3 fitDir = unit(anchor - points[points.size() - 2]);
+                    addBolt(carOpaque, anchor, fitDir, 0.008f, 0.007f, bolt, lod, machined);
+                    addPipeClamp(carOpaque, points[1], unit(points[2] - points[0]),
+                                 0.0045f, 0.008f, bolt, bolt, lod, false, 10);
+                }
+            }
+
+            // 11. Anti-roll bar rubber bushings/clamps and pedestal brackets on the
+            // new lower crossmembers.
+            for (int axleIndex = 0; axleIndex < 2; ++axleIndex) {
+                const float barX = antiRollBarX(cfg, axleIndex);
+                for (float sign : {-1.0f, 1.0f}) {
+                    const V3 center{barX, sign * kAntiRollBushingY, kAntiRollBarZ};
+                    if (axleIndex == 0) {
+                        carOpaque.box({barX, sign * kAntiRollBushingY, -0.150f},
+                                      {0.026f, 0.032f, 0.050f}, cast);
+                        addGusset(carOpaque, {barX, sign * kAntiRollBushingY + sign * 0.026f, -0.200f},
+                                  V3{0, 0, 0.090f}, V3{0, sign * 0.045f, 0}, 0.008f, cast);
+                        addBolt(carOpaque, {barX, sign * (kAntiRollBushingY + 0.034f), -0.150f},
+                                V3{0, sign, 0}, 0.008f, 0.007f, bolt, lod, machined);
+                    }
+                    addRing(carOpaque, center, V3{0, 1, 0}, 0.012f, 0.034f, 0.050f,
+                            lod.scaledSegments(18, 9), rubber);
+                    addRing(carOpaque, center, V3{0, 1, 0}, 0.033f, 0.039f, 0.022f,
+                            lod.scaledSegments(18, 9), bolt);
+                    carOpaque.box({barX, sign * kAntiRollBushingY, kAntiRollBarZ + 0.040f},
+                                  {0.028f, 0.026f, 0.010f}, bolt);
+                    for (float dy : {-0.017f, 0.017f})
+                        addBolt(carOpaque, {barX, sign * kAntiRollBushingY + dy,
+                                           kAntiRollBarZ + 0.049f}, V3{0, 0, 1},
+                                0.007f, 0.0065f, bolt, lod, machined);
+                }
+            }
+
+            // 12. Front cooling pack (three heat exchangers) mounted on the new
+            // cooling/crash crossmembers with clamped coolant hoses.
+            {
+                const Color core = palette("cast_iron");
+                const Color fin = palette("cast_aluminium");
+                const float coolingCrossX = frontCrashRootX;
+                const float crashCrossX = frontCrashMidX;
+                const float supportTopZ = railZ + 0.0275f;
+                const auto radiator = [&](float x, float y, float halfWidth,
+                                          float bottom, float top) {
+                    const float h = (top - bottom) * 0.5f, z = (top + bottom) * 0.5f;
+                    carOpaque.box({x, y, z}, {0.035f, halfWidth, h}, core);
+                    for (float side : {-1.0f, 1.0f}) {
+                        carOpaque.beam({x, y + side * halfWidth, bottom},
+                                       {x, y + side * halfWidth, top},
+                                       0.065f, 0.028f, 0.004f, alloy);
+                        carOpaque.beam({x, y - halfWidth, z + side * h},
+                                       {x, y + halfWidth, z + side * h},
+                                       0.028f, 0.033f, 0.004f, alloy);
+                        carOpaque.cylinder({x + 0.018f, y + side * halfWidth, bottom + 0.025f},
+                                           {x + 0.042f, y + side * halfWidth, bottom + 0.025f},
+                                           0.010f, 0.010f, 12, cast);
+                    }
+                    for (int row = 1; row < 20; ++row) {
+                        const float fz = bottom + (top - bottom) * row / 20.0f;
+                        carOpaque.box({x + 0.037f, y, fz},
+                                      {0.003f, halfWidth - 0.018f, 0.0016f}, fin);
+                    }
+                    for (float side : {-1.0f, 1.0f}) {
+                        const float sy = y + side * halfWidth * 0.45f;
+                        carOpaque.beam({x, sy, bottom}, {x, sy, supportTopZ},
+                                       0.030f, 0.030f, 0.006f, cast);
+                    }
+                };
+                radiator(crashCrossX, 0.0f, 0.21f, -0.175f, 0.015f);
+                for (float sign : {-1.0f, 1.0f}) {
+                    radiator(coolingCrossX, sign * 0.40f, 0.145f, -0.160f, 0.095f);
+                    const V3 sidePort{coolingCrossX - 0.035f, sign * 0.30f, -0.135f};
+                    const V3 centrePort{crashCrossX - 0.035f, sign * 0.17f, -0.155f};
+                    for (V3 port : {sidePort, centrePort})
+                        carOpaque.cylinder(port, port - V3{0.035f, 0, 0}, 0.021f, 0.020f, 16, cast);
+                    addPipeClamp(carOpaque, sidePort - V3{0.020f, 0, 0}, V3{1, 0, 0},
+                                 0.021f, 0.011f, bolt, bolt, lod, true, 16);
+                    addPipeClamp(carOpaque, centrePort - V3{0.020f, 0, 0}, V3{1, 0, 0},
+                                 0.021f, 0.011f, bolt, bolt, lod, true, 16);
+                    const V3 junction{f + 0.18f, sign * 0.31f, -0.18f};
+                    const int hoseSides = lod.scaledSegments(16, 8);
+                    carOpaque.smoothTube({sidePort, {f + 0.28f, sign * 0.30f, -0.15f}, junction},
+                                         0.016f, hose, hoseSides);
+                    carOpaque.smoothTube({centrePort, {f + 0.34f, sign * 0.18f, -0.19f}, junction},
+                                         0.014f, hose, hoseSides);
+                    carOpaque.cylinder(junction + V3{0.035f, 0, 0},
+                                       junction - V3{0.035f, 0, 0}, 0.022f, 0.022f, 16, cast);
+                    addWeldCollar(carOpaque, junction + V3{0.018f, 0, 0}, V3{1, 0, 0},
+                                  0.022f, 0.010f, machined, lod, 16);
+                    carOpaque.smoothTube({junction, {f - 0.10f, sign * 0.35f, -0.19f},
+                        {toe, sign * 0.35f, -0.20f}, {firewall, sign * 0.35f, -0.20f},
+                        {engineOrigin.x + forwardStation + 0.12f, sign * 0.16f,
+                         engineOrigin.z - 0.015f}}, 0.018f, hose, hoseSides);
+                    for (float x : {toe, firewall})
+                        carOpaque.beam({x, sign * 0.35f, -0.20f},
+                                       {x, sign * 0.35f, sillZ + 0.030f},
+                                       0.025f, 0.025f, 0.004f, cast);
+                }
+            }
+
+            // 13. Engine and transaxle mounts on the connected rear frame rails and
+            // rear lower crossmember.
+            {
+                const float mountZ = engineOrigin.z - 0.0775f;
+                const int mountSides = lod.scaledSegments(16, 8);
+                for (float sign : {-1.0f, 1.0f}) {
+                    carOpaque.cylinder({mountX, sign * 0.095f, engineOrigin.z - 0.102f},
+                                       {mountX, sign * 0.095f, engineOrigin.z - 0.052f},
+                                       0.034f, 0.029f, mountSides, hose);
+                    addRing(carOpaque, {mountX, sign * 0.095f, mountZ - 0.018f}, V3{0, 0, 1},
+                            0.018f, 0.037f, 0.006f, mountSides, machined);
+                    addRing(carOpaque, {mountX, sign * 0.095f, mountZ + 0.012f}, V3{0, 0, 1},
+                            0.016f, 0.032f, 0.006f, mountSides, machined);
+                    carOpaque.box({mountX, sign * 0.108f, engineOrigin.z - 0.060f},
+                                  {0.034f, 0.012f, 0.022f}, cast);
+                    for (float dx : {-0.020f, 0.020f})
+                        addBolt(carOpaque, {mountX + dx, sign * 0.120f, engineOrigin.z - 0.060f},
+                                V3{0, sign, 0}, 0.007f, 0.007f, bolt, lod, machined);
+                    addBolt(carOpaque, {mountX, sign * 0.095f, engineOrigin.z - 0.102f},
+                            V3{0, 0, -1}, 0.008f, 0.007f, bolt, lod, machined);
+                    const float transX = r - 0.20f;
+                    // Transaxle mounting lug cast into the casing underside with a
+                    // rubber isolation bobbin and retaining washer/bolt.
+                    carOpaque.box({transX, sign * 0.13f, -0.196f},
+                                  {0.042f, 0.032f, 0.012f}, cast);
+                    carOpaque.cylinder({transX, sign * 0.13f, -0.208f},
+                                       {transX, sign * 0.13f, -0.236f},
+                                       0.031f, 0.027f, mountSides, hose);
+                    addRing(carOpaque, {transX, sign * 0.13f, -0.204f}, V3{0, 0, 1},
+                            0.016f, 0.034f, 0.006f, mountSides, machined);
+                    addRing(carOpaque, {transX, sign * 0.13f, -0.232f}, V3{0, 0, 1},
+                            0.014f, 0.030f, 0.006f, mountSides, machined);
+                    addBolt(carOpaque, {transX, sign * 0.13f, -0.236f}, V3{0, 0, -1},
+                            0.008f, 0.007f, bolt, lod, machined);
+                }
+            }
         }
+
         if (info.count > 0) {
             const float bore = static_cast<float>(info.bore > 0.0 ? info.bore : 0.0845);
             const bool inlineLayout = std::abs(info.bankAngle) < 1e-6;
@@ -2135,7 +3038,7 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
             // rear cradle cross-braces through rubber bushings.
             {
                 const V3 braceTop{rear.x-0.100f,0.0f,rear.z-0.075f};
-                const V3 braceBottom{-static_cast<float>(cfg.cgToRear),0.0f,-0.288f};
+                const V3 braceBottom{rear.x-0.200f,0.0f,-0.224f};
                 carOpaque.beam(braceTop,braceBottom,0.028f,0.026f,0.007f,cast);
                 const int bushSides=lod.scaledSegments(16,8);
                 for(const V3& node:{braceTop,braceBottom}) {

@@ -164,3 +164,36 @@ with unique IDs, resolved parents, palette materials, finite pivots/axes and
 animated flags/axes where appropriate; detail and segment counts reduce
 through `VehicleVisualLod`. Measurements and reproduce commands are in
 `VEHICLE_VISUALS.md` and `VALIDATION.md`.
+
+
+## Structural frame/chassis node-graph rebuild (Phase 7A, 2026-12-19)
+
+`include/kinetra/vehicle_visual_model.hpp` exposes a pure renderer-independent
+`vehicleFrameSpec(cfg, info)` query returning declared `VehicleFrameNode`
+positions/joint flags, `VehicleFrameMember` records (unique IDs, part IDs,
+node indices plus exact endpoint copies, role, extruded-box/tube/crash-box
+cross-section and palette material) and approximate `VehicleFrameClearanceZone`
+boxes/capsules for wheels, header primaries, collectors/ears, exhaust
+tails/resonators/mufflers/tips, intake plenum/throttle/hoses/airboxes and
+coilover/arm sweeps. `src/vehicle_visual_model.cpp` builds every structural
+beam/tube/crash-box literally between those nodes, derives cabin sills/tunnel/
+floor grid, open A/C pillars/roof rails/headers, bay posts/cowls, front/rear
+longitudinal and upper rails, shock-tower portals around the actual coilover
+top mounts, bolted crash boxes, capped bumper beams/tow points, cooling
+cross-members, firewall/bulkhead frame and engine/transaxle mount hardware
+from cfg dimensions and engine/transaxle stations. Joint detail comes from
+shared palette/LOD helpers: gusset plates at non-collinear member pairs,
+bolted cast sleeves at serviceable splits, pickup clevises/pivot pins, tower
+cap rings/bolt circles, strut-brace collars/rings, chamfered end caps, crash-
+box crumple bands, sill flange seams/bolt rows/jack pads, floor ribs and
+tunnel deck details. Opposed-engine layouts add overhead engine-mount bracket
+nodes to clear the low boxer exhaust; the rear low transverse cross-member is
+omitted because boxer exhaust occupies that corridor and transaxle isolators
+are casing lugs at their existing stations. New stable frame part descriptors
+(44) are added while preserving all existing public IDs; geometry remains
+deterministic visual-only code with no physics/tire/track/engine/ECU/audio or
+renderer-upload changes. `tests/visual_model.cpp` validates endpoint/node
+coincidence, no member-through-node or duplicate collinear overlaps, graph
+connectivity from the main-frame root, finite cross-sections/material/part
+resolution and measured clearances by category. Measurements, counts and
+reproduce commands are in `VEHICLE_VISUALS.md` and `VALIDATION.md`.

@@ -24,39 +24,39 @@ MATERIAL_COUNT = 14
 # Full-LOD AWD static visual model expectations for the shipped five presets.
 FULL_EXPECTED = {
     "v8": {
-        "parts": 471, "static": 557964, "primaries": 8, "collectors": 2,
+        "parts": 515, "static": 545256, "primaries": 8, "collectors": 2,
         "clearance": 0.0089956373, "bend": 0.0533535691,
     },
     "v8-single-intake": {
-        "parts": 468, "static": 550884, "primaries": 8, "collectors": 2,
+        "parts": 512, "static": 538176, "primaries": 8, "collectors": 2,
         "clearance": 0.0089956373, "bend": 0.0533535691,
     },
     "boxer6": {
-        "parts": 441, "static": 496908, "primaries": 6, "collectors": 2,
+        "parts": 485, "static": 488112, "primaries": 6, "collectors": 2,
         "clearance": 0.00434966385, "bend": 0.0552110688,
     },
     "inline4": {
-        "parts": 390, "static": 408732, "primaries": 4, "collectors": 1,
+        "parts": 434, "static": 396024, "primaries": 4, "collectors": 1,
         "clearance": 0.0115330666, "bend": 0.0463393594,
     },
     "inline6": {
-        "parts": 441, "static": 489324, "primaries": 6, "collectors": 2,
+        "parts": 485, "static": 476616, "primaries": 6, "collectors": 2,
         "clearance": 0.0114318654, "bend": 0.0460835879,
     },
 }
 LAYOUT_EXPECTED = {
-    "awd": {"parts": 471, "static": 557964},
-    "rwd": {"parts": 443, "static": 536340},
-    "fwd": {"parts": 450, "static": 548700},
+    "awd": {"parts": 515, "static": 545256},
+    "rwd": {"parts": 487, "static": 523632},
+    "fwd": {"parts": 494, "static": 535992},
 }
 QUALITY_EXPECTED = {
     "medium": {
         "graphics_quality": "medium", "lod": "reduced",
-        "static": 283224, "wheel": 17934, "caliper": 2640,
+        "static": 282732, "wheel": 17934, "caliper": 2640,
     },
     "low": {
         "graphics_quality": "low", "lod": "minimal",
-        "static": 184854, "wheel": 11904, "caliper": 2004,
+        "static": 186114, "wheel": 11904, "caliper": 2004,
     },
 }
 
