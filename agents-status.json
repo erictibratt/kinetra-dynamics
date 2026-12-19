@@ -132,7 +132,7 @@
       "task": "Add live HUD selector/menu and CLI options to toggle TC/ABS/ESC/steering assist/auto-hold/idle assist while preserving defaults and existing behavior",
       "branch": "agent18/assist-toggles",
       "worktree": "assist-toggles",
-      "status": "active"
+      "status": "done"
     },
     {
       "id": 19,

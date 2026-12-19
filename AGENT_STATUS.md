@@ -1,10 +1,10 @@
 # Agentstatus
 
-Uppdaterad: 2026-12-19 10:58
+Uppdaterad: 2026-12-19 11:43
 
-Master: `59d1cb5` Mark steering audit done and track assist toggle agent
+Master: `23b0d3a` Integrate live driver-assist toggles in HUD and CLI
 
-19 agenter: 17 klara/integrerade, 2 aktiva, 0 ovriga
+19 agenter: 18 klara/integrerade, 1 aktiva, 0 ovriga
 
 | # | Agent | Uppgift | Status | Branch | Senaste commit | Worktree | Detaljer |
 |---:|---|---|---|---|---|---|---|
@@ -25,7 +25,7 @@ Master: `59d1cb5` Mark steering audit done and track assist toggle agent
 | 15 | Audio fidelity experiments | Stage opt-in dynamics (AGC correction), 430 Hz modal trials, layer/stem diagnostics, shutdown tail and sweep/events analysis on the new standard | Klar - integrerad | agent15/audio-dynamics-detail | f5c3f15 Add staged opt-in audio fidelity experiments and diagnostics | audio-fidelity |  |
 | 16 | Vehicle geometry phase 1 (Codex) | Refine connected exposed vehicle frame and engine-specific exhaust visual geometry with geometry validation script | Klar - integrerad | codex/vehicle-geometry-phase1 | 4998ab1 Refine connected vehicle frame and engine-specific exhaust geometry | vehicle-geometry-phase1 |  |
 | 17 | Steering and 3D vehicle physics audit | Read-only analysis of steering, suspension/damping/roll, tire slip/peak grip, Ackermann, input system and validation gaps with prioritized improvement proposals | Klar - read-only | - | - | - |  |
-| 18 | Assist toggles UI and CLI | Add live HUD selector/menu and CLI options to toggle TC/ABS/ESC/steering assist/auto-hold/idle assist while preserving defaults and existing behavior | Aktiv - vantar pa commit | agent18/assist-toggles | 8757d7c Record vehicle geometry integration verification and steering audit status | assist-toggles |  |
-| 19 | Steering and vehicle physics fixes | Fix confirmed steering/vehicle/tire/track/input defects from the physics audit and implement verified reduced-order realism improvements with tests | Aktiv - vantar pa commit | agent19/physics-fixes | 59d1cb5 Mark steering audit done and track assist toggle agent | physics-fixes |  |
+| 18 | Assist toggles UI and CLI | Add live HUD selector/menu and CLI options to toggle TC/ABS/ESC/steering assist/auto-hold/idle assist while preserving defaults and existing behavior | Klar - integrerad | agent18/assist-toggles | f7a7025 Add live driver-assist toggles to HUD, CLI and DriveSession | assist-toggles |  |
+| 19 | Steering and vehicle physics fixes | Fix confirmed steering/vehicle/tire/track/input defects from the physics audit and implement verified reduced-order realism improvements with tests | Aktiv - ej integrerad | agent19/physics-fixes | 59d1cb5 Mark steering audit done and track assist toggle agent | physics-fixes | 25 andrade filer |
 
 Genereras med `./scripts/agent_status.ps1 -WriteMarkdown`; manifestet finns i `agents-status.json`.
