@@ -1,4 +1,5 @@
 #include "kinetra/vehicle_visual_model.hpp"
+#include "kinetra/vehicle_visual_library.hpp"
 
 #include "kinetra/config.hpp"
 #include "kinetra/driveline.hpp"
@@ -215,6 +216,95 @@ VehicleVisualMetrics checkDynamicBuild(const VehicleConfig& vehicleConfig,
     return metricsA;
 }
 
+bool sameColor(const visual::Color& a, const visual::Color& b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a &&
+           a.rough == b.rough && a.metal == b.metal &&
+           a.clearcoat == b.clearcoat && a.emissive == b.emissive;
+}
+
+visual::Builder buildHelperMesh(visual::VehicleVisualLod lodValue) {
+    const auto& lod = visual::vehicleVisualLodSettings(lodValue);
+    visual::Builder b;
+    const visual::Color steel = visual::vehicleVisualMaterialColor("steel");
+    const visual::Color cast = visual::vehicleVisualMaterialColor("cast_aluminium");
+    visual::addBolt(b, {0.0f, 0.0f, 0.0f}, {0, 0, 1}, 0.010f, 0.010f, steel, lod, steel);
+    visual::addBoltCircle(b, {0.0f, 0.0f, 0.05f}, {0, 0, 1}, 0.050f, 8, 0.006f, 0.008f,
+                          steel, steel, lod);
+    visual::addFlange(b, {0.0f, 0.0f, 0.10f}, {0, 0, 1}, 0.020f, 0.060f, 0.010f, cast,
+                      6, 0.006f, steel, steel, lod);
+    visual::addPipeClamp(b, {0.0f, 0.0f, 0.20f}, {1, 0, 0}, 0.020f, 0.012f, steel, steel, lod);
+    visual::addWeldCollar(b, {0.0f, 0.0f, 0.30f}, {0, 1, 0}, 0.020f, 0.012f, steel, lod);
+    visual::addGroovedPulley(b, {0.0f, 0.0f, 0.40f}, {0, 0, 1}, 0.060f, 0.030f, 3, cast, lod);
+    visual::addVentedRotor(b, {0.0f, 0.0f, 0.50f}, {0, 1, 0}, 0.060f, 0.150f,
+                           0.016f, 0.008f, 20, steel, lod);
+    visual::addGusset(b, {0.0f, 0.0f, 0.0f}, {0.10f, 0, 0}, {0, 0.10f, 0}, 0.008f, cast);
+    visual::addCastRibs(b, {0.0f, 0.0f, 0.60f}, {0, 0, 1}, {1, 0, 0}, 0.20f, 0.12f,
+                        5, 0.010f, 0.008f, cast, lod);
+    return b;
+}
+
+void checkVisualLibrary(const std::vector<std::string>& materialIds) {
+    const auto palette = visual::vehicleVisualMaterialPalette();
+    require(palette.size() == materialIds.size(),
+            "visual material palette size does not match vehicleVisualMaterialIds()");
+    for (std::size_t i = 0; i < palette.size(); ++i) {
+        require(palette[i].id == materialIds[i],
+                "visual material palette order/id differs at index " + std::to_string(i));
+        require(visual::isVehicleVisualMaterial(palette[i].id),
+                "palette id not recognised by isVehicleVisualMaterial");
+        const visual::Color lookedUp = visual::vehicleVisualMaterialColor(palette[i].id);
+        require(sameColor(lookedUp, palette[i].color),
+                "palette lookup differs for " + std::string(palette[i].id));
+        require(std::isfinite(palette[i].color.r) && std::isfinite(palette[i].color.g) &&
+                std::isfinite(palette[i].color.b) && std::isfinite(palette[i].color.a) &&
+                std::isfinite(palette[i].color.rough) && std::isfinite(palette[i].color.metal),
+                "nonfinite palette colour for " + std::string(palette[i].id));
+    }
+    require(!visual::isVehicleVisualMaterial("unknown_material"),
+            "unknown material id was validated as known");
+    const visual::Color fallback = visual::vehicleVisualMaterialFallback();
+    require(sameColor(visual::vehicleVisualMaterialColor("unknown_material"), fallback),
+            "unknown material did not return the palette fallback");
+    const visual::Color custom = visual::material(0.1f, 0.2f, 0.3f, 0.8f, 0.1f);
+    require(sameColor(visual::vehicleVisualMaterialColorOr("unknown_material", custom), custom),
+            "unknown material did not return the supplied fallback");
+
+    const auto& full = visual::vehicleVisualLodSettings(visual::VehicleVisualLod::full);
+    const auto& reduced = visual::vehicleVisualLodSettings(visual::VehicleVisualLod::reduced);
+    const auto& minimal = visual::vehicleVisualLodSettings(visual::VehicleVisualLod::minimal);
+    require(std::string(visual::vehicleVisualLodName(visual::VehicleVisualLod::full)) == "full" &&
+            std::string(visual::vehicleVisualLodName(visual::VehicleVisualLod::reduced)) == "reduced" &&
+            std::string(visual::vehicleVisualLodName(visual::VehicleVisualLod::minimal)) == "minimal",
+            "unexpected visual LOD names");
+    require(full.detailDensity >= reduced.detailDensity &&
+            reduced.detailDensity >= minimal.detailDensity,
+            "detail density is not non-increasing with lower LOD");
+    for (int fullValue : {12, 24, 48, 64}) {
+        require(full.scaledSegments(fullValue) >= reduced.scaledSegments(fullValue) &&
+                reduced.scaledSegments(fullValue) >= minimal.scaledSegments(fullValue),
+                "scaledSegments is not non-increasing with lower LOD");
+    }
+    for (int fullValue : {4, 5, 8, 20}) {
+        require(full.scaledCount(fullValue) >= reduced.scaledCount(fullValue) &&
+                reduced.scaledCount(fullValue) >= minimal.scaledCount(fullValue),
+                "scaledCount is not non-increasing with lower LOD");
+    }
+
+    const visual::Builder helperFullA = buildHelperMesh(visual::VehicleVisualLod::full);
+    const visual::Builder helperFullB = buildHelperMesh(visual::VehicleVisualLod::full);
+    const visual::Builder helperReduced = buildHelperMesh(visual::VehicleVisualLod::reduced);
+    const visual::Builder helperMinimal = buildHelperMesh(visual::VehicleVisualLod::minimal);
+    requireIdenticalBuilder(helperFullA, helperFullB, "helper mesh");
+    checkBuilderVertices(helperFullA, "helper full");
+    checkBuilderVertices(helperReduced, "helper reduced");
+    checkBuilderVertices(helperMinimal, "helper minimal");
+    require(!helperFullA.vertices.empty() && !helperReduced.vertices.empty() &&
+            !helperMinimal.vertices.empty(), "helper mesh is empty");
+    require(helperFullA.vertices.size() >= helperReduced.vertices.size() &&
+            helperReduced.vertices.size() >= helperMinimal.vertices.size(),
+            "helper mesh vertex counts are not non-increasing with LOD");
+}
+
 struct PresetExpectation {
     const char* name;
     int primaries;
@@ -243,6 +333,7 @@ int main(int argc, char** argv) {
             const std::unordered_set<std::string> unique(materialIds.begin(), materialIds.end());
             require(unique.size() == materialIds.size(), "visual material ids are not unique");
         }
+        checkVisualLibrary(materialIds);
 
         const std::array<PresetExpectation, 5> presets{{
             {"v8", 8, 2},
@@ -280,41 +371,102 @@ int main(int argc, char** argv) {
                 require(!parts.empty(), label + ": no visual part descriptors");
                 checkPartDescriptors(parts, info, layout, materialIds, label);
 
-                VehicleVisualStaticMeshes meshesA, meshesB;
-                VehicleVisualMetrics staticA{}, staticB{};
-                buildVehicleVisualStatic(layoutPreset.vehicle, info, meshesA, staticA);
-                buildVehicleVisualStatic(layoutPreset.vehicle, info, meshesB, staticB);
+                const std::array<visual::VehicleVisualLod, 3> lodLevels{{
+                    visual::VehicleVisualLod::full,
+                    visual::VehicleVisualLod::reduced,
+                    visual::VehicleVisualLod::minimal,
+                }};
+                std::array<std::size_t, 3> staticCounts{}, wheelCounts{}, tireCounts{}, caliperCounts{};
+                std::array<std::size_t, 3> transparentCounts{};
+                VehicleVisualStaticMeshes meshesA;
+                VehicleVisualMetrics staticA{};
+                for (std::size_t lodIndex = 0; lodIndex < lodLevels.size(); ++lodIndex) {
+                    const auto lodValue = lodLevels[lodIndex];
+                    const std::string lodLabel = label + "/" +
+                        visual::vehicleVisualLodName(lodValue);
+                    VehicleVisualStaticMeshes meshesLodA, meshesLodB;
+                    VehicleVisualMetrics metricsLodA{}, metricsLodB{};
 
-                requireIdenticalBuilder(meshesA.opaque, meshesB.opaque, label + " opaque");
-                requireIdenticalBuilder(meshesA.transparent, meshesB.transparent, label + " transparent");
-                requireIdenticalBuilder(meshesA.wheel, meshesB.wheel, label + " wheel");
-                requireIdenticalBuilder(meshesA.tire, meshesB.tire, label + " tire");
-                requireIdenticalBuilder(meshesA.caliper, meshesB.caliper, label + " caliper");
-                checkBuilderVertices(meshesA.opaque, label + " opaque");
-                checkBuilderVertices(meshesA.transparent, label + " transparent");
-                checkBuilderVertices(meshesA.wheel, label + " wheel");
-                checkBuilderVertices(meshesA.tire, label + " tire");
-                checkBuilderVertices(meshesA.caliper, label + " caliper");
+                    // The 4-argument API is the default full-LOD overload.
+                    if (lodValue == visual::VehicleVisualLod::full)
+                        buildVehicleVisualStatic(layoutPreset.vehicle, info, meshesLodA, metricsLodA);
+                    else
+                        buildVehicleVisualStatic(layoutPreset.vehicle, info, meshesLodA,
+                                                 metricsLodA, lodValue);
+                    buildVehicleVisualStatic(layoutPreset.vehicle, info, meshesLodB,
+                                             metricsLodB, lodValue);
 
-                require(staticA.headerClearance == staticB.headerClearance &&
-                        staticA.headerBendRadius == staticB.headerBendRadius &&
-                        staticA.visualCollectorCount == staticB.visualCollectorCount &&
-                        staticA.visualPrimaryCount == staticB.visualPrimaryCount,
-                        label + ": header metrics differ between deterministic builds");
-                require(std::isfinite(staticA.headerClearance) &&
-                        staticA.headerClearance > 0.002,
-                        label + ": header clearance must be finite and greater than 2 mm");
-                require(std::isfinite(staticA.headerBendRadius) &&
-                        staticA.headerBendRadius > 0.0,
-                        label + ": header bend radius must be finite and positive");
-                require(staticA.visualPrimaryCount == preset.primaries,
-                        label + ": primary count mismatch");
-                require(staticA.visualCollectorCount == preset.collectors,
-                        label + ": collector count mismatch");
-                require(!meshesA.opaque.vertices.empty(), label + ": opaque mesh is empty");
-                require(!meshesA.wheel.vertices.empty(), label + ": wheel mesh is empty");
-                require(!meshesA.tire.vertices.empty(), label + ": tire mesh is empty");
-                require(!meshesA.caliper.vertices.empty(), label + ": caliper mesh is empty");
+                    requireIdenticalBuilder(meshesLodA.opaque, meshesLodB.opaque, lodLabel + " opaque");
+                    requireIdenticalBuilder(meshesLodA.transparent, meshesLodB.transparent,
+                                            lodLabel + " transparent");
+                    requireIdenticalBuilder(meshesLodA.wheel, meshesLodB.wheel, lodLabel + " wheel");
+                    requireIdenticalBuilder(meshesLodA.tire, meshesLodB.tire, lodLabel + " tire");
+                    requireIdenticalBuilder(meshesLodA.caliper, meshesLodB.caliper, lodLabel + " caliper");
+                    checkBuilderVertices(meshesLodA.opaque, lodLabel + " opaque");
+                    checkBuilderVertices(meshesLodA.transparent, lodLabel + " transparent");
+                    checkBuilderVertices(meshesLodA.wheel, lodLabel + " wheel");
+                    checkBuilderVertices(meshesLodA.tire, lodLabel + " tire");
+                    checkBuilderVertices(meshesLodA.caliper, lodLabel + " caliper");
+
+                    require(metricsLodA.headerClearance == metricsLodB.headerClearance &&
+                            metricsLodA.headerBendRadius == metricsLodB.headerBendRadius &&
+                            metricsLodA.visualCollectorCount == metricsLodB.visualCollectorCount &&
+                            metricsLodA.visualPrimaryCount == metricsLodB.visualPrimaryCount,
+                            lodLabel + ": header metrics differ between deterministic builds");
+                    require(std::isfinite(metricsLodA.headerClearance) &&
+                            metricsLodA.headerClearance > 0.002,
+                            lodLabel + ": header clearance must be finite and greater than 2 mm");
+                    require(std::isfinite(metricsLodA.headerBendRadius) &&
+                            metricsLodA.headerBendRadius > 0.0,
+                            lodLabel + ": header bend radius must be finite and positive");
+                    require(metricsLodA.visualPrimaryCount == preset.primaries,
+                            lodLabel + ": primary count mismatch");
+                    require(metricsLodA.visualCollectorCount == preset.collectors,
+                            lodLabel + ": collector count mismatch");
+                    require(!meshesLodA.opaque.vertices.empty(), lodLabel + ": opaque mesh is empty");
+                    require(!meshesLodA.wheel.vertices.empty(), lodLabel + ": wheel mesh is empty");
+                    require(!meshesLodA.tire.vertices.empty(), lodLabel + ": tire mesh is empty");
+                    require(!meshesLodA.caliper.vertices.empty(), lodLabel + ": caliper mesh is empty");
+                    if (lodIndex == 0) {
+                        require(metricsLodA.headerClearance == metricsLodB.headerClearance,
+                                lodLabel + ": header clearance deterministic mismatch");
+                        meshesA = meshesLodA;
+                        staticA = metricsLodA;
+                    } else {
+                        require(metricsLodA.headerClearance == staticA.headerClearance &&
+                                metricsLodA.headerBendRadius == staticA.headerBendRadius &&
+                                metricsLodA.visualPrimaryCount == staticA.visualPrimaryCount &&
+                                metricsLodA.visualCollectorCount == staticA.visualCollectorCount,
+                                lodLabel + ": header metrics changed with LOD");
+                    }
+                    staticCounts[lodIndex] = meshesLodA.opaque.vertices.size() +
+                                             meshesLodA.transparent.vertices.size();
+                    transparentCounts[lodIndex] = meshesLodA.transparent.vertices.size();
+                    wheelCounts[lodIndex] = meshesLodA.wheel.vertices.size();
+                    tireCounts[lodIndex] = meshesLodA.tire.vertices.size();
+                    caliperCounts[lodIndex] = meshesLodA.caliper.vertices.size();
+                }
+                for (int i = 0; i < 2; ++i) {
+                    require(staticCounts[static_cast<std::size_t>(i)] >=
+                            staticCounts[static_cast<std::size_t>(i + 1)],
+                            label + ": static vertex count increases at lower LOD");
+                    require(transparentCounts[static_cast<std::size_t>(i)] >=
+                            transparentCounts[static_cast<std::size_t>(i + 1)],
+                            label + ": transparent vertex count increases at lower LOD");
+                    require(wheelCounts[static_cast<std::size_t>(i)] >=
+                            wheelCounts[static_cast<std::size_t>(i + 1)],
+                            label + ": wheel vertex count increases at lower LOD");
+                    require(tireCounts[static_cast<std::size_t>(i)] >=
+                            tireCounts[static_cast<std::size_t>(i + 1)],
+                            label + ": tire vertex count increases at lower LOD");
+                    require(caliperCounts[static_cast<std::size_t>(i)] >=
+                            caliperCounts[static_cast<std::size_t>(i + 1)],
+                            label + ": caliper vertex count increases at lower LOD");
+                }
+                require(staticCounts[0] > staticCounts[1] && staticCounts[1] > staticCounts[2],
+                        label + ": static LOD vertex counts do not strictly reduce");
+                require(wheelCounts[0] > wheelCounts[1] && wheelCounts[1] > wheelCounts[2],
+                        label + ": wheel LOD vertex counts do not strictly reduce");
 
                 const VehicleVisualMetrics dynamic = checkDynamicBuild(layoutPreset.vehicle, info, label);
 
@@ -326,6 +478,8 @@ int main(int argc, char** argv) {
                           << " wheel=" << meshesA.wheel.vertices.size()
                           << " tire=" << meshesA.tire.vertices.size()
                           << " caliper=" << meshesA.caliper.vertices.size()
+                          << " lod_static=" << staticCounts[0] << "/" << staticCounts[1]
+                          << "/" << staticCounts[2]
                           << " primaries=" << staticA.visualPrimaryCount
                           << " collectors=" << staticA.visualCollectorCount
                           << std::setprecision(6) << std::fixed

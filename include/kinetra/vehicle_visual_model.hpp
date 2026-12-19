@@ -19,6 +19,9 @@
 // uploads the resulting vertex buffers unchanged.
 namespace kinetra::visual {
 
+// Defined in vehicle_visual_library.hpp (Phase 1 LOD/detail library).
+enum class VehicleVisualLod;
+
 using kinetra::Quat;
 using kinetra::Vec3;
 
@@ -550,11 +553,22 @@ struct VehicleVisualStaticMeshes {
 void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& info,
                               VehicleVisualStaticMeshes& meshes, VehicleVisualMetrics& metrics);
 
+void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& info,
+                              VehicleVisualStaticMeshes& meshes, VehicleVisualMetrics& metrics,
+                              visual::VehicleVisualLod lod);
+
 void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& vehicle,
                                const EngineState& engine, const Track::Surface& surface,
                                const VisualEngineInfo& info,
                                const std::array<double, 4>& visualWheelAngle,
                                visual::Builder& carOpaque, visual::Builder& carTransparent,
                                VehicleVisualMetrics& metrics);
+
+void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& vehicle,
+                               const EngineState& engine, const Track::Surface& surface,
+                               const VisualEngineInfo& info,
+                               const std::array<double, 4>& visualWheelAngle,
+                               visual::Builder& carOpaque, visual::Builder& carTransparent,
+                               VehicleVisualMetrics& metrics, visual::VehicleVisualLod lod);
 
 } // namespace kinetra

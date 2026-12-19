@@ -1,4 +1,5 @@
 #include "kinetra/vehicle_visual_model.hpp"
+#include "kinetra/vehicle_visual_library.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,9 +24,10 @@ float pivotY(const VehicleConfig& cfg) { return static_cast<float>(cfg.trackWidt
 } // namespace
 
 std::vector<std::string> vehicleVisualMaterialIds() {
-    return {"aluminium", "cast_aluminium", "cast_iron", "steel", "stainless_exhaust",
-             "titanium", "rubber", "carbon_fibre", "bronze", "chrome", "glass",
-             "paint_clearcoat", "ceramic_brake", "heat_wrap"};
+    std::vector<std::string> ids;
+    for (const auto& entry : visual::vehicleVisualMaterialPalette())
+        ids.emplace_back(entry.id);
+    return ids;
 }
 
 VisualEngineInfo makeVisualEngineInfo(const EngineConfig& engine, DriveLayout layout, double finalDrive) {
@@ -170,6 +172,14 @@ std::vector<VisualPartDescriptor> vehicleVisualPartDescriptors(const VehicleConf
 
 void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& info,
                               VehicleVisualStaticMeshes& meshes, VehicleVisualMetrics& metrics) {
+    buildVehicleVisualStatic(cfg, info, meshes, metrics, VehicleVisualLod::full);
+}
+
+void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& info,
+                              VehicleVisualStaticMeshes& meshes, VehicleVisualMetrics& metrics,
+                              VehicleVisualLod lodLevel) {
+    const auto& lod = vehicleVisualLodSettings(lodLevel);
+    const auto palette = [](std::string_view id) { return vehicleVisualMaterialColor(id); };
     Builder& carOpaque = meshes.opaque;
     Builder& carTransparent = meshes.transparent;
     Builder& wheel = meshes.wheel;
@@ -184,10 +194,11 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
         {
             const float f=static_cast<float>(cfg.cgToFront), r=-static_cast<float>(cfg.cgToRear);
             const float p=pivotY(cfg), sill=static_cast<float>(cfg.trackWidth)*0.39f;
-            const Color alloy=material(0.46f,0.51f,0.56f,0.34f,0.90f,1.0f,0.18f);
-            const Color cast=material(0.30f,0.33f,0.36f,0.43f,0.84f);
-            const Color floor=material(0.20f,0.23f,0.26f,0.52f,0.72f);
-            const Color bolt=material(0.16f,0.18f,0.20f,0.26f,0.94f);
+            const Color alloy=palette("aluminium");
+            const Color cast=palette("cast_aluminium");
+            const Color floor=palette("cast_iron");
+            const Color bolt=palette("steel");
+            const Color machined=palette("aluminium");
             float forwardStation=0;
             for(int i=0;i<info.count;++i) forwardStation=std::max(forwardStation,static_cast<float>(info.station[i]));
             const float firewall=std::max(r+0.93f,engineOrigin.x+forwardStation+0.37f), toe=f-0.60f;
@@ -233,6 +244,11 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                     // The damper tower is braced back to the connected sill.
                     beam(top,sillNode,0.055f,0.055f,alloy);
                     carOpaque.cylinder(top-V3{0,0,0.020f},top+V3{0,0,0.018f},0.055f,0.045f,20,cast);
+                    // Gusset plate tying the tower pickup apex to both upper
+                    // cradle arms, plus a bolted tower flange cap.
+                    addGusset(carOpaque,top+V3{0,0,-0.018f},upperIn-top,upperOut-top,0.010f,alloy);
+                    addFlange(carOpaque,top+V3{0,0,0.018f},V3{0,0,1},0.024f,0.068f,0.008f,
+                              cast,5,0.0065f,bolt,bolt,lod,20,false);
                     for(V3 pickup:{lowerIn,lowerOut,upperIn,upperOut}) {
                         // Clevis ears straddle the inboard suspension pivot.
                         for(float dx:{-0.026f,0.026f}) {
@@ -240,6 +256,13 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                             carOpaque.box(ear+V3{0,sign*0.019f,0},{0.006f,0.026f,0.028f},cast);
                         }
                         carOpaque.cylinder(pickup-V3{0.036f,0,0},pickup+V3{0.036f,0,0},0.010f,0.010f,12,bolt);
+                        addBolt(carOpaque,pickup+V3{0.036f,0,0},V3{1,0,0},0.0135f,0.010f,bolt,lod,bolt);
+                        addBolt(carOpaque,pickup-V3{0.036f,0,0},V3{-1,0,0},0.0135f,0.010f,bolt,lod,bolt);
+                    }
+                    // Small bolted flange pads at the cradle/bulkhead nodes.
+                    for(V3 node:{lowerIn,lowerOut}) {
+                        addBolt(carOpaque,node+V3{0,sign*0.032f,0},V3{0,sign,0},0.009f,0.008f,
+                                bolt,lod,bolt);
                     }
                 }
                 // Longitudinal floor members meet both cabin bulkheads.
@@ -259,11 +282,22 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                     crossbar({axle+dx,p,cradleZ},0.080f,0.080f,alloy);
                 crossbar({axle+direction*(axle==f?0.80f:0.83f),p,cradleZ},0.080f,0.080f,alloy);
             }
+            // Bolted flange pads at the cross-member/side-node junctions.
+            const std::array<V3, 9> jointNodes{{
+                {toe,sill,sillZ},{firewall,sill,sillZ},{toe-0.23f,sill,0.28f},
+                {firewall-0.04f,sill,0.34f},{(firewall+toe)*0.5f,sill,sillZ},
+                {f+0.20f,p,cradleZ},{f-0.20f,p,cradleZ},
+                {r+0.20f,p,cradleZ},{r-0.20f,p,cradleZ}}};
+            for(V3 node:jointNodes) {
+                for(float sign:{-1.f,1.f})
+                    addBolt(carOpaque,{node.x,sign*node.y,node.z},{0,sign,0},
+                            0.010f,0.009f,bolt,lod,bolt);
+            }
             // The documented three front heat exchangers fill the otherwise open crash bay.
             // Their coolant circuit is a packaging model; the engine's wall heat model is independent.
-            const Color core=material(0.10f,0.12f,0.13f,0.75f,0.48f);
-            const Color fin=material(0.28f,0.31f,0.33f,0.54f,0.68f);
-            const Color hose=material(0.025f,0.028f,0.032f,0.87f,0.0f);
+            const Color core=palette("cast_iron");
+            const Color fin=palette("cast_aluminium");
+            const Color hose=palette("rubber");
             const auto radiator=[&](float x,float y,float halfWidth,float bottom,float top) {
                 const float h=(top-bottom)*0.5f, z=(top+bottom)*0.5f;
                 carOpaque.box({x,y,z},{0.035f,halfWidth,h},core);
@@ -289,13 +323,21 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 const V3 centrePort{f+0.485f,sign*0.17f,-0.155f};
                 for(V3 port:{sidePort,centrePort})
                     carOpaque.cylinder(port,port-V3{0.035f,0,0},0.021f,0.020f,16,cast);
+                // Hose clamps collar the radiator outlets and junction manifold.
+                addPipeClamp(carOpaque,sidePort-V3{0.020f,0,0},V3{1,0,0},0.021f,0.011f,
+                             bolt,bolt,lod,true,16);
+                addPipeClamp(carOpaque,centrePort-V3{0.020f,0,0},V3{1,0,0},0.021f,0.011f,
+                             bolt,bolt,lod,true,16);
                 const V3 junction{f+0.18f,sign*0.31f,-0.18f};
-                carOpaque.smoothTube({sidePort,{f+0.28f,sign*0.30f,-0.15f},junction},0.016f,hose,16);
-                carOpaque.smoothTube({centrePort,{f+0.34f,sign*0.18f,-0.19f},junction},0.014f,hose,16);
+                const int hoseSides=lod.scaledSegments(16,8);
+                carOpaque.smoothTube({sidePort,{f+0.28f,sign*0.30f,-0.15f},junction},0.016f,hose,hoseSides);
+                carOpaque.smoothTube({centrePort,{f+0.34f,sign*0.18f,-0.19f},junction},0.014f,hose,hoseSides);
                 carOpaque.cylinder(junction+V3{0.035f,0,0},junction-V3{0.035f,0,0},0.022f,0.022f,16,cast);
+                addWeldCollar(carOpaque,junction+V3{0.018f,0,0},V3{1,0,0},0.022f,0.010f,
+                              machined,lod,16);
                 carOpaque.smoothTube({junction,{f-0.10f,sign*0.35f,-0.19f},
                     {toe,sign*0.35f,-0.20f},{firewall,sign*0.35f,-0.20f},
-                    {engineOrigin.x+forwardStation+0.12f,sign*0.16f,engineOrigin.z-0.015f}},0.018f,hose,16);
+                    {engineOrigin.x+forwardStation+0.12f,sign*0.16f,engineOrigin.z-0.015f}},0.018f,hose,hoseSides);
                 for(float x:{toe,firewall})
                     carOpaque.beam({x,sign*0.35f,-0.20f},{x,sign*0.35f,sillZ},0.025f,0.025f,0.004f,cast);
                 // Engine and gearbox mounts land on the connected rear cradle.
@@ -326,9 +368,9 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
             }
             const float inlineLength = maxStation - minStation + 0.16f;
             const float deck=static_cast<float>(info.rod+0.5*info.stroke)+0.028f;
-            const Color cast=material(0.40f,0.44f,0.48f,0.40f,0.86f);
-            const Color machined=material(0.62f,0.66f,0.70f,0.22f,0.94f,1.0f,0.22f);
-            const Color gasket=material(0.075f,0.08f,0.085f,0.64f,0.12f);
+            const Color cast=palette("cast_aluminium");
+            const Color machined=palette("aluminium");
+            const Color gasket=palette("carbon_fibre");
             const float x0=engineOrigin.x+minStation-0.045f, x1=engineOrigin.x+maxStation+0.045f;
             carOpaque.beam({x0,0,engineOrigin.z-0.073f},{x1,0,engineOrigin.z-0.073f},0.14f,0.056f,0.012f,cast);
             // Bank-specific longitudinal castings and open cylinder windows.
@@ -363,15 +405,30 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 for(float sign:{-1.f,1.f}) {
                     const V3 edge=base+side*(sign*bore*0.59f);
                     carOpaque.beam(edge+axis*0.055f,edge+axis*(deck-0.008f),0.022f,0.022f,0.005f,cast);
-                    carOpaque.cylinder(edge+axis*(deck+0.030f),edge+axis*(deck+0.044f),0.008f,0.008f,8,machined);
+                    addBolt(carOpaque,edge+axis*(deck+0.030f),axis,0.011f,0.009f,machined,lod,machined);
                 }
                 carOpaque.cylinder(base+axis*(deck-0.045f),base+axis*(deck-0.004f),bore*0.53f,bore*0.53f,28,machined,false);
             }
-            const Color intakeMetal = material(0.48f, 0.53f, 0.59f, 0.26f, 0.92f, 1.0f, 0.28f);
-            const Color exhaustMetal = material(0.50f,0.36f,0.22f,0.32f,0.90f,1.0f,0.12f);
-            const Color exhaustHeat = material(0.40f,0.35f,0.29f,0.40f,0.85f);
-            const Color chrome = material(0.78f, 0.82f, 0.86f, 0.12f, 0.98f, 1.0f, 0.35f);
-            const Color dark = material(0.050f, 0.058f, 0.072f, 0.42f, 0.58f);
+            // Fastener rows along the crankcase lower rails and cast stiffening
+            // ribs across the open lower web.
+            {
+                const float railZ=engineOrigin.z-0.073f;
+                const float railSpacing=(x1-x0)/std::max(2,info.count);
+                for(int i=0;i<info.count;++i) {
+                    const float x=x0+railSpacing*(static_cast<float>(i)+0.5f);
+                    for(float sign:{-1.f,1.f})
+                        addBolt(carOpaque,{x,sign*0.070f,railZ},V3{0,sign,0},0.0075f,0.007f,
+                                machined,lod,machined);
+                }
+                addCastRibs(carOpaque,{engineOrigin.x,0,railZ-0.028f},V3{0,0,-1},V3{1,0,0},
+                            x1-x0-0.02f,0.105f,4,0.007f,0.008f,cast,lod);
+            }
+            const Color intakeMetal = palette("aluminium");
+            const Color exhaustMetal = palette("stainless_exhaust");
+            const Color exhaustHeat = palette("heat_wrap");
+            const Color chrome = palette("chrome");
+            const Color dark = palette("carbon_fibre");
+            const Color steel = palette("steel");
             const bool opposed=std::abs(info.bankAngle)>150.0;
             const float plenumZ=engineOrigin.z+(opposed?0.23f:deck+0.12f);
             const float lengthX=std::max(0.24f,inlineLength);
@@ -380,11 +437,24 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 const float width=info.intakePlenums==1?0.18f:0.086f;
                 carOpaque.beam({engineOrigin.x-lengthX*0.5f,y,plenumZ},
                                {engineOrigin.x+lengthX*0.5f,y,plenumZ},width,0.070f,0.016f,dark);
+                addCastRibs(carOpaque,{engineOrigin.x,y,plenumZ+0.035f},V3{0,0,1},V3{1,0,0},
+                            lengthX*0.72f,width*0.55f,3,0.010f,0.006f,intakeMetal,lod);
             }
             const float intakeRadius=static_cast<float>(info.intakeDiameter*0.5+0.0015);
             const float headerRadius=static_cast<float>(info.exhaustDiameter*0.5+0.0015);
+            const int headerSides=lod.scaledSegments(24,10);
+            const int tailSides=lod.scaledSegments(24,10);
             const float throatRadius=static_cast<float>(info.throttleDiameter*0.5+0.0025);
             const float airboxRadius=static_cast<float>(info.airboxDiameter*0.5+0.0015);
+            // Front crankshaft pulley with belt grooves and a central fastener.
+            {
+                const float pulleyX=engineOrigin.x+maxStation+0.088f;
+                const float pulleyRadius=std::max(0.048f,bore*0.72f);
+                addGroovedPulley(carOpaque,{pulleyX,0,engineOrigin.z},V3{1,0,0},
+                                 pulleyRadius,0.032f,3,machined,lod,24);
+                addBolt(carOpaque,{pulleyX+0.014f,0,engineOrigin.z},V3{1,0,0},
+                        0.013f,0.010f,steel,lod,machined);
+            }
             for(int branch=0;branch<info.intakeBranches;++branch) {
                 const float sign=info.intakeBranches==1?1.f:(branch==0?-1.f:1.f);
                 const V3 throttle{engineOrigin.x+lengthX*0.5f,info.intakeBranches==1?0.f:sign*0.055f,plenumZ};
@@ -415,14 +485,20 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 const V3 intakeEnd{base.x,sign*(info.intakePlenums==1?0.065f:0.051f),plenumZ};
                 carOpaque.cylinder(intake+outward*0.006f,intake-outward*0.012f,
                                    intakeRadius+0.006f,intakeRadius+0.004f,20,intakeMetal);
-                carOpaque.smoothTube({intake,intake-outward*0.045f,intakeEnd},intakeRadius,intakeMetal,20);
+                addPipeClamp(carOpaque,intake-outward*0.003f,outward,intakeRadius+0.006f,
+                             0.010f,steel,steel,lod,true,20);
+                const int intakeSides=lod.scaledSegments(20,8);
+                carOpaque.smoothTube({intake,intake-outward*0.045f,intakeEnd},
+                                     intakeRadius,intakeMetal,intakeSides);
                 const V3 port=head+outward*(bore*0.68f);
                 carOpaque.cylinder(port-outward*0.009f,port+outward*0.012f,
                                    headerRadius+0.010f,headerRadius+0.010f,24,exhaustMetal);
                 for(float dx:{-1.f,1.f}) {
                     const V3 bolt=port+V3{dx*(headerRadius+0.014f),0,0}-outward*0.005f;
-                    carOpaque.cylinder(bolt,bolt+outward*0.018f,0.007f,0.007f,10,machined);
+                    addBolt(carOpaque,bolt,outward,0.007f,0.018f,machined,lod,machined);
                 }
+                addWeldCollar(carOpaque,port+outward*0.022f,outward,headerRadius,
+                              0.012f,exhaustMetal,lod,20);
                 exhaustPorts[bank].push_back({port,outward});
             }
             const float rear=-static_cast<float>(cfg.cgToRear);
@@ -479,7 +555,7 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                     const int straightSamples=std::max(1,static_cast<int>(std::ceil(length(finish-d)/0.003f)));
                     for(int i=1;i<=straightSamples;++i)
                         curve.push_back(d+(finish-d)*(static_cast<float>(i)/straightSamples));
-                    carOpaque.sweepTube(curve,headerRadius,exhaustMetal,24);
+                    carOpaque.sweepTube(curve,headerRadius,exhaustMetal,headerSides);
                     for(const auto& other:routes)
                         for(std::size_t k=1;k<curve.size();++k)
                             for(std::size_t m=1;m<other.size();++m)
@@ -507,7 +583,11 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 const V3 p3{start,sign*0.27f,-0.19f};
                 const V3 p1=collectorOut+V3{-0.05f,0,0};
                 const V3 p2{std::lerp(p1.x,p3.x,0.65f),sign*0.30f,-0.20f};
-                carOpaque.smoothTube({collectorOut,p1,p2,p3},tailRadius,exhaustMetal,24);
+                carOpaque.smoothTube({collectorOut,p1,p2,p3},tailRadius,exhaustMetal,tailSides);
+                addWeldCollar(carOpaque,collectorOut-V3{0.010f,0,0},V3{1,0,0},tailRadius,
+                              0.014f,exhaustMetal,lod,20);
+                addPipeClamp(carOpaque,p2,unit(p3-p1),tailRadius,0.014f,steel,steel,
+                             lod,true,20);
                 rearTail[bank]=p2;
                 const V3 resonatorEnd=p2+unit(V3{-0.70f,-sign*0.55f,0.45f})*static_cast<float>(info.resonatorLength);
                 const float branchRadius=static_cast<float>(info.resonatorDiameter*0.5+0.0015);
@@ -527,6 +607,8 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                                            mufflerRadius+0.002f,mufflerRadius+0.002f,28,intakeMetal,false);
                         carOpaque.beam({x,sign*(0.27f+mufflerRadius),-0.19f},{x,sign*0.45f,-0.23f},
                                        0.023f,0.022f,0.004f,intakeMetal);
+                        addBolt(carOpaque,{x,sign*(0.27f+mufflerRadius+0.004f),-0.19f},
+                                {0,sign,0},0.008f,0.007f,steel,lod,steel);
                     }
                 }
                 // Two visual outlets per collector preserve the combined tail flow area.
@@ -555,8 +637,10 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
         }
         // Rear transaxle, front final drive and forward shaft, with cast ribs and flange joints.
         {
-            const Color cast=material(0.35f,0.39f,0.43f,0.40f,0.84f);
-            const Color steel=material(0.25f,0.28f,0.32f,0.24f,0.94f);
+            const Color cast=palette("cast_aluminium");
+            const Color steel=palette("steel");
+            const Color machined=palette("aluminium");
+            const Color iron=palette("cast_iron");
             const V3 rear=axleDifferential(1, cfg), front=axleDifferential(0, cfg);
             const V3 bell=rear+V3{0.20f,0,0.04f};
             carOpaque.cylinder(bell+V3{0.060f,0,0},bell-V3{0.09f,0,0},0.142f,0.105f,36,cast,false);
@@ -564,19 +648,22 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
             carOpaque.beam(rear+V3{-0.25f,0,0.035f},rear+V3{0.12f,0,0.035f},0.25f,0.23f,0.035f,cast);
             carOpaque.beam(rear+V3{-0.37f,0,0.035f},rear+V3{-0.25f,0,0.035f},0.20f,0.18f,0.033f,cast);
             carOpaque.beam(rear+V3{-0.257f,0,0.035f},rear+V3{-0.243f,0,0.035f},0.257f,0.237f,0.035f,steel);
-            for(int k=0;k<5;++k) {
-                const float x=rear.x-0.22f+0.071f*k;
-                carOpaque.beam({x,-0.097f,rear.z+0.147f},{x,0.097f,rear.z+0.147f},
-                               0.013f,0.016f,0.003f,cast);
+            addCastRibs(carOpaque,{rear.x-0.078f,0,rear.z+0.147f},V3{0,0,1},V3{0,1,0},
+                        0.194f,0.284f,5,0.013f,0.016f,cast,lod);
+            const int sideRibCount=lod.scaledCount(5,2);
+            for(int k=0;k<sideRibCount;++k) {
+                const float x=rear.x-0.22f+0.071f*static_cast<float>(k);
                 for(float sign:{-1.f,1.f})
                     carOpaque.beam({x,sign*0.103f,rear.z+0.147f},{x,sign*0.130f,rear.z+0.043f},
                                    0.012f,0.015f,0.003f,cast);
             }
-            for(int k=0;k<8;++k) {
-                const float theta=static_cast<float>(2*pi*k/8);
-                const V3 bolt=bell+V3{0.062f,0.133f*std::cos(theta),0.133f*std::sin(theta)};
-                carOpaque.cylinder(bolt,bolt+V3{0.009f,0,0},0.008f,0.008f,6,steel);
-            }
+            addBoltCircle(carOpaque,bell+V3{0.062f,0,0},V3{1,0,0},0.133f,8,0.008f,0.009f,
+                          steel,machined,lod);
+            // Axial cooling ribs on the differential/transaxle casings.
+            addCastRibs(carOpaque,{rear.x-0.31f,0,rear.z+0.126f},V3{0,0,1},V3{1,0,0},
+                        0.11f,0.16f,3,0.010f,0.012f,cast,lod);
+            addCastRibs(carOpaque,{rear.x-0.31f,0,rear.z},V3{0,-1,0},V3{1,0,0},
+                        0.11f,0.14f,3,0.010f,0.011f,cast,lod);
             for(int axle=0;axle<2;++axle) {
                 if((axle==0&&info.layout==DriveLayout::rearWheelDrive)||
                    (axle==1&&info.layout==DriveLayout::frontWheelDrive)) continue;
@@ -584,9 +671,13 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 carOpaque.cylinder(diff-V3{0,0.12f,0},diff+V3{0,0.12f,0},0.092f,0.092f,20,cast);
                 for(float sign:{-1.f,1.f}) {
                     carOpaque.cylinder(diff+V3{0,sign*0.10f,0},diff+V3{0,sign*0.16f,0},0.055f,0.040f,16,steel);
+                    addFlange(carOpaque,diff+V3{0,sign*0.105f,0},{0,sign,0},0.020f,0.060f,
+                              0.012f,cast,4,0.006f,steel,machined,lod,16,true);
                 }
             }
             carOpaque.beam(front-V3{0.15f,0,0},front+V3{0.11f,0,0},0.13f,0.15f,0.025f,cast);
+            addCastRibs(carOpaque,{front.x-0.02f,0,front.z+0.095f},V3{0,0,1},V3{1,0,0},
+                        0.21f,0.085f,3,0.010f,0.011f,cast,lod);
             carOpaque.cylinder(front+V3{0.12f,-0.34f,-0.04f},front+V3{0.12f,0.34f,-0.04f},0.026f,0.026f,16,steel);
             carOpaque.cylinder(rear+V3{-0.11f,-0.34f,-0.04f},rear+V3{-0.11f,0.34f,-0.04f},0.018f,0.018f,14,cast);
             const V3 a=rear+V3{0.08f,0.16f,-0.08f}, b{rear.x+0.88f,0.16f,-0.20f},
@@ -595,16 +686,20 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                 for(auto pair:{std::pair{a,b},std::pair{b,c},std::pair{c,d}})
                     carOpaque.cylinder(pair.first,pair.second,0.025f,0.025f,16,steel);
                 for(V3 joint:{a,b,c,d}) carOpaque.sphere(joint,0.036f,cast,12,7);
+                // Bolted propshaft flange joints at the gearbox and front final drive.
+                addFlange(carOpaque,a,unit(b-a),0.022f,0.052f,0.012f,iron,4,0.007f,steel,machined,lod,16,true);
+                addFlange(carOpaque,d,unit(d-c),0.020f,0.050f,0.012f,iron,4,0.007f,steel,machined,lod,16,true);
             }
         }
         // --- Cached wheel and brake-caliper local meshes (axis = local Y) ---
         {
-            const Color tire = material(0.018f, 0.020f, 0.023f, 0.94f, 0.0f);
-            const Color rim = material(0.66f, 0.70f, 0.76f, 0.18f, 0.96f, 1.0f, 0.25f);
-            const Color rimDark = material(0.080f, 0.095f, 0.115f, 0.36f, 0.78f);
-            const Color disc = material(0.52f, 0.56f, 0.61f, 0.24f, 0.96f, 1.0f, 0.10f);
-            const Color caliperColor = material(0.78f, 0.035f, 0.025f, 0.24f, 0.35f, 1.0f, 0.85f);
-            const Color hubNut = material(0.74f, 0.76f, 0.80f, 0.18f, 0.96f, 1.0f, 0.20f);
+            const Color tire = palette("rubber");
+            const Color rim = palette("aluminium");
+            const Color rimDark = palette("cast_iron");
+            const Color disc = palette("steel");
+            const Color caliperColor = palette("ceramic_brake");
+            const Color hubNut = palette("chrome");
+            const Color boltColor = palette("steel");
             const std::vector<std::pair<float,float>> tireProfile={
                 {radius*0.70f,-width*0.43f},{radius*0.82f,-width*0.48f},{radius*0.91f,-width*0.50f},
                 {radius*0.965f,-width*0.46f},{radius*0.99f,-width*0.37f},{radius,-width*0.29f},
@@ -669,25 +764,33 @@ void buildVehicleVisualStatic(const VehicleConfig& cfg, const VisualEngineInfo& 
                     const float a = 6.2831853f * lug / 5.0f;
                     const V3 lugCenter{std::sin(a) * radius * 0.135f, faceSign * width * 0.475f,
                                        std::cos(a) * radius * 0.135f};
-                    wheel.sphere(lugCenter, 0.011f, hubNut, 8, 5);
+                    addBolt(wheel, lugCenter, V3{0, faceSign, 0}, 0.0105f, 0.012f,
+                            hubNut, lod, boltColor);
+                }
+                addBolt(wheel, {0, faceSign * width * 0.50f, 0}, V3{0, faceSign, 0},
+                        0.030f, 0.014f, hubNut, lod, boltColor);
+                // Rotor retaining screws on the outer disc face.
+                const int rotorBolts = lod.smallFasteners ? lod.scaledCount(5, 3) : 0;
+                for (int s = 0; s < rotorBolts; ++s) {
+                    const float a = 6.2831853f * static_cast<float>(s) / static_cast<float>(rotorBolts);
+                    const V3 radial{std::cos(a) * radius * 0.34f, 0, std::sin(a) * radius * 0.34f};
+                    addBolt(wheel, radial + V3{0, faceSign * 0.016f, 0}, V3{0, faceSign, 0},
+                            0.0045f, 0.004f, boltColor, lod, {}, false);
                 }
             }
-            for(float center:{-0.012f,0.012f}) {
-                wheel.revolveY({{radius*0.22f,center-0.004f},{radius*0.55f,center-0.004f},
-                    {radius*0.55f,center+0.004f},{radius*0.22f,center+0.004f}},64,disc);
-            }
-            wheel.cylinder({0,-0.024f,0},{0,0.024f,0},radius*0.24f,radius*0.24f,32,rimDark);
-            for(int j=0;j<20;++j) {
-                const float a=6.283185307f*j/20;
-                const V3 d{std::cos(a),0,std::sin(a)};
-                wheel.beam(d*radius*0.39f,d*radius*0.54f,0.010f,0.016f,0.002f,disc);
-            }
+            addVentedRotor(wheel,{0,0,0},V3{0,1,0},radius*0.22f,radius*0.55f,
+                           0.016f,0.008f,20,disc,lod,64);
+            wheel.cylinder({0,-0.024f,0},{0,0.024f,0},radius*0.24f,radius*0.24f,
+                           lod.scaledSegments(32,16),rimDark);
             caliper.beam({-radius*0.29f,0,radius*0.45f},{radius*0.08f,0,radius*0.45f},0.088f,0.062f,0.012f,caliperColor);
             for(float sign:{-1.f,1.f}) {
                 caliper.beam({-radius*0.29f,sign*0.045f,radius*0.40f},{radius*0.08f,sign*0.045f,radius*0.40f},
                              0.030f,0.078f,0.008f,caliperColor);
                 for(float x:{-radius*0.22f,-radius*0.04f})
                     caliper.cylinder({x,sign*0.045f,radius*0.40f},{x,sign*0.064f,radius*0.40f},0.025f,0.022f,12,caliperColor);
+                for(float x:{-radius*0.26f,radius*0.055f})
+                    addBolt(caliper,{x,sign*0.060f,radius*0.40f},{0,sign,0},0.0085f,0.008f,
+                            boltColor,lod,boltColor);
             }
         }
 }
@@ -698,6 +801,19 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
                                const std::array<double, 4>& visualWheelAngle,
                                Builder& carOpaque, Builder& carTransparent,
                                VehicleVisualMetrics& metrics) {
+    buildVehicleVisualDynamic(cfg, vehicle, engine, surface, info, visualWheelAngle,
+                              carOpaque, carTransparent, metrics, VehicleVisualLod::full);
+}
+
+void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& vehicle,
+                               const EngineState& engine, const Track::Surface& surface,
+                               const VisualEngineInfo& info,
+                               const std::array<double, 4>& visualWheelAngle,
+                               Builder& carOpaque, Builder& carTransparent,
+                               VehicleVisualMetrics& metrics,
+                               VehicleVisualLod lodLevel) {
+    const auto& lod = vehicleVisualLodSettings(lodLevel);
+    const auto palette = [](std::string_view id) { return vehicleVisualMaterialColor(id); };
     const double engineAngle = engine.angle;
     const double camIntake = engine.intakeCamOffset;
     const double camExhaust = engine.exhaustCamOffset;
@@ -759,14 +875,13 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
             }
             const float rodF = static_cast<float>(info.rod);
             const float deck=rodF+crankRadius+0.028f;
-            const Color alloy = material(0.56f, 0.61f, 0.68f, 0.22f, 0.94f, 1.0f, 0.22f);
-            const Color steel = material(0.35f, 0.39f, 0.44f, 0.30f, 0.90f);
-            const Color dark = material(0.050f, 0.058f, 0.072f, 0.42f, 0.58f);
-            const Color bronze = material(0.58f, 0.32f, 0.12f, 0.28f, 0.90f, 1.0f, 0.15f);
-            const Color pistonColor = material(0.76f, 0.80f, 0.86f, 0.16f, 0.96f, 1.0f, 0.25f);
-            const Color red = material(0.72f, 0.035f, 0.025f, 0.26f, 0.32f, 1.0f, 0.75f);
-            const Color shaftMetal = material(0.38f, 0.42f, 0.48f, 0.26f, 0.92f);
-            const Color cvBoot = material(0.040f, 0.044f, 0.052f, 0.78f, 0.0f);
+            const Color alloy = palette("aluminium");
+            const Color steel = palette("steel");
+            const Color dark = palette("carbon_fibre");
+            const Color bronze = palette("bronze");
+            const Color pistonColor = palette("aluminium");
+            const Color shaftMetal = palette("steel");
+            const Color cvBoot = palette("rubber");
             const float crankX0 = engineOrigin.x + minStation - 0.063f;
             const float crankX1 = engineOrigin.x + maxStation + 0.063f;
             carOpaque.cylinder({crankX0, engineOrigin.y, engineOrigin.z}, {crankX1, engineOrigin.y, engineOrigin.z},
@@ -822,6 +937,10 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
             const V3 fly{crankX0-0.02f,0,engineOrigin.z};
             carOpaque.cylinder(fly-V3{0.022f,0,0},fly+V3{0.018f,0,0},0.108f,0.108f,24,steel);
             carOpaque.cylinder(fly-V3{0.026f,0,0},fly-V3{0.021f,0,0},0.078f,0.078f,20,bronze);
+            addBoltCircle(carOpaque,fly+V3{0.018f,0,0},V3{1,0,0},0.086f,8,0.006f,0.007f,
+                          steel,alloy,lod);
+            addRing(carOpaque,fly+V3{0.020f,0,0},V3{1,0,0},0.094f,0.111f,0.008f,
+                    lod.scaledSegments(24,12),steel);
             carOpaque.box(fly,{0.030f,0.082f,0.008f},dark,crankRot);
             const float angle=static_cast<float>((visualWheelAngle[0]+visualWheelAngle[1])*0.5*info.finalDrive);
             const V3 mark{0,0.0255f*std::cos(angle),0.0255f*std::sin(angle)};
@@ -858,10 +977,11 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
         }
         // --- Moving suspension arms, springs, dampers and steering links ---
         {
-            const Color armColor = material(0.13f, 0.16f, 0.20f, 0.32f, 0.78f);
+            const Color armColor = palette("steel");
             const Color springColor = material(0.92f, 0.52f, 0.03f, 0.24f, 0.35f, 1.0f, 0.75f);
-            const Color damperColor = material(0.42f, 0.46f, 0.52f, 0.20f, 0.94f, 1.0f, 0.25f);
-            const Color jointColor = material(0.56f, 0.38f, 0.12f, 0.28f, 0.90f);
+            const Color damperColor = palette("aluminium");
+            const Color jointColor = palette("bronze");
+            const Color boltColor = palette("steel");
             for (int i = 0; i < 4; ++i) {
                 const auto index = static_cast<std::size_t>(i);
                 const double side = (i == frontLeft || i == rearLeft) ? 1.0 : -1.0;
@@ -881,8 +1001,13 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
                 carOpaque.beam(lowerRear,lowerOuter,0.045f,0.027f,0.007f,armColor);
                 carOpaque.beam(upperFront,upperOuter,0.034f,0.024f,0.006f,armColor);
                 carOpaque.beam(upperRear,upperOuter,0.034f,0.024f,0.006f,armColor);
-                for(V3 joint:{lowerFront,lowerRear,upperFront,upperRear})
+                for(V3 joint:{lowerFront,lowerRear,upperFront,upperRear}) {
                     carOpaque.cylinder(joint-V3{0.025f,0,0},joint+V3{0.025f,0,0},0.022f,0.022f,10,jointColor);
+                    addBolt(carOpaque,joint+V3{0.025f,0,0},V3{1,0,0},0.013f,0.009f,
+                            boltColor,lod,jointColor);
+                    addBolt(carOpaque,joint-V3{0.025f,0,0},V3{-1,0,0},0.013f,0.009f,
+                            boltColor,lod,jointColor);
+                }
                 carOpaque.beam(lowerOuter,upperOuter,0.044f,0.046f,0.010f,damperColor);
                 carOpaque.sphere(lowerOuter,0.026f,jointColor,10,5);
                 carOpaque.sphere(upperOuter,0.026f,jointColor,10,5);
@@ -890,11 +1015,19 @@ void buildVehicleVisualDynamic(const VehicleConfig& cfg, const VehicleState& veh
                 const V3 topMount{axle,innerY,0.115f};
                 const V3 damper=topMount-lowerMount;
                 const V3 bottomSeat=lowerMount+damper*0.14f, topSeat=topMount-damper*0.10f;
+                const V3 damperDir=unit(damper);
                 carOpaque.cylinder(lowerMount,lowerMount+damper*0.58f,0.027f,0.027f,12,damperColor);
                 carOpaque.cylinder(lowerMount+damper*0.50f,topMount,0.012f,0.012f,10,jointColor);
                 carOpaque.cylinder(bottomSeat,bottomSeat+damper*0.035f,0.052f,0.052f,16,damperColor);
                 carOpaque.cylinder(topSeat-damper*0.035f,topSeat,0.052f,0.052f,16,damperColor);
-                carOpaque.helix(bottomSeat,topSeat,0.044f,6.0f,springColor,0.0075f,40);
+                addRing(carOpaque,bottomSeat+damper*0.040f,damperDir,0.016f,0.058f,0.007f,
+                        lod.scaledSegments(18,10),damperColor);
+                addRing(carOpaque,topSeat-damper*0.040f,damperDir,0.010f,0.058f,0.007f,
+                        lod.scaledSegments(18,10),damperColor);
+                addWeldCollar(carOpaque,lowerMount+damper*0.30f,damperDir,0.027f,0.016f,
+                              boltColor,lod,16);
+                carOpaque.helix(bottomSeat,topSeat,0.044f,6.0f,springColor,0.0075f,
+                                lod.scaledSegments(40,18));
                 const V3 rack{axle+(i<2?0.12f:-0.11f),sign*0.34f,-0.16f};
                 const V3 tie=uprightPoint({i<2?0.075f:-0.075f,-sign*inboard,-0.025f});
                 carOpaque.cylinder(rack,tie,0.012f,0.012f,10,armColor);

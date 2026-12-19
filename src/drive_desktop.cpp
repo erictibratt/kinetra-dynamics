@@ -8,6 +8,7 @@
 #include "kinetra/replay.hpp"
 #include "kinetra/track_presets.hpp"
 #include "kinetra/vehicle_visual_model.hpp"
+#include "kinetra/vehicle_visual_library.hpp"
 #include "win_audio.hpp"
 
 #ifndef NOMINMAX
@@ -229,6 +230,18 @@ struct GL3 {
 #undef KIN_GL
 
 #include "drive_graphics_post.hpp"
+
+namespace {
+visual::VehicleVisualLod vehicleVisualLodForQuality(GraphicsQuality quality) {
+    switch (quality) {
+        case GraphicsQuality::low: return visual::VehicleVisualLod::minimal;
+        case GraphicsQuality::medium: return visual::VehicleVisualLod::reduced;
+        case GraphicsQuality::high:
+        case GraphicsQuality::ultra:
+        default: return visual::VehicleVisualLod::full;
+    }
+}
+} // namespace
 
 const char* sceneVertexShader = R"GLSL(#version 330 core
 layout(location=0) in vec3 aPos;
@@ -1528,7 +1541,8 @@ public:
         hud.textVertices.reserve(24576);
         const auto buildStart = Clock::now();
         buildVehicleVisualDynamic(config_, frame.vehicle, frame.engine, frame.surface, frame.visual,
-                                  visualWheelAngle_, carOpaque, carTransparent, visualMetrics_);
+                                  visualWheelAngle_, carOpaque, carTransparent, visualMetrics_,
+                                  vehicleVisualLodForQuality(quality_));
         frameUprightTransforms_ = visualMetrics_.uprightTransforms;
         frameWheelTransforms_ = visualMetrics_.wheelTransforms;
         contactNormal_ = visualMetrics_.contactNormal;
@@ -2186,7 +2200,8 @@ private:
     void ensureCarStaticMeshes(const VisualEngineInfo& info) {
         if (carStaticBuilt_ || !info.valid || info.count <= 0) return;
         VehicleVisualStaticMeshes meshes;
-        buildVehicleVisualStatic(config_, info, meshes, visualMetrics_);
+        buildVehicleVisualStatic(config_, info, meshes, visualMetrics_,
+                                 vehicleVisualLodForQuality(quality_));
         headerClearance = visualMetrics_.headerClearance;
         headerBendRadius = visualMetrics_.headerBendRadius;
         visualCollectorCount = visualMetrics_.visualCollectorCount;
@@ -4322,6 +4337,7 @@ private:
             << "\nvisual_wheel_vertices=" << (renderer_ ? renderer_->visualWheelVertices_ : 0)
             << "\nvisual_tire_vertices=" << (renderer_ ? renderer_->visualTireVertices_ : 0)
             << "\nvisual_caliper_vertices=" << (renderer_ ? renderer_->visualCaliperVertices_ : 0)
+            << "\nvisual_lod=" << visual::vehicleVisualLodName(vehicleVisualLodForQuality(options_.quality))
             << "\nprofile_build_ms=" << (renderer_ ? renderer_->profileBuildMs : 0.0)
             << "\nprofile_shadow_ms=" << (renderer_ ? renderer_->profileShadowMs : 0.0)
             << "\nprofile_scene_ms=" << (renderer_ ? renderer_->profileSceneMs : 0.0)

@@ -279,3 +279,121 @@ only uploads the resulting vertex buffers and logs the new metrics.
   boxer6/inline6; `>= 80` and `> 140000` for inline4), while material/wheel/
   tire/caliper bounds remain uniform. Logs without the new fields remain
   accepted for backward compatibility.
+
+## Shared detail/material library and LOD framework (Phase 1, 2026-12-19)
+
+This Phase 1 adds a renderer-independent shared library on top of the Phase 0
+extraction. The new module is `include/kinetra/vehicle_visual_library.hpp` /
+`src/vehicle_visual_library.cpp` (compiled into `kinetra_core`, no OpenGL or
+Windows dependency). The vehicle geometry remains deterministic, code-generated
+and SI/chassis-local; no external assets or textures were added and no
+physics, tire, track, engine/ECU or audio code changed.
+
+### Library, palette and LOD
+
+- **Material palette:** `vehicleVisualMaterialPalette()` is the single source
+  for the 14 named material IDs in the same order as
+  `vehicleVisualMaterialIds()`: `aluminium`, `cast_aluminium`, `cast_iron`,
+  `steel`, `stainless_exhaust`, `titanium`, `rubber`, `carbon_fibre`, `bronze`,
+  `chrome`, `glass`, `paint_clearcoat`, `ceramic_brake`, `heat_wrap`.
+  `vehicleVisualMaterialColor(id)` performs the central PBR lookup and returns
+  a finite neutral fallback for unknown IDs; `isVehicleVisualMaterial(id)` and
+  `vehicleVisualMaterialColorOr(id, fallback)` expose validation and explicit
+  fallback. The main geometry blocks in `vehicle_visual_model.cpp` now obtain
+  frame alloy/cast nodes, engine/transmission castings, steel shafts/fasteners,
+  stainless exhaust, heat wrap, rubber tires/hoses/boots, bronze bushings and
+  valves, chrome tips/hub hardware, carbon-fibre dark trim, ceramic-red
+  calipers and aluminium machined/piston surfaces from this palette.
+- **Detail helpers:** generic deterministic `visual::Builder` helpers provide
+  hex/rounded bolts with optional washers, bolt circles, annular rings, lathed
+  profiles, bolted flanges (one/both faces), pipe clamps with tabs, weld
+  collars, grooved pulleys, vented brake rotors, triangular gussets, oriented
+  cast rib sets and basis matrices. All operate in builder-local coordinates,
+  respect `Builder::model`, use bounded segment counts and add no external data.
+- **LOD:** `VehicleVisualLod { full, reduced, minimal }` and
+  `vehicleVisualLodSettings()` control detail density (`1.0 / 0.6 / 0.3`),
+  bolt sides, washers, small fasteners/clamps, segments, rib counts and rotor
+  vanes. `src/drive_desktop.cpp` maps `GraphicsQuality`: `low -> minimal`,
+  `medium -> reduced`, `high/ultra -> full`; the selected LOD is passed to both
+  the static and dynamic vehicle builders (the existing 4-/9-argument APIs
+  remain backward-compatible full-LOD overloads) and logged as `visual_lod=`.
+- **Applied detail:** frame gusset/flange plates and tower/damper bolts, clevis
+  and wishbone pivot bolt heads, cross-member node bolts, radiator hose clamps
+  and weld collars; engine crankcase rail bolts, cast ribs, intake port clamps,
+  exhaust port flange bolts/weld collars, intake plenum ribs and a grooved front
+  crank pulley with centre bolt; transaxle/differential cast ribs and bolted
+  output/propshaft flanges with the bellhousing bolt circle; vented rotor
+  plates/vanes, hub/lug/rotor fasteners and caliper mounting bolts in the shared
+  wheel/caliper meshes; dynamic flywheel bolt/groove rings, spring retainers,
+  damper weld collars, wishbone pivot bolts and LOD-scaled spring helix detail;
+  exhaust collector/tail weld collars, tail clamps and muffler hanger bolts.
+  Primary header centrelines, collector dimensions and header metric
+  calculations were not changed.
+
+### Validation and measurements
+
+- **CTest `visual_model`** (`tests/visual_model.cpp`): added palette
+  order/lookup/fallback validation, LOD monotonic helpers, direct helper-mesh
+  finite/deterministic/non-increasing checks, and full/reduced/minimal static
+  builds for all 5 engine presets x 3 drive layouts (15 combinations):
+  deterministic byte-identical builds at each LOD, finite non-empty builders,
+  unchanged header clearance/bend/primary/collector metrics across LOD, and
+  non-increasing static/wheel/tire/caliper vertex counts (static and wheel
+  strictly decreasing). Passed in **3.64 s**.
+- **CPU build/tests:**
+  `./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release`
+  passed **4/4** (`validation` 200.62 s, `vehicle_physics` 1.42 s,
+  `visual_model` 3.64 s, `engine_operations` 6.98 s; total 212.67 s).
+- **Zero-load parity:** `build/release/kinetra_cli.exe --config configs/v8.json
+  --scenario start --seconds 2.4 --threads 4 --trace captures/phase1-zero-load.csv`
+  produced `3,963,205` bytes, SHA-256
+  `782E729B5CC80B64471954735E472AAF2794317605AA9F480856790A940D372F`
+  (unchanged).
+- **Geometry captures:** three-second, ten-thread engine-camera autopilot
+  captures (`--autopilot --hide-dyno --hide-gauges`) in ignored
+  `captures/phase1-library/` all pass
+  `python scripts/validate_vehicle_geometry.py captures/phase1-library` at
+  **60.28-60.35 FPS**, physics `0.9998-1.000x`, zero audio starvation, empty
+  errors. Header metrics are unchanged: V8 `8/2` gap `9.00 mm` bend
+  `53.35 mm`; V8 single-intake `8/2` `9.00`/`53.35`; boxer6 `6/2`
+  `4.35`/`55.21`; inline4 `4/1` `11.53`/`46.34`; inline6 `6/2`
+  `11.43`/`46.08`. Full-LOD static/wheel/tire/caliper vertex counts:
+  V8 AWD `314556/14676/23184/1920`; V8 single-intake `312876/14676/23184/1920`;
+  boxer6 `259116/14676/23184/1920`; inline4 `197988/14676/23184/1920`;
+  inline6 `251532/14676/23184/1920`; part counts remain
+  `123/123/107/88/107` and materials `14`.
+- **LOD vertex budgets (V8 AWD):** static opaque+transparent
+  `314556 (full) / 189516 (reduced) / 138612 (minimal)`; wheel
+  `14676 / 10392 / 7632`; caliper `1920 / 1152 / 768`; tire unchanged
+  `23184`. A medium-quality V8 orbit capture logged `visual_lod=reduced`,
+  `visual_static_vertices=189516`, `61.41 FPS`, empty error.
+- **Non-engine view:** four-second V8 orbit and chase captures in ignored
+  `captures/phase1-library-views/` passed inspection/log checks:
+  `60.25 / 60.25 FPS`, physics `0.99982 / 0.99845x`, zero audio starvation,
+  empty error, `visual_lod=full`, wheel-centre error `1.4e-6 m`.
+
+### Reproduce
+
+    ./scripts/build.ps1 -Test -ToolchainRoot '../Fluid Sim 3D/.tools' -BuildDirectory build/release
+    build/release/kinetra_cli.exe --config configs/v8.json --scenario start --seconds 2.4 --threads 4 --trace captures/phase1-zero-load.csv
+    Get-FileHash captures/phase1-zero-load.csv -Algorithm SHA256
+    $dir = (New-Item -ItemType Directory -Force captures/phase1-library).FullName
+    $exe = (Resolve-Path 'build/release/kinetra_drive.exe').Path
+    foreach ($preset in @('v8','v8-single-intake','boxer6','inline4','inline6')) {
+        $cfg = (Resolve-Path "configs/$preset.json").Path
+        $argLine = '--config "{0}" --autopilot --seconds 3 --threads 10 --camera engine --hide-dyno --hide-gauges --capture "{1}" --log "{2}"' -f $cfg,(Join-Path $dir "$preset.bmp"),(Join-Path $dir "$preset.txt")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode) { throw "Capture failed: $preset" }
+    }
+    python scripts/validate_vehicle_geometry.py captures/phase1-library
+
+### Caveats
+
+The detail library is a visual approximation: it has no global
+solid-intersection check, and added collars/bolts are placed on existing
+casing, tube and bracket surfaces using the existing schematic packaging
+dimensions. The reduced/minimal LODs deliberately omit small fasteners,
+washers and hose clamps and lower tube/rib/rotor segment counts; full quality
+(high/ultra) keeps all detail. Header clearance/bend/primary/collector checks
+remain per-engine-group visual regressions, not OEM manufacturing or full
+vehicle collision certificates.
