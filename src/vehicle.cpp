@@ -53,6 +53,11 @@ void VehicleConfig::validate() const {
     requireFinite(suspensionStiffnessRear, "rear suspension stiffness");
     requireFinite(suspensionDampingFront, "front suspension damping");
     requireFinite(suspensionDampingRear, "rear suspension damping");
+    requireFinite(damperCompressionFraction, "damper compression fraction");
+    requireFinite(damperBlowoffVelocity, "damper blow-off velocity");
+    requireFinite(damperBlowoffFactor, "damper blow-off factor");
+    requireFinite(bumpStopDamping, "bump stop damping");
+    requireFinite(reboundStopDamping, "rebound stop damping");
     requireFinite(antiRollStiffnessFront, "front anti-roll stiffness");
     requireFinite(antiRollStiffnessRear, "rear anti-roll stiffness");
     requireFinite(tireVerticalStiffness, "tire vertical stiffness");
@@ -81,6 +86,12 @@ void VehicleConfig::validate() const {
     if (!(suspensionStiffnessFront > 0 && suspensionStiffnessRear > 0
           && suspensionDampingFront > 0 && suspensionDampingRear > 0))
         throw std::invalid_argument("suspension stiffness and damping must be positive");
+    if (!(damperCompressionFraction >= 0.0 && damperCompressionFraction <= 1.0))
+        throw std::invalid_argument("damper compression fraction must be in [0, 1]");
+    if (!(damperBlowoffVelocity >= 0.0 && damperBlowoffFactor > 0.0 && damperBlowoffFactor <= 1.0))
+        throw std::invalid_argument("damper blow-off parameters out of range");
+    if (!(bumpStopDamping >= 0.0 && reboundStopDamping >= 0.0))
+        throw std::invalid_argument("stop damping must be nonnegative");
     if (!(antiRollStiffnessFront >= 0 && antiRollStiffnessRear >= 0))
         throw std::invalid_argument("anti-roll stiffness must be nonnegative");
     if (!(tireVerticalStiffness > 0 && tireVerticalDamping >= 0))
@@ -288,6 +299,7 @@ void Vehicle::step(double dt, const VehicleInput& input,
     std::array<double, 4> groundHeight{};
     std::array<double, 4> rawCompression{};
     std::array<double, 4> compressionRate{};
+    std::array<double, 4> suspensionTravel{};
     std::array<double, 4> suspensionForce{};
     std::array<double, 4> wheelAccelZ{};
     std::array<Vec3, 4> contactPoint{};
@@ -319,18 +331,49 @@ void Vehicle::step(double dt, const VehicleInput& input,
 
         const double travel = std::clamp(rawCompression[index],
             -config_.maxSuspensionRebound, config_.maxSuspensionCompression);
+        suspensionTravel[index] = travel;
         const double stiffness = i < 2 ? frontStiffness : rearStiffness;
         const double damping = i < 2 ? frontDamping : rearDamping;
-        double force = staticCornerSuspensionForce_[index]
-            + stiffness * travel + damping * compressionRate[index];
-        if (rawCompression[index] > config_.maxSuspensionCompression)
-            force += config_.bumpStopStiffness * (rawCompression[index] - config_.maxSuspensionCompression);
-        if (rawCompression[index] < -config_.maxSuspensionRebound)
-            force -= config_.reboundStopStiffness * (-config_.maxSuspensionRebound - rawCompression[index]);
+        double damperForce = damping * compressionRate[index];
+        if (config_.damperCompressionFraction != 0.5 || config_.damperBlowoffVelocity > 0.0) {
+            const double gain = compressionRate[index] >= 0.0
+                ? 2.0 * config_.damperCompressionFraction
+                : 2.0 * (1.0 - config_.damperCompressionFraction);
+            double damperRate = compressionRate[index];
+            if (config_.damperBlowoffVelocity > 0.0) {
+                const double speed = std::abs(damperRate);
+                if (speed > config_.damperBlowoffVelocity) {
+                    damperRate = std::copysign(
+                        config_.damperBlowoffVelocity
+                            + (speed - config_.damperBlowoffVelocity) * config_.damperBlowoffFactor,
+                        damperRate);
+                }
+            }
+            damperForce = damping * gain * damperRate;
+        }
+        double force = staticCornerSuspensionForce_[index] + stiffness * travel + damperForce;
+        if (rawCompression[index] > config_.maxSuspensionCompression) {
+            const double penetration = rawCompression[index] - config_.maxSuspensionCompression;
+            const double stopForce = std::max(0.0,
+                config_.bumpStopStiffness * penetration
+                + config_.bumpStopDamping * compressionRate[index]);
+            force += stopForce;
+        }
+        if (rawCompression[index] < -config_.maxSuspensionRebound) {
+            const double penetration = -config_.maxSuspensionRebound - rawCompression[index];
+            const double stopForce = std::max(0.0,
+                config_.reboundStopStiffness * penetration
+                - config_.reboundStopDamping * compressionRate[index]);
+            force -= stopForce;
+        }
         suspensionForce[index] = force;
     }
-    const double frontArb = config_.antiRollStiffnessFront * (rawCompression[frontLeft] - rawCompression[frontRight]);
-    const double rearArb = config_.antiRollStiffnessRear * (rawCompression[rearLeft] - rawCompression[rearRight]);
+    // Anti-roll bars act on the clamped suspension travel so the ARB cannot
+    // build unbounded force once a corner is resting on its bump/rebound stop.
+    const double frontArb = config_.antiRollStiffnessFront
+        * (suspensionTravel[frontLeft] - suspensionTravel[frontRight]);
+    const double rearArb = config_.antiRollStiffnessRear
+        * (suspensionTravel[rearLeft] - suspensionTravel[rearRight]);
     suspensionForce[frontLeft] += frontArb;
     suspensionForce[frontRight] -= frontArb;
     suspensionForce[rearLeft] += rearArb;
@@ -350,9 +393,16 @@ void Vehicle::step(double dt, const VehicleInput& input,
         const double tireCompression = config_.tire.radius - (state_.wheelHeight[index] - groundZ);
         double normalForce = 0.0;
         if (tireCompression > 0) {
+            // Keep the vertical contact-spring force (k*compression + c*rate)
+            // along world z; on a banked/graded plane the physical normal force
+            // is scaled by 1/normalZ so its vertical component still equals the
+            // vertical contact spring force and its horizontal component equals
+            // verticalLoad * slope, producing real grade/banking gravity coupling.
+            const double verticalNormalZ = std::max(surfaceNormal.z, 0.1);
             const double normalRate = -state_.wheelVerticalVelocity[index];
-            normalForce = std::max(0.0, config_.tireVerticalStiffness * tireCompression
-                                         + config_.tireVerticalDamping * normalRate);
+            normalForce = std::max(0.0, (config_.tireVerticalStiffness * tireCompression
+                                         + config_.tireVerticalDamping * normalRate)
+                                        / verticalNormalZ);
         }
         normalLoad[index] = normalForce;
 
@@ -368,10 +418,20 @@ void Vehicle::step(double dt, const VehicleInput& input,
         const Vec3 contactVelocity = worldVelocity + cross(omegaWorld, contactArm);
         const double vLong = dot(contactVelocity, heading);
         const double vLat = dot(contactVelocity, lateralDirection);
-        const double reference = std::max(std::abs(vLong), config_.tire.lowSpeed);
-        const double targetSlipRatio = (state_.wheelOmega[index] * config_.tire.radius - vLong) / reference;
-        const double targetSlipAngle = std::atan2(vLat, reference);
-        const double relaxationTime = config_.tire.relaxationLength / reference;
+        const double contactSpeed = std::hypot(vLong, vLat);
+        // Longitudinal slip uses its own longitudinal reference (preserving
+        // straight/low-speed behavior). Slip angle uses a low-speed-regularized
+        // lateral/longitudinal ratio that approaches +/-pi/2 in a pure lateral
+        // slide, and relaxation uses total contact speed so high side slip at
+        // vLong ~ 0 relaxes at L / |v| instead of L / lowSpeed.
+        const double longitudinalReference = std::max(std::abs(vLong), config_.tire.lowSpeed);
+        const double slipAngleLongitudinal = std::abs(vLong)
+            + config_.tire.lowSpeed * std::exp(-contactSpeed / config_.tire.lowSpeed);
+        const double relaxationReference = std::max(contactSpeed, config_.tire.lowSpeed);
+        const double targetSlipRatio = (state_.wheelOmega[index] * config_.tire.radius - vLong)
+            / longitudinalReference;
+        const double targetSlipAngle = std::atan2(vLat, slipAngleLongitudinal);
+        const double relaxationTime = config_.tire.relaxationLength / relaxationReference;
         const double factor = relaxationTime > 0 ? 1.0 - std::exp(-dt / relaxationTime) : 1.0;
         auto& slipRatio = state_.slipRatio[index];
         auto& slipAngle = state_.slipAngle[index];
@@ -402,8 +462,10 @@ void Vehicle::step(double dt, const VehicleInput& input,
         totalForce += chassisForce;
         totalTorque += cross(contactArm, chassisForce);
 
-        const Vec3 normalWorld = surfaceNormal * normalForce;
-        wheelAccelZ[index] = (normalWorld.z - unsprungMass * gravity - suspensionForce[index]) / unsprungMass;
+        // All tire contact force components (normal + tangential friction)
+        // act on the unsprung vertical DOF; on flat ground the friction terms
+        // have zero vertical component so legacy behavior is unchanged.
+        wheelAccelZ[index] = (tireForceWorld.z - unsprungMass * gravity - suspensionForce[index]) / unsprungMass;
     }
 
     // Aerodynamics and wheel-spin/brake dynamics.

@@ -69,6 +69,17 @@
     "centre_lsd_stiffness_nm_s_rad": 1200,
     "centre_lsd_torque_capacity_nm": 300
   },
+  "steering": {
+    "mode": "assisted",
+    "smoothing_s": 0.04,
+    "assist_limit_m_s2": 12,
+    "grip_margin": 0.92,
+    "understeer_gradient": 0.002,
+    "yaw_rate_assist": true,
+    "yaw_rate_gain": 0.12,
+    "yaw_integral_gain": 0.25,
+    "yaw_trim_limit_rad": 0.14
+  },
   "track": {
     "width_m": 14,
     "surface_grip": 1,

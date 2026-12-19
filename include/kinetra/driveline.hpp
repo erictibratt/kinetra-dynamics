@@ -36,7 +36,10 @@ struct DrivelineConfig {
     double efficiency{0.92};
     double maxClutchTorque{650.0}; // N m at full engagement
     double gearboxInertia{0.02};   // kg m^2 on the gearbox input shaft
-    double maxBrakeTorque{12000.0}; // N m at the driven axle at full pedal
+    // Legacy standalone Driveline::couple API brake torque at the driven axle.
+    // DriveSession passes brake=0 to the driveline and brakes through
+    // VehicleConfig::maxBrakeTorque instead; kept for compatibility/tests.
+    double maxBrakeTorque{12000.0};
 
     // Per-wheel torque distribution and limited-slip coupling (provisional).
     DriveLayout layout{DriveLayout::allWheelDrive};

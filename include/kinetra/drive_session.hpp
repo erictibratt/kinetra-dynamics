@@ -2,6 +2,7 @@
 
 #include "kinetra/driveline.hpp"
 #include "kinetra/engine.hpp"
+#include "kinetra/steering.hpp"
 #include "kinetra/track.hpp"
 #include "kinetra/vehicle.hpp"
 
@@ -37,12 +38,13 @@ struct DriveOptions {
     double clutchReleaseTime{0.05}; // s ramp
     double steeringSmoothing{0.04}; // s time constant
     double steeringAssistLimit{12.0}; // m/s^2 upper lateral acceleration target at speed
-    double steeringGripMargin{0.92}; // fraction of current tire grip usable by steering assist
+    double steeringGripMargin{0.92}; // fraction of current tire lateral capacity usable by steering assist
     double steeringUndersteerGradient{0.0020}; // rad/(m/s^2) steering compensation for tire slip
     bool steeringYawRateAssist{true}; // yaw-rate target PI steering trim with automatic countersteer
     double steeringYawRateGain{0.12}; // rad of front steer per rad/s yaw-rate error
     double steeringYawIntegralGain{0.25}; // rad of front steer per integrated rad/s error
     double steeringYawTrimLimit{0.14}; // rad, maximum yaw-rate steering correction
+    bool steeringRaw{false};        // opt-in raw/direct steering; bypasses speed-sensitivity, yaw countersteer and grip limiting
     bool sportShift{true};          // sporty shift schedule; false keeps the comfort schedule
     double sportUpshiftRpm{0.0};    // explicit full-throttle override; 0 = engine shift calibration
     double sportDownshiftRpm{0.0};  // explicit braking-downshift override; 0 = engine shift calibration
@@ -58,6 +60,9 @@ struct DriveOptions {
     double seededBestLap{0.0};      // s previous best lap carried from a ghost/timing file; 0 = none
     bool engineProfiling{false};    // detailed per-phase engine timers; adds Clock::now calls per step
 };
+
+[[nodiscard]] SteeringOptions steeringOptionsFrom(const DriveOptions& options);
+void applySteeringOptions(DriveOptions& options, const SteeringOptions& steering);
 
 struct DriverInput {
     double throttle{};
@@ -112,10 +117,11 @@ struct DriveTelemetry {
     double lateral{}, trackDistance{};
     double lapTime{}, bestLapTime{}, lastLapTime{};
     double z{}, roll{}, pitch{};
-    double steeringAngle{};       // rad, actual front wheel angle applied to tires
+    double steeringAngle{};       // rad, bicycle-equivalent front steer angle (VehicleState::steerAngle)
     double lateralAcceleration{}; // m/s^2, body-frame lateral specific force
     double frontSlipAngle{};      // rad, max absolute front relaxed slip angle
-    double lateralLimit{};        // m/s^2, current steering-assist lateral target
+    double lateralLimit{};        // m/s^2, current surface-limited steering-assist lateral target
+    std::array<double, 4> wheelSteerAngle{}; // rad, actual per-wheel steer angles (Ackermann + bump steer)
     double yawRateTarget{};       // rad/s, yaw-rate steering target (forward, zero when inactive)
     double steeringTrim{};        // rad, yaw-rate steering correction added to feedforward angle
     std::array<double, 4> wheelSlipRatio{};
@@ -174,6 +180,7 @@ private:
     Track track_;
     LapTimer lapTimer_;
     DriveOptions options_;
+    SteeringController steeringController_;
     Track::Projection projection_{};
     DrivelineOutput drivelineOutput_{};
     WheelDrivelineOutput drivelineWheels_{};
@@ -187,8 +194,8 @@ private:
     double trackTimer_{};
     double steeringState_{};
     double steeringTrim_{};
-    double yawIntegral_{};
     double yawRateTarget_{};
+    std::size_t surfaceHintSegment_{};
     double throttleDemand_{}, brakeDemand_{}, steerDemand_{};
     double engineThrottleCommand_{};
     double lateralLimit_{9.0};

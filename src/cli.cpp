@@ -217,6 +217,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
     options.cuda = cuda;
     options.engineProfiling = profileEngine;
     options.seededBestLap = ghost.lapTime;
+    applySteeringOptions(options, preset.steering);
     DriveSession session(std::move(cfg), std::move(preset.driveline), std::move(preset.vehicle),
                          std::move(preset.track), options);
     std::unique_ptr<LapGhostRecorder> ghostRecorder;
@@ -310,6 +311,7 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
               << " gearbox=" << gearboxId(gearbox)
               << " track=" << trackIdName(track)
               << " driveline_layout=" << driveLayoutId(layout)
+              << " steering_mode=" << (options.steeringRaw ? "raw" : "assisted")
               << " cells=" << session.engine().cellCount()
               << " backend=" << (cuda ? "cuda" : "cpu")
               << " threads=" << threads << " steps=" << profile.steps
@@ -364,6 +366,7 @@ int run(int argc, char** argv) {
     bool trackExplicit = false;
     DriveLayout driveLayoutChoice = DriveLayout::allWheelDrive;
     bool driveLayoutExplicit = false;
+    SteeringOverrides steeringOverrides;
     AudioOptions audioOptions = audioDefaultOptions();
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
@@ -393,6 +396,11 @@ int run(int argc, char** argv) {
                          "            [--drive] [--autopilot] [--profile] [--preset FILE] [--write-preset FILE]\n"
                          "            [--track oval|gp|drag]\n"
                          "            [--driveline awd|rwd|fwd] [--layout awd|rwd|fwd]\n"
+                         "            [--steering assisted|raw] [--raw-steering]\n"
+                         "            [--steering-grip-margin F] [--steering-assist-limit M_S2]\n"
+                         "            [--steering-yaw-rate-assist on|off] [--steering-understeer-gradient G]\n"
+                         "            [--steering-smoothing S] [--steering-yaw-rate-gain G] [--steering-yaw-integral-gain G]\n"
+                         "            [--steering-yaw-trim-limit RAD]\n"
                          "            [--gearbox dct|manual|sequential|automatic] [--dct|--manual|--sequential|--automatic]\n"
                          "            [--record-replay FILE] [--play-replay FILE] [--ghost FILE]\n"
                          "            [--threads N] [--backend cpu|cuda]\n"
@@ -418,6 +426,7 @@ int run(int argc, char** argv) {
         if (key == "--audio-legacy" || key == "--audio-candidate" || key == "--audio-candidate-full") { continue; }
         if (key == "--audio-diagnostics") { audioDiagnostics = true; continue; }
         if (key == "--wav-f32") { wavFloat = true; continue; }
+        if (key == "--raw-steering") { steeringOverrides.raw = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(key));
         const auto* value = argv[++i];
         if (key == "--config") configFile = value;
@@ -437,6 +446,25 @@ int run(int argc, char** argv) {
                 throw std::invalid_argument("expected driveline awd, rwd or fwd");
             driveLayoutExplicit = true;
         }
+        else if (key == "--steering") {
+            const std::string_view mode = value;
+            if (mode == "raw") steeringOverrides.raw = true;
+            else if (mode == "assisted") steeringOverrides.raw = false;
+            else throw std::invalid_argument("expected steering assisted or raw");
+        }
+        else if (key == "--steering-grip-margin") steeringOverrides.gripMargin = number(value);
+        else if (key == "--steering-assist-limit") steeringOverrides.assistLimit = number(value);
+        else if (key == "--steering-yaw-rate-assist") {
+            const std::string_view mode = value;
+            if (mode == "on") steeringOverrides.yawRateAssist = true;
+            else if (mode == "off") steeringOverrides.yawRateAssist = false;
+            else throw std::invalid_argument("expected steering-yaw-rate-assist on or off");
+        }
+        else if (key == "--steering-understeer-gradient") steeringOverrides.understeerGradient = number(value);
+        else if (key == "--steering-smoothing") steeringOverrides.smoothing = number(value);
+        else if (key == "--steering-yaw-rate-gain") steeringOverrides.yawRateGain = number(value);
+        else if (key == "--steering-yaw-integral-gain") steeringOverrides.yawIntegralGain = number(value);
+        else if (key == "--steering-yaw-trim-limit") steeringOverrides.yawTrimLimit = number(value);
         else if (key == "--write-preset") writePresetFile = value;
         else if (key == "--record-replay") recordReplayFile = value;
         else if (key == "--play-replay") playReplayFile = value;
@@ -595,6 +623,8 @@ int run(int argc, char** argv) {
     auto preset = presetFile.empty() ? defaultDrivePreset() : loadDrivePreset(presetFile);
     if (trackExplicit) applyTrackPreset(preset, argv[0], trackChoice);
     if (driveLayoutExplicit) applyDriveLayout(preset, driveLayoutChoice);
+    steeringOverrides.applyTo(preset.steering);
+    preset.validate();
     if (!writePresetFile.empty()) {
         saveDrivePreset(preset, writePresetFile);
         return 0;

@@ -14,7 +14,8 @@ namespace kinetra {
 // before calibration claims. The model is a 14-DOF 3D car: rigid 6-DOF
 // sprung chassis (x, y, z, roll, pitch, yaw), four unsprung vertical wheel
 // DOF and four wheel-spin DOF. Unsprung masses carry vertical motion only;
-// horizontal tire forces act on the sprung chassis at the contact patches.
+// horizontal tire forces act on the sprung chassis at the contact patches, so
+// horizontal acceleration and steering grip capacity both use sprungMass().
 struct VehicleConfig {
     double mass{1560.0};          // kg, total including unsprung masses
     double yawInertia{2300.0};    // kg m^2, yaw about body z
@@ -24,23 +25,37 @@ struct VehicleConfig {
     double cgToRear{1.14};        // m, CG to rear axle
     double trackWidth{1.62};      // m
     double cgHeight{0.45};        // m, static CG height above flat ground
-    double maxSteerAngle{0.55};   // rad at full steering input
+    double maxSteerAngle{0.55};   // rad at full steering input (bicycle-equivalent angle)
     double wheelInertia{1.2};     // kg m^2 per wheel
-    double maxBrakeTorque{16000.0}; // N m total at full brake demand
+    double maxBrakeTorque{16000.0}; // N m total at full brake demand (vehicle brakes)
     double brakeBiasFront{0.62};  // fraction of brake torque on front axle
     double handbrakeTorque{6000.0}; // N m on rear axle at full handbrake
     double dragArea{0.65};        // Cd * A, m^2
     double downforceArea{0.0};    // Cl * A, m^2
     double downforceFrontShare{0.45};
-    double rollStiffnessFront{0.50}; // legacy quasi-static share, kept for configuration compatibility
+    // Deprecated legacy quasi-static front roll share accepted for JSON/source
+    // compatibility; it is ignored by the 14-DOF physics. The actual roll
+    // stiffness and front share are derived from spring rates and ARB rates
+    // (see rollStiffnessFrontShare()).
+    double rollStiffnessFront{0.50};
     double airDensity{1.225};     // kg/m^3
 
     // 3D platform and suspension parameters (provisional).
     double unsprungMass{25.0};            // kg per wheel/tire/brake assembly
     double suspensionStiffnessFront{55000.0}; // N/m per corner wheel rate
     double suspensionStiffnessRear{65000.0};
-    double suspensionDampingFront{4000.0};    // N s/m per corner
+    double suspensionDampingFront{4000.0};    // N s/m per corner reference damping rate
     double suspensionDampingRear{4500.0};
+    // Fraction of damper rate allocated to compression: compression rate is
+    // 2*f*C, rebound rate is 2*(1-f)*C. 0.5 is the legacy symmetric damper and
+    // reproduces the original linear force exactly; values below 0.5 give the
+    // common stiffer-rebound/softer-compression asymmetry.
+    double damperCompressionFraction{0.5};
+    // Optional digressive blow-off: 0 disables (legacy linear damper); when
+    // positive, damper velocity above this threshold is scaled by
+    // damperBlowoffFactor while force stays continuous.
+    double damperBlowoffVelocity{0.0};    // m/s
+    double damperBlowoffFactor{1.0};      // fraction of rate above threshold (0, 1]
     double antiRollStiffnessFront{8000.0};    // N/m per compression difference across axle
     double antiRollStiffnessRear{13000.0};
     double tireVerticalStiffness{220000.0};   // N/m per tire
@@ -49,6 +64,8 @@ struct VehicleConfig {
     double maxSuspensionRebound{0.06};        // m droop travel before rebound stop
     double bumpStopStiffness{250000.0};       // N/m beyond compression travel
     double reboundStopStiffness{250000.0};    // N/m beyond rebound travel
+    double bumpStopDamping{4000.0};           // N s/m beyond compression travel
+    double reboundStopDamping{4000.0};        // N s/m beyond rebound travel
     double suspensionCamberGain{0.65};        // rad inward camber per m compression travel
     double bumpSteerGain{0.05};               // rad toe per m compression travel
     TireConfig tire{};
@@ -56,6 +73,19 @@ struct VehicleConfig {
     [[nodiscard]] double wheelbase() const { return cgToFront + cgToRear; }
     [[nodiscard]] double sprungMass() const { return mass - 4.0 * unsprungMass; }
     [[nodiscard]] double frontShare() const { return cgToRear / wheelbase(); }
+    // Quasi-static roll stiffness from two corner springs and an ARB defined
+    // as force = kArb * (compressionLeft - compressionRight): K_roll =
+    // 0.5 * trackWidth^2 * (kSpring + 2*kArb) per axle.
+    [[nodiscard]] double frontRollStiffness() const {
+        return 0.5 * trackWidth * trackWidth * (suspensionStiffnessFront + 2.0 * antiRollStiffnessFront);
+    }
+    [[nodiscard]] double rearRollStiffness() const {
+        return 0.5 * trackWidth * trackWidth * (suspensionStiffnessRear + 2.0 * antiRollStiffnessRear);
+    }
+    [[nodiscard]] double rollStiffnessFrontShare() const {
+        const double total = frontRollStiffness() + rearRollStiffness();
+        return total > 0.0 ? frontRollStiffness() / total : 0.0;
+    }
     void validate() const;
 };
 
@@ -82,7 +112,7 @@ struct VehicleState {
     double vx{}, vy{}, vz{};       // m/s, body-frame CG velocity
     double yawRate{}, rollRate{}, pitchRate{}; // rad/s, body-frame angular velocity
     double ax{}, ay{};             // m/s^2, body-frame horizontal specific force (non-gravity)
-    double steerAngle{};           // rad, front wheel steer angle
+    double steerAngle{};           // rad, bicycle-equivalent front steer angle at road plane (before Ackermann/toe)
     Quat orientation{};            // body-to-world unit quaternion
     std::array<double, 4> wheelOmega{};      // rad/s, positive forward rolling
     std::array<double, 4> slipRatio{};       // relaxed
@@ -96,7 +126,7 @@ struct VehicleState {
     std::array<double, 4> wheelHeight{};       // m, wheel-centre world z
     std::array<double, 4> wheelVerticalVelocity{}; // m/s
     std::array<double, 4> camber{};            // rad, wheel inclination from body roll
-    std::array<double, 4> wheelSteerAngle{};   // rad, per-wheel road-wheel steer angle (Ackermann front axle)
+    std::array<double, 4> wheelSteerAngle{};   // rad, actual per-wheel road-wheel steer angle (Ackermann + bump steer)
     [[nodiscard]] double speed() const { return std::hypot(vx, vy); }
     [[nodiscard]] double speed3D() const { return std::sqrt(vx * vx + vy * vy + vz * vz); }
     [[nodiscard]] double drivenAxleOmega() const { return 0.5 * (wheelOmega[rearLeft] + wheelOmega[rearRight]); }

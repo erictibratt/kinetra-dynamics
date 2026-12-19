@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kinetra/driveline.hpp"
+#include "kinetra/steering.hpp"
 #include "kinetra/track.hpp"
 #include "kinetra/vehicle.hpp"
 
@@ -17,6 +18,7 @@ struct DrivePreset {
     VehicleConfig vehicle;
     DrivelineConfig driveline;
     TrackConfig track;
+    SteeringOptions steering;
 
     void validate() const;
 };

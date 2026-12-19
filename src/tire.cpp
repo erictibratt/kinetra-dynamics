@@ -32,8 +32,12 @@ void TireConfig::validate() const {
     if (!(peakFriction > 0)) throw std::invalid_argument("tire peak friction must be positive");
     if (!(peakSlipRatio > 0)) throw std::invalid_argument("tire peak slip ratio must be positive");
     if (!(peakSlipAngle > 0 && peakSlipAngle < 1.3)) throw std::invalid_argument("tire peak slip angle out of range");
-    if (!(shapeB > 0 && shapeC > 0 && shapeE >= 0 && shapeE < 1))
-        throw std::invalid_argument("tire shape coefficients out of range");
+    // The Magic-Formula-shaped argument C*atan(bs - E*(bs - atan(bs))) grows
+    // monotonically to C*pi/2. Requiring 1 < C <= 2 guarantees sin() reaches
+    // its peak once, then decreases monotonically without ever becoming
+    // negative (which would reverse/invert tire force at large slip).
+    if (!(shapeB > 0 && shapeC > 1.0 && shapeC <= 2.0 && shapeE >= 0 && shapeE < 1))
+        throw std::invalid_argument("tire shape coefficients out of range (C in (1, 2], E in [0, 1))");
     if (!(loadReference > 0 && loadSensitivity >= 0 && loadSensitivity <= 1))
         throw std::invalid_argument("tire load parameters out of range");
     if (!(relaxationLength >= 0 && lowSpeed > 0 && rollingResistance >= 0))

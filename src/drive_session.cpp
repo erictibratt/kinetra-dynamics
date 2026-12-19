@@ -66,19 +66,6 @@ constexpr GearboxProfile gearboxProfile(GearboxType type) {
     }
 }
 
-double lateralGripCapacity(const VehicleConfig& config, const VehicleState& state, double surfaceGrip) {
-    double totalForce = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        const auto index = static_cast<std::size_t>(i);
-        const double load = std::max(0.0, state.normalLoad[index]);
-        if (load <= 0.0) continue;
-        const double loadRatio = std::clamp(load / config.tire.loadReference, 0.05, 3.0);
-        const double loadScale = std::clamp(1.0 - config.tire.loadSensitivity * (loadRatio - 1.0), 0.35, 1.35);
-        totalForce += config.tire.peakFriction * surfaceGrip * loadScale * load;
-    }
-    return totalForce / std::max(config.mass, 1.0);
-}
-
 } // namespace
 
 std::string_view gearboxId(GearboxType type) {
@@ -101,6 +88,33 @@ bool parseGearbox(std::string_view id, GearboxType& result) {
         }
     }
     return false;
+}
+
+SteeringOptions steeringOptionsFrom(const DriveOptions& options) {
+    SteeringOptions result;
+    result.smoothing = options.steeringSmoothing;
+    result.assistLimit = options.steeringAssistLimit;
+    result.gripMargin = options.steeringGripMargin;
+    result.understeerGradient = options.steeringUndersteerGradient;
+    result.yawRateAssist = options.steeringYawRateAssist;
+    result.yawRateGain = options.steeringYawRateGain;
+    result.yawIntegralGain = options.steeringYawIntegralGain;
+    result.yawTrimLimit = options.steeringYawTrimLimit;
+    result.raw = options.steeringRaw;
+    return result;
+}
+
+void applySteeringOptions(DriveOptions& options, const SteeringOptions& steering) {
+    steering.validate();
+    options.steeringSmoothing = steering.smoothing;
+    options.steeringAssistLimit = steering.assistLimit;
+    options.steeringGripMargin = steering.gripMargin;
+    options.steeringUndersteerGradient = steering.understeerGradient;
+    options.steeringYawRateAssist = steering.yawRateAssist;
+    options.steeringYawRateGain = steering.yawRateGain;
+    options.steeringYawIntegralGain = steering.yawIntegralGain;
+    options.steeringYawTrimLimit = steering.yawTrimLimit;
+    options.steeringRaw = steering.raw;
 }
 
 double sportLimiterCeilingRpm(const EngineConfig& engineConfig, GearboxType gearbox,
@@ -214,10 +228,12 @@ TrackConfig defaultTrackConfig() {
 DriveSession::DriveSession(EngineConfig engineConfig, DrivelineConfig drivelineConfig,
                            VehicleConfig vehicleConfig, TrackConfig trackConfig, DriveOptions options)
     : driveline_(drivelineConfig), vehicle_(vehicleConfig), track_(std::move(trackConfig)),
-      lapTimer_(track_.length()), options_(options) {
+      lapTimer_(track_.length()), options_(options),
+      steeringController_(steeringOptionsFrom(options)) {
     drivelineConfig.validate();
     vehicleConfig.validate();
     track_.config().validate();
+    steeringOptionsFrom(options_).validate();
     if (!(options_.clutchEngageTime > 0 && options_.clutchReleaseTime > 0
           && options_.steeringSmoothing > 0 && options_.steeringAssistLimit > 0
           && options_.steeringGripMargin > 0 && options_.steeringGripMargin <= 1.0
@@ -248,6 +264,7 @@ void DriveSession::reset() {
     initial.z = startSurface.height + vehicle_.config().cgHeight;
     initial.yaw = std::atan2(start.tangentY, start.tangentX);
     projection_ = track_.project(initial.x, initial.y);
+    surfaceHintSegment_ = projection_.segment;
     surfaceGrip_ = startSurface.grip;
     surfaceHeight_ = startSurface.height;
     surfaceSlopeX_ = -startSurface.normalX / startSurface.normalZ;
@@ -264,9 +281,9 @@ void DriveSession::reset() {
     revCutTimer_ = 0;
     clutch_ = 0;
     dctManualHold_ = 0;
+    steeringController_.reset();
     steeringState_ = 0;
     steeringTrim_ = 0;
-    yawIntegral_ = 0;
     yawRateTarget_ = 0;
     throttleDemand_ = brakeDemand_ = steerDemand_ = 0;
     engineThrottleCommand_ = 0;
@@ -305,7 +322,8 @@ void DriveSession::updateTrack() {
         projection_ = track_.project(vehicle_.state().x, vehicle_.state().y);
         barrierContact_ = true;
     }
-    const auto surface = track_.surface(vehicle_.state().x, vehicle_.state().y);
+    surfaceHintSegment_ = projection_.segment;
+    const auto surface = track_.surface(projection_, vehicle_.state().x, vehicle_.state().y);
     surfaceGrip_ = surface.grip;
     surfaceHeight_ = surface.height;
     surfaceSlopeX_ = -surface.normalX / surface.normalZ;
@@ -568,77 +586,28 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         if (onEngineState) onEngineState(engine_->state());
 
         const double updatedSpeed = vehicle_.state().speed();
-        const double steerInput = steerDemand_;
-        // Steering availability is speed-sensitive and uses the nominal tire
-        // capability so low-grip surfaces (grass/run-off) do not collapse the
-        // front wheel lock. The surface grip still limits actual tire force
-        // and the yaw target below.
-        const double nominalGripCapacity = lateralGripCapacity(vehicle_.config(), vehicle_.state(), 1.0);
-        const double longitudinalUse = nominalGripCapacity > 1e-6
-            ? std::clamp(std::abs(vehicle_.state().ax) / nominalGripCapacity, 0.0, 0.92)
-            : 0.0;
-        const double gripReserve = std::sqrt(std::max(0.15, 1.0 - longitudinalUse * longitudinalUse));
-        const double lateralLimit = std::min(options_.steeringAssistLimit,
-                                              nominalGripCapacity * options_.steeringGripMargin * gripReserve);
-        lateralLimit_ = lateralLimit;
-        // Speed-sensitive feedforward steering: at low speed full lock is
-        // available; with speed the wheel angle shrinks toward the
-        // grip-limited bicycle angle (plus an understeer-gradient term).
-        const double understeerFactor = 1.0 + options_.steeringUndersteerGradient
-            * updatedSpeed * updatedSpeed / vehicle_.config().wheelbase();
-        double assist = std::min(1.0,
-            lateralLimit * understeerFactor * vehicle_.config().wheelbase()
-            / std::max(25.0, updatedSpeed * updatedSpeed) / vehicle_.config().maxSteerAngle);
-        if (!options_.steeringYawRateAssist) {
-            const double frontSlip = std::max(std::abs(vehicle_.state().slipAngle[frontLeft]),
-                                              std::abs(vehicle_.state().slipAngle[frontRight]));
-            const double peakFrontSlip = vehicle_.config().tire.peakSlipAngle;
-            if (frontSlip > 0.95 * peakFrontSlip) {
-                assist *= std::clamp(1.0 - (frontSlip - 0.95 * peakFrontSlip) / (0.8 * peakFrontSlip), 0.75, 1.0);
-            }
-        }
-        assist = std::clamp(assist, 0.0, 1.0);
-        const double feedforward = steerInput * assist;
-        double steerTarget = feedforward;
-        yawRateTarget_ = 0.0;
-        steeringTrim_ = 0.0;
-        if (options_.steeringYawRateAssist && vehicle_.state().vx > 1.0) {
-            // Forza-style normal steering: driver input maps to a desired
-            // yaw rate bounded by both the kinematic full-lock response and
-            // available lateral grip. A PI trim adjusts the actual front
-            // steering angle toward that target (adding angle under
-            // understeer and automatically countersteering on oversteer).
-            const double vx = vehicle_.state().vx;
-            const double kinematicYaw = vx * std::tan(vehicle_.config().maxSteerAngle)
-                                      / std::max(vehicle_.config().wheelbase(), 0.25);
-            const double gripYaw = lateralLimit / std::max(vx, 1.0);
-            yawRateTarget_ = steerInput * std::min(kinematicYaw, gripYaw);
-            const double yawError = yawRateTarget_ - vehicle_.state().yawRate;
-            const double kp = options_.steeringYawRateGain;
-            const double ki = options_.steeringYawIntegralGain;
-            const double limit = options_.steeringYawTrimLimit;
-            double rawTrim = kp * yawError + ki * yawIntegral_;
-            if (ki > 1e-12) {
-                const double candidateIntegral = yawIntegral_ + yawError * dt;
-                const double maxIntegral = limit / ki;
-                const double clampedIntegral = std::clamp(candidateIntegral, -maxIntegral, maxIntegral);
-                const double candidateTrim = kp * yawError + ki * clampedIntegral;
-                if ((candidateTrim > limit && yawError > 0.0)
-                    || (candidateTrim < -limit && yawError < 0.0)) {
-                    // Hold the integral at the saturation boundary (anti-windup).
-                    rawTrim = kp * yawError + ki * yawIntegral_;
-                } else {
-                    yawIntegral_ = clampedIntegral;
-                    rawTrim = candidateTrim;
-                }
-            }
-            steeringTrim_ = std::clamp(rawTrim, -limit, limit);
-            steerTarget = std::clamp(feedforward + steeringTrim_ / vehicle_.config().maxSteerAngle, -1.0, 1.0);
-        } else {
-            yawIntegral_ = 0.0;
-        }
-        steeringState_ += (steerTarget - steeringState_)
-                        * (1.0 - std::exp(-dt / options_.steeringSmoothing));
+        const auto& vehicleState = vehicle_.state();
+        const double nominalGripCapacity = lateralGripCapacity(vehicle_.config(), vehicleState, 1.0);
+        const double surfaceGripCapacity = lateralGripCapacity(vehicle_.config(), vehicleState, surfaceGrip_);
+        SteeringControllerInput steeringInput;
+        steeringInput.dt = dt;
+        steeringInput.steerInput = steerDemand_;
+        steeringInput.speed = updatedSpeed;
+        steeringInput.vx = vehicleState.vx;
+        steeringInput.longitudinalAccel = vehicleState.ax;
+        steeringInput.yawRate = vehicleState.yawRate;
+        steeringInput.frontSlipAngle = std::max(std::abs(vehicleState.slipAngle[frontLeft]),
+                                                std::abs(vehicleState.slipAngle[frontRight]));
+        steeringInput.nominalCapacity = nominalGripCapacity;
+        steeringInput.surfaceCapacity = surfaceGripCapacity;
+        steeringInput.maxSteerAngle = vehicle_.config().maxSteerAngle;
+        steeringInput.wheelbase = vehicle_.config().wheelbase();
+        steeringInput.peakSlipAngle = vehicle_.config().tire.peakSlipAngle;
+        const auto& steering = steeringController_.update(steeringInput);
+        lateralLimit_ = steering.lateralLimit;
+        yawRateTarget_ = steering.yawRateTarget;
+        steeringTrim_ = steering.steeringTrim;
+        steeringState_ = steering.steerCommand;
 
         autoHolding_ = options_.autoHold && throttleDemand_ < 0.04 && vehicle_.state().speed() < 0.45;
         double brake = std::clamp(std::isfinite(input.brake) ? input.brake : 0.0, 0.0, 1.0);
@@ -656,13 +625,14 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         if (options_.stabilityAssist && !autoHolding_ && vehicle_.state().vx > 4.0) {
             const double escVx = vehicle_.state().vx;
             double desiredYawRate{};
-            if (options_.steeringYawRateAssist && vehicle_.state().vx > 1.0) {
+            if (!options_.steeringRaw && options_.steeringYawRateAssist && vehicle_.state().vx > 0.5) {
                 desiredYawRate = yawRateTarget_;
             } else {
                 const double effectiveWheelbase = vehicle_.config().wheelbase()
                     + options_.steeringUndersteerGradient * escVx * escVx;
-                desiredYawRate = escVx * std::tan(steeringState_) / std::max(effectiveWheelbase, 0.5);
-                const double maxYawRate = nominalGripCapacity * options_.steeringGripMargin / std::max(escVx, 2.0);
+                const double steerAngle = std::clamp(steeringState_ * vehicle_.config().maxSteerAngle, -1.25, 1.25);
+                desiredYawRate = escVx * std::tan(steerAngle) / std::max(effectiveWheelbase, 0.5);
+                const double maxYawRate = surfaceGripCapacity * options_.steeringGripMargin / std::max(escVx, 2.0);
                 desiredYawRate = std::clamp(desiredYawRate, -maxYawRate, maxYawRate);
             }
             const double yawError = desiredYawRate - vehicle_.state().yawRate;
@@ -702,6 +672,24 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         }
         vehicleAccumulator_ += dt;
         if (vehicleAccumulator_ + 1e-12 >= options_.vehicleStep) {
+            // Continuous track surface update at the vehicle physics substep
+            // (rather than a 20 ms control tick): height, normal/slopes and
+            // grip stay consistent across longitudinal grade and banking and
+            // remove the vertical step kicks at speed on GP elevation.
+            const auto vehiclePosition = vehicle_.state();
+            projection_ = track_.projectNear(vehiclePosition.x, vehiclePosition.y,
+                                             surfaceHintSegment_, surfaceHintSegment_);
+            const auto surface = track_.surface(projection_, vehiclePosition.x, vehiclePosition.y);
+            surfaceGrip_ = surface.grip;
+            surfaceHeight_ = surface.height;
+            surfaceSlopeX_ = -surface.normalX / surface.normalZ;
+            surfaceSlopeY_ = -surface.normalY / surface.normalZ;
+            surfaceRefX_ = vehiclePosition.x;
+            surfaceRefY_ = vehiclePosition.y;
+            vehicleInput.surfaceGrip = surfaceGrip_;
+            vehicleInput.surfaceHeight = surfaceHeight_;
+            vehicleInput.surfaceSlopeX = surfaceSlopeX_;
+            vehicleInput.surfaceSlopeY = surfaceSlopeY_;
             std::array<double, 4> meanDrive{}, meanInertia{};
             for (int i = 0; i < 4; ++i) {
                 const auto index = static_cast<std::size_t>(i);
@@ -754,6 +742,7 @@ DriveTelemetry DriveSession::telemetry() const {
     for (int i = 0; i < 4; ++i) {
         const auto index = static_cast<std::size_t>(i);
         result.wheelSlipRatio[index] = vehicle.slipRatio[index];
+        result.wheelSteerAngle[index] = vehicle.wheelSteerAngle[index];
         result.normalLoad[index] = vehicle.normalLoad[index];
         result.suspensionCompression[index] = vehicle.suspensionCompression[index];
         result.wheelOmega[index] = vehicle.wheelOmega[index];
@@ -796,8 +785,19 @@ DriverInput autopilotInput(const DriveSession& session) {
     const double distanceSquared = std::max(1.0, dx * dx + dy * dy);
     const double curvature = 2.0 * left / distanceSquared;
     const double desiredLateralAcceleration = speed * speed * curvature;
-    const double lateralLimit = std::max(1.0, session.steeringLateralLimit());
-    input.steer = std::clamp(desiredLateralAcceleration / lateralLimit, -1.0, 1.0);
+    if (session.options().steeringRaw) {
+        // Raw autopilot: invert the bicycle mapping onto the direct steering
+        // range instead of using the assisted lateral-limit normalization.
+        const double effectiveWheelbase = session.vehicle().config().wheelbase()
+            + session.options().steeringUndersteerGradient * speed * speed;
+        const double desiredSteer = speed > 0.5
+            ? std::atan(desiredLateralAcceleration * effectiveWheelbase / (speed * speed))
+            : 0.0;
+        input.steer = std::clamp(desiredSteer / session.vehicle().config().maxSteerAngle, -1.0, 1.0);
+    } else {
+        const double lateralLimit = std::max(1.0, session.steeringLateralLimit());
+        input.steer = std::clamp(desiredLateralAcceleration / lateralLimit, -1.0, 1.0);
+    }
 
     double targetSpeed = 34.0;
     for (double distance : {0.0, 10.0, 20.0, 35.0, 55.0, 80.0}) {
