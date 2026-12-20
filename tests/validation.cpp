@@ -1018,17 +1018,34 @@ void preparedStepLimit(bool thermal = false) {
         fresh.replaceState(pipe.state());
         check(std::abs(pipe.stableStep(0.25) / fresh.stableStep(0.25) - 1) < 2e-15, "prepared CFL vs direct scan");
     };
+    auto verifyStep = [&](double dt, bool linear) {
+        Pipe fresh = pipe;
+        fresh.replaceState(pipe.state());
+        check(pipe.stage(dt, linear, StepLimit::prepareNext), "cached primitive step");
+        check(fresh.stage(dt, linear, StepLimit::prepareNext), "fresh primitive step");
+        auto identical = [](Gas a, Gas b) {
+            return a.mass == b.mass && a.momentum == b.momentum && a.energy == b.energy && a.fresh == b.fresh;
+        };
+        check(identical(pipe.fluxLeft(), fresh.fluxLeft()) && identical(pipe.fluxRight(), fresh.fluxRight())
+              && pipe.wallHeat() == fresh.wallHeat(), "cached primitive flux and heat parity");
+        pipe.commit();
+        fresh.commit();
+        for (int i = 0; i < pipe.size(); ++i)
+            check(identical(pipe.state()[i], fresh.state()[i]), "cached primitive state parity");
+        verify();
+    };
     for (int step = 0; step < 12; ++step) {
         const double dt = pipe.stableStep() * 0.75;
-        check(pipe.stage(dt, true, StepLimit::prepareNext), "prepare adaptive CFL state");
-        pipe.commit();
-        verify();
+        verifyStep(dt, true);
     }
 
     pipe.set(0, {0.6, -320, 180000, 0.3});
     verify();
-    check(pipe.stage(pipe.stableStep() * 0.5, false, StepLimit::prepareNext), "prepare first-order CFL state");
-    pipe.commit();
+    verifyStep(pipe.stableStep() * 0.5, false);
+    pipe.right = {BoundaryType::prescribed, {}, {1e9, 0, 1e9, 0}};
+    check(!pipe.stage(pipe.stableStep() * 0.5, true, StepLimit::prepareNext), "primitive cache rejected trial");
+    pipe.right = Boundary{};
+    verifyStep(pipe.stableStep() * 0.5, true);
     pipe.setGeometry(areas, 0.04, 1e7, 520);
     verify();
 }
@@ -1037,7 +1054,10 @@ void workerParity(const EngineConfig& cfg) {
     Engine serial(cfg);
     Engine parallel(cfg);
     parallel.setThreadCount(6);
-    const Control control{0.1, 0, true, true, 1e-5};
+    Control control;
+    control.throttle = 0.1;
+    control.ignition = control.starter = true;
+    control.fixedStep = 1e-5;
     for (int i = 0; i < 1000; ++i) {
         serial.step(control);
         parallel.step(control);

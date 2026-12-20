@@ -39,6 +39,7 @@ All modes use exposure `0.88` in the ACES composite (saturation `1.02–1.07`, r
 For scripted smoke tests and headless driving, use:
 
 ```powershell
+./scripts/realtime_benchmark.ps1 -Bin out -Threads 10 -Seconds 120
 ./scripts/drive3d_smoke.ps1 -Exe out/kinetra_drive.exe -Seconds 5 -Threads 10
 ./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 45 --threads 10 --capture captures/drive.bmp --log captures/drive.txt
 ./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 4 --threads 10 --camera engine --capture captures/engine.bmp --log captures/engine.txt
@@ -46,6 +47,8 @@ For scripted smoke tests and headless driving, use:
 ./out/kinetra_cli.exe --config configs/v8.json --drive --autopilot --seconds 60 --threads 10 --track gp --trace captures/gp.csv
 ./out/kinetra_drive.exe --config configs/v8.json --autopilot --seconds 6 --threads 10 --track gp --camera chase --capture captures/gp.bmp --log captures/gp.txt
 ```
+
+For live driving, the simulation is paced by frames submitted to the 48 kHz audio device. The default 80 ms source-ring target plus the 32 ms device queue gives a nominal software queue of approximately 112 ms, with up to one 256-frame block of additional run-ahead between device callbacks. `--audio-ring-ms 32..160` adjusts the source-ring target for the available hardware and scheduling conditions. The log includes the sampled latency minimum, mean and maximum, concealed and skipped late frames, device-clock status, the paced physics factor and the physics compute factor (simulated time per active simulation-chunk second, excluding idle time). On hybrid Windows hosts, the simulator places audio and rendering work on available efficiency cores when supported. The i5-12600K verification uses the automatic choice of ten performance logical workers. `scripts/realtime_benchmark.ps1` runs uncapped engine/drive scenarios and a high-quality desktop capture sequentially and applies explicit throughput, latency and starvation thresholds. See [BENCHMARKS.md](BENCHMARKS.md) for measurements and limits.
 
 The desktop drive app uses OpenGL 3.3+ (tested on OpenGL 4.6 NVIDIA) for the 3D scene and the shared WaveOut playback module for engine audio; `--ir FILE.wav` and `--source runner|tailpipe` select the exhaust conditioning source as in the engine bench. `--camera` accepts `chase`, `front` (legacy alias `cockpit`), `orbit` and `engine`; the old `--cutaway` flag is accepted for compatibility but the car shell is no longer drawn. `--dyno-threads N` overrides the background dyno-curve worker count (default: up to four workers on efficiency cores when available), and `--hide-dyno`/`--no-dyno` starts with the dyno chart panel hidden. `--quality low|medium|high|ultra` (alias `--graphics-quality`, default `high`) selects the graphics preset documented in **Graphics quality pipeline** above. Audio defaults to the conservative legacy-anchored engine chain; `--audio-legacy` restores the original legacy chain. `--hide-gauges`/`--no-gauges` starts with the gauge cluster hidden; the cluster can be toggled at any time with the GAUGES button or `H`. `--driveline awd|rwd|fwd` (alias `--layout`) sets the initial driveline layout and selector state (a custom `--preset` layout is shown unless overridden). `--no-tc`, `--no-abs`, `--no-esc`, `--no-steering-assist`, `--no-auto-hold` and `--no-idle-assist` (or `--assist NAME=on|off` and the positive `--tc`/`--abs`/`--esc`/`--steering-assist`/`--auto-hold`/`--idle-assist` flags) set the initial assist states for both `kinetra_drive.exe` and `kinetra_cli.exe --drive`/`--autopilot`; defaults are all on, invalid names/values are rejected, and assist flags on the CLI require drive mode. The `CAR_SIM_PLAN.md` document records the physics-first 3D car-simulator design and phase status.
 
@@ -63,7 +66,7 @@ Use the x64 MSVC developer environment with a Windows SDK, CMake 3.25 or newer a
 ./out/kinetra.exe --config configs/v8.json
 ```
 
-The desktop application uses Win32, WGL/OpenGL and the Windows wave output API. The portable core and CLI build with a C++20 toolchain using `-DKINETRA_DESKTOP=OFF`. CUDA and runtime-dispatched AVX2 are optional. Set `KINETRA_AVX2=OFF` for the portable scalar code path.
+The desktop application uses Win32, WGL/OpenGL and the Windows wave output API. The portable core and CLI build with a C++20 toolchain using `-DKINETRA_DESKTOP=OFF`. CUDA and runtime-dispatched AVX2 are optional. Set `KINETRA_AVX2=OFF` for the portable scalar code path. MSVC Release builds enable link-time C++ optimization (`KINETRA_MSVC_LTCG=ON`) with an independent AVX2 object for runtime dispatch. `KINETRA_MSVC_LTCG=OFF` selects the previous compilation mode.
 
 ## Headless scenarios and reports
 

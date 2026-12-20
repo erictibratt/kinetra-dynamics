@@ -1,5 +1,38 @@
 # Benchmarks
 
+## Real-time drive performance checkpoint (2026-12-20)
+
+The target host is the i5-12600K / RTX 3060 Ti with MSVC 19.44 Release, runtime AVX2, CUDA-enabled build, 400-cell V8 twin-intake constant-gas preset, default runner audio at 48 kHz, and the 1434×869 high-quality OpenGL viewport. All performance runs were sequential. The baseline is the installed `9d8a540` release copied into ignored `captures/realtime-p1/baseline/` before changes.
+
+The CPU work retains the same mesh, CFL bound, two RK stages and physical fluxes. Static geometry is packed once into AVX2 columns and each accepted RK stage prepares its next primitive state. Rejected stages invalidate the primitive cache. The engine reuses phase and collector-state calculations, closed-valve coupling bypasses unused cylinder conversion, and the drive controller reuses grip limits between vehicle updates and throttle-dependent shift thresholds within an input chunk. MSVC Release link-time C++ optimization is enabled with the AVX2 object kept separate. The renderer reuses dynamic vertex storage and uploads the opaque moving batch once across both shadow passes and the main scene. The acoustic worker sleeps between state batches instead of polling each accepted step.
+
+Several measured alternatives were rejected during this work. Hard pinning each CFD worker to an individual performance logical processor reduced the six- and eight-worker full-load factors to 0.950× and 0.999× versus baseline 1.046× and 1.049×, so the shared performance-core mask was retained. A 40 ms source-ring target gave 58.27 ms mean estimated queue latency in a 60 s V8 drive, but concealed 16 frames in one block. The subsequent 60 ms target produced 111 underrun blocks in a 120 s eight-worker run and 758 in a 120 s ten-worker run before the final scheduling and buffer changes, despite 1.142× and 1.208× active physics compute factors. The latter had a 251 ms worst-case target lag. These failures motivate measuring long runs, actual live queue health and active compute margin separately from the capped frame rate.
+
+| Uncapped scenario (CPU, 10 workers, standard audio) | Baseline factor | Optimized factor | Optimized wall time |
+|---|---:|---:|---:|
+| V8 full-load, 8 s, no trace or WAV | 1.10570× | 1.17354× | 6.817 s |
+| V8 oval autopilot, 12 s, no trace or WAV | 1.07339× | 1.13384× | 10.583 s |
+
+Both optimized uncapped cases completed with zero positivity retries, first-order fallbacks and PCM clipping. The measured 10-worker factors have 17.4% and 13.4% uncapped margin above real time. For context the 8-worker preliminary build measured 1.08973× and 1.05794× on the same scenarios. Performance varies with host scheduling and operating point.
+
+| High-quality desktop oval autopilot | Baseline (60 s, 8 workers) | Optimized (120 s, 10 workers, 80 ms ring) |
+|---|---:|---:|
+| Simulated duration | 60.127 s | 120.064 s |
+| Paced physics factor | 1.00000× | 0.99982× |
+| Active physics compute factor | unavailable | 1.23297× |
+| Worst target lag | unavailable | 41.33 ms |
+| Render FPS / 1% low | 60.00 / 53.12 | 59.98 / 55.33 |
+| CPU render average / GPU frame average | 3.91 / 6.28 ms | 3.02 / 4.58 ms |
+| Final estimated software latency | 226.08 ms | 106.67 ms |
+| Sampled mean / minimum / maximum estimated software latency | unavailable | 105.27 / 75.02 / 112.02 ms |
+| Underrun blocks / device drains | 0 / 0 | 0 / 0 |
+| Late live frames skipped | unavailable | 0 |
+| Audio-state queue full waits / peak batches | unavailable | 0 / 2 |
+
+The optimized 120 s drive completed five laps, remained on-track and logged no renderer fallback or error. Audio synthesis and rendering used the efficiency-core mask. The live physics worker and its CFD group used above-normal priority on the performance cores. The desktop compute factor divides integrated physical time by active simulation-chunk wall time, including audio-state submission, cycle averaging and backpressure, while excluding pacing sleeps and telemetry publication. The 60 s baseline was log-only and the 120 s run included a final viewport capture. Different worker counts, run durations and scheduling policies are stated to make the comparison reproducible and interpretable.
+
+Run the measured acceptance workload with `./scripts/realtime_benchmark.ps1 -Bin out -Output captures/realtime-p1/reproduce -Threads 10 -AudioRingMs 80 -Seconds 120`. It requires each headless factor ≥1.05, desktop paced factor ≥0.98, desktop compute factor ≥1.05, ≥55 FPS, zero solver retries/fallbacks, zero device underrun blocks/drains/late frames and a sampled maximum software queue latency ≤120 ms. These are host regression gates. The 2× physics-headroom target remains open.
+
 ## Test system
 
 Intel Core i5-12600K and NVIDIA GeForce RTX 3060 Ti with driver 616.56. Windows x64, MSVC 19.44 Release, runtime AVX2, CUDA 13.0. Benchmarks report simulated seconds per wall second independently of frame rate. A cell update includes both SSP-RK2 stages.

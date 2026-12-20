@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kinetra/gas.hpp"
+#include <array>
 #include <span>
 #include <vector>
 
@@ -19,6 +20,13 @@ struct Boundary {
 struct PipeCell {
     double areaLeft{}, areaRight{}, inverseVolume{};
     double drag{}, heat{}, wallTemperature{};
+};
+
+// CPU SIMD geometry is packed once when the mesh is configured. The scalar
+// and CUDA solvers continue to use the same PipeCell values.
+struct PipeCellColumns {
+    std::array<double, 4> areaLeft{}, areaRight{}, inverseVolume{};
+    std::array<double, 4> drag{}, heat{}, wallTemperature{};
 };
 
 KINETRA_HD inline Gas pipeRhs(Primitive center, PipeCell cell, Gas left, Gas right, bool variable = false) {
@@ -98,17 +106,20 @@ public:
     unsigned rejectedSteps{};
 
 private:
-    template<bool variable> void evaluate(std::span<const Gas> q, bool linear);
+    template<bool variable> void preparePrimitives(std::span<const Gas> q);
+    template<bool variable> void evaluate(bool linear);
     template<bool variable> [[nodiscard]] bool stageFields(double dt, bool linear, StepLimit limit);
     void verifyBoundaries() const;
     double dx_{};
     std::vector<Gas> state_, trial_, end_, flux_;
     std::vector<PipeCell> cells_;
+    std::vector<PipeCellColumns> cellColumns_;
     std::vector<Primitive> w_, slopes_;
     Gas finalLeft_, finalRight_;
     double wallHeat_{};
     double waveRate_{}, stagedWaveRate_{};
     bool variableGas_{};
+    bool primitivesCurrent_{}, primitivesStaged_{};
 };
 
 } // namespace kinetra

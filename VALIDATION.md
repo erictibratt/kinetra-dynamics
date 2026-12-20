@@ -1,5 +1,12 @@
 # Validation
 
+## Real-time processing and playback-clock regression (2026-12-20)
+
+- The CUDA-enabled MSVC 19.44 Release build ran all eight CTest cases successfully (214.41 s): `validation` 190.21 s, `vehicle_physics` 1.36 s, `visual_model` 6.76 s, `engine_operations` 6.93 s, `acoustic_waveguide` 0.20 s, `audio_state_queue` 0.05 s, `cuda_parity` 0.19 s and `cuda_engine_conservation` 8.69 s. The CPU/AVX2 and CUDA paths are covered by this build.
+- The prepared-CFL test compares cached and forcibly regenerated primitives on 11 variable-area cells for constant and temperature-dependent gas, with exact conserved-state, both boundary-flux and wall-heat equality. It also checks a first-order step, direct state edit, rejected nonphysical boundary trial and geometry/CFL invalidation. The worker-parity test explicitly requests the 10 µs fixed timestep and compares every conserved variable and RPM across one and six workers.
+- `audio_state_queue` checks ordered delivery over 20,003 accepted-state packets, partial batches, ring wrap-around and closure with empty/full queues. The live queue batches 64 states and holds at most 64 published batches. The audio timestamp contract is unchanged.
+- The live playback deadline uses the submitted 48 kHz frame count. A device failure selects wall-clock pacing. Concealed device frames and any subsequently skipped overdue live frames are independently logged. These counters must remain zero in successful steady playback acceptance runs. `scripts/realtime_benchmark.ps1` provides the sequential workload and explicit runtime thresholds.
+
 Run `ctest --test-dir build/cuda -V` for the CPU analytical suite, vehicle physics, vehicle visual model, engine operations, CUDA parity and CUDA engine conservation. A CPU-only build runs the first four cases. The benchmark and trace exporters retain the raw records used by the comparison scripts.
 
 ## Animated steering wheel, column and rack mechanism (Phase 7B, 2026-12-19)

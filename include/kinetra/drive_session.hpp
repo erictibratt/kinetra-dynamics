@@ -241,7 +241,11 @@ public:
     [[nodiscard]] double steeringLateralLimit() const { return lateralLimit_; }
 
 private:
-    void updateTransmission(const DriverInput& input, bool shiftUp, bool shiftDown, double dt);
+    struct ShiftThresholds {
+        double upshift{}, brakeDownshift{}, kickdown{}, downshiftUpper{};
+    };
+    void updateTransmission(const DriverInput& input, bool shiftUp, bool shiftDown, double dt,
+                            const ShiftThresholds& thresholds);
     void updateTrack();
 
     std::unique_ptr<Engine> engine_;

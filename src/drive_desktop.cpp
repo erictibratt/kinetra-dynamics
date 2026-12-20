@@ -1,4 +1,5 @@
 #include "kinetra/config.hpp"
+#include "kinetra/audio_state_queue.hpp"
 #include "kinetra/drive_session.hpp"
 #include "kinetra/dyno_curve.hpp"
 #include "kinetra/gamepad_input.hpp"
@@ -838,6 +839,7 @@ struct DynoSharedState {
     bool computing{};
     bool complete{};
     bool cached{};
+    bool changed{};
     std::string error;
 };
 
@@ -897,12 +899,19 @@ constexpr float assistButtonX = 18.0f;
 constexpr float assistButtonY = 416.0f;
 constexpr float assistButtonWidth = 282.0f;
 constexpr float assistButtonHeight = 46.0f;
+constexpr unsigned driveAudioBlockFrames = 256;
+constexpr unsigned driveAudioDefaultRingMs = 80;
+
+constexpr unsigned driveAudioPrimeFrames(unsigned ringFrames) {
+    return ringFrames + driveAudioBlockFrames * playbackBufferCount(driveAudioBlockFrames);
+}
 
 struct Options {
     std::filesystem::path config, preset, ghost, log, capture, ir;
     std::string engine;
     double seconds{};
     unsigned threads{};
+    unsigned audioRingFrames{deviceRate * driveAudioDefaultRingMs / 1000};
     bool autopilot{};
     bool cuda{};
     bool hideDyno{};
@@ -948,74 +957,54 @@ struct SharedOutput {
     int gear{1};
     double totalRatio{};
     double throughput{};
+    double computeFactor{};
+    double computeSeconds{};
+    double maxTargetLagMs{};
     std::string error;
     bool ready{};
     Clock::time_point publishTime{};
 };
 
-// Lock-free single-producer/single-consumer queue carrying engine states and
-// tire-slip excitation from the physics thread to the audio thread. Decoupling
-// audio synthesis keeps the acoustics chain off the physics critical path
-// while preserving the exact monotonic state sequence consumed by Acoustics.
-struct AudioPacket {
-    EngineState engine;
-    double tireExcitation{};
-    double speed{};
-};
+enum class DriveClockMode { priming, device, wall };
 
-class AudioPacketRing {
-public:
-    AudioPacketRing() : buffer_(capacity) {}
-    bool push(const AudioPacket& packet) {
-        const auto tail = tail_.load(std::memory_order_relaxed);
-        while (tail - head_.load(std::memory_order_acquire) >= capacity) {
-            if (closed_.load(std::memory_order_acquire)) return false;
-            std::this_thread::yield();
-        }
-        buffer_[tail & mask] = packet;
-        tail_.store(tail + 1, std::memory_order_release);
-        return true;
-    }
-    bool pop(AudioPacket& packet) {
-        const auto head = head_.load(std::memory_order_relaxed);
-        if (head == tail_.load(std::memory_order_acquire)) return false;
-        packet = buffer_[head & mask];
-        head_.store(head + 1, std::memory_order_release);
-        return true;
-    }
-    void close() {
-        closed_.store(true, std::memory_order_release);
-        while (!pop(scratch_)) {
-            if (head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire)) break;
-            std::this_thread::yield();
-        }
-    }
-
-private:
-    static constexpr std::uint64_t capacity = 8192;
-    static constexpr std::uint64_t mask = capacity - 1;
-    std::vector<AudioPacket> buffer_;
-    std::atomic<std::uint64_t> head_{};
-    std::atomic<std::uint64_t> tail_{};
-    std::atomic<bool> closed_{};
-    AudioPacket scratch_{};
-};
+std::uintptr_t efficiencyCoreAffinityMask();
 
 struct Worker {
     Worker(const Options& options, DrivePreset preset, AudioQueue& audio, std::shared_ptr<SharedInput> input,
-           std::shared_ptr<SharedOutput> output)
+           std::shared_ptr<SharedOutput> output, std::shared_ptr<AudioPlaybackClock> playbackClock)
         : options_(options), preset_(std::move(preset)), audio_(audio), input_(std::move(input)),
-          output_(std::move(output)) {
+          output_(std::move(output)), playbackClock_(std::move(playbackClock)) {
         thread_ = std::jthread([this](std::stop_token stop) { run(stop); });
     }
     ~Worker() {
         thread_.request_stop();
+        stateQueue_.close();
         if (thread_.joinable()) thread_.join();
     }
+
+    void beginPlayback(bool deviceAvailable) {
+        playbackStart_ = Clock::now();
+        clockMode_.store(deviceAvailable ? DriveClockMode::device : DriveClockMode::wall,
+                         std::memory_order_release);
+    }
+
+    bool usingPlaybackClock() const {
+        return clockMode_.load(std::memory_order_acquire) == DriveClockMode::device
+            && !playbackClock_->failed.load();
+    }
+
+    std::uint64_t concealedAudioFrames() const { return playbackClock_->concealedFrames.load(); }
+    std::uint64_t lateAudioFrames() const { return lateAudioFrames_.load(); }
+    bool playbackFailed() const { return playbackClock_->failed.load(); }
+    bool audioOnEfficiencyCores() const { return audioOnEfficiencyCores_.load(); }
+    bool physicsPriorityBoosted() const { return physicsPriorityBoosted_.load(); }
+    std::uint64_t audioQueueWaits() const { return stateQueue_.fullWaits(); }
+    std::size_t audioQueueHighWater() const { return stateQueue_.highWater(); }
 
 private:
     void run(std::stop_token stop) {
         try {
+            physicsPriorityBoosted_.store(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0);
             auto config = loadConfig(options_.config);
             LapGhost ghost;
             const bool useGhost = !options_.ghost.empty();
@@ -1084,38 +1073,57 @@ private:
             Acoustics& mixer = *mixerPtr;
             const auto begin = Clock::now();
             const double simulatedStart = session.time();
-            constexpr double lead = 0.12;
+            // Prime once, then advance according to submitted device frames.
+            // One extra sample handles rounding at a fractional CFD step.
+            const double primeTime = (driveAudioPrimeFrames(options_.audioRingFrames) + 1.0) / deviceRate;
             auto lastPublish = begin;
             CycleAverage cycleAverage;
             EngineOperatingState operating;
             double previousStateTime{};
+            double integratedTime{}, computeTime{}, maxTargetLagMs{};
             std::jthread audioThread([&](std::stop_token audioStop) {
+                // The engine dispatch uses performance cores on a hybrid CPU.
+                // Keep the batched acoustic work on available efficiency cores.
+                if (const auto mask = efficiencyCoreAffinityMask())
+                    audioOnEfficiencyCores_.store(SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(mask)) != 0);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                std::stop_callback wakeOnStop(audioStop, [&] { stateQueue_.close(); });
                 try {
                     TireAudio tireAudio(deviceRate);
-                    AudioPacket packet;
-                    for (;;) {
-                        if (!stateRing_.pop(packet)) {
-                            if (audioStop.stop_requested()) break;
-                            std::this_thread::yield();
-                            continue;
-                        }
-                        tireAudio.excite(packet.tireExcitation, packet.speed);
-                        const auto frames = mixer.update(packet.engine);
-                        for (int i = 0; i < frames.count; ++i) {
-                            auto frame = frames.values[i];
-                            if constexpr (tireSquealMixEnabled) {
-                                const auto squeal = tireAudio.sample();
-                                frame.left += squeal.left;
-                                frame.right += squeal.right;
+                    std::uint64_t skipped = 0;
+                    AudioStateQueue::Batch batch;
+                    batch.reserve(AudioStateQueue::batchSize);
+                    while (!audioStop.stop_requested() && stateQueue_.pop(batch)) {
+                        for (const auto& packet : batch) {
+                            if constexpr (tireSquealMixEnabled)
+                                tireAudio.excite(packet.tireExcitation, packet.speed);
+                            const auto frames = mixer.update(packet.engine);
+                            if (clockMode_.load(std::memory_order_acquire) == DriveClockMode::wall
+                                || playbackClock_->failed.load()) continue;
+                            for (int i = 0; i < frames.count; ++i) {
+                                auto frame = frames.values[i];
+                                if constexpr (tireSquealMixEnabled) {
+                                    const auto squeal = tireAudio.sample();
+                                    frame.left += squeal.left;
+                                    frame.right += squeal.right;
+                                }
+                                // The device already played concealment for these
+                                // deadlines. Recover time alignment on the live
+                                // output instead of growing the latency after a stall.
+                                if (skipped < playbackClock_->concealedFrames.load(std::memory_order_acquire)) {
+                                    lateAudioFrames_.store(++skipped, std::memory_order_relaxed);
+                                    continue;
+                                }
+                                if (!audio_.push(frame))
+                                    throw std::runtime_error("real-time audio queue overflow");
                             }
-                            if (audio_.size() < 16384) audio_.push(frame);
                         }
                     }
                 } catch (const std::exception& cause) {
                     std::lock_guard lock(output_->mutex);
                     if (output_->error.empty()) output_->error = cause.what();
                 }
-                stateRing_.close();
+                stateQueue_.close();
             });
             KeyboardInputFilter keyboardFilter;
             while (!stop.stop_requested()) {
@@ -1153,9 +1161,23 @@ private:
                 if (resetKeyboard) keyboardFilter.reset();
                 if (options_.autopilot) input = autopilotInput(session);
                 const auto now = Clock::now();
-                const double elapsed = std::chrono::duration<double>(now - begin).count();
-                const double targetTime = simulatedStart + elapsed + lead;
+                const auto clockMode = clockMode_.load(std::memory_order_acquire);
+                const double elapsed = clockMode == DriveClockMode::priming ? 0.0
+                    : std::max(0.0, std::chrono::duration<double>(now - playbackStart_).count());
+                const bool deviceClock = clockMode == DriveClockMode::device && !playbackClock_->failed.load();
+                const bool produceAudio = clockMode == DriveClockMode::priming || deviceClock;
+                const double wallTarget = simulatedStart + primeTime + elapsed;
+                const double deviceTarget = simulatedStart
+                    + (playbackClock_->submittedFrames.load(std::memory_order_acquire) + options_.audioRingFrames)
+                        / static_cast<double>(deviceRate);
+                // Interpolate toward the next playback block between device
+                // callbacks. The device clock still bounds the queued lead.
+                const double targetTime = deviceClock ? std::clamp(wallTarget, deviceTarget,
+                    deviceTarget + static_cast<double>(driveAudioBlockFrames) / deviceRate) : wallTarget;
+                if (clockMode != DriveClockMode::priming)
+                    maxTargetLagMs = std::max(maxTargetLagMs, 1000.0 * (targetTime - session.time()));
                 if (session.time() < targetTime - 1e-9) {
+                    const auto computeStart = Clock::now();
                     const double chunk = std::min(targetTime - session.time(), 0.006);
                     if (!options_.autopilot) {
                         // Update the keyboard shaping filter with simulated
@@ -1166,11 +1188,18 @@ private:
                         input.brake = std::max(keys.brake, analogBrake);
                         input.steer = std::clamp(keys.steer + analogSteer, -1.0, 1.0);
                     }
-                    session.advance(input, chunk, [&](const EngineState& state) {
-                        const auto& vehicle = session.vehicleState();
-                        stateRing_.push({state,
-                                         tireSquealExcitation(vehicle.slipRatio, vehicle.slipAngle, vehicle.speed()),
-                                         vehicle.speed()});
+                    integratedTime += session.advance(input, chunk, [&](const EngineState& state) {
+                        if (produceAudio) {
+                            AudioStatePacket packet{state};
+                            if constexpr (tireSquealMixEnabled) {
+                                const auto& vehicle = session.vehicleState();
+                                packet.speed = vehicle.speed();
+                                packet.tireExcitation = tireSquealExcitation(vehicle.slipRatio, vehicle.slipAngle,
+                                                                           packet.speed);
+                            }
+                            if (!stateQueue_.push(packet) && !stop.stop_requested())
+                                throw std::runtime_error("real-time audio worker stopped");
+                        }
                         const double stateDt = state.time - previousStateTime;
                         previousStateTime = state.time;
                         if (!(stateDt > 0.0) || stateDt > 0.05 || state.rpm() < 30.0) {
@@ -1186,17 +1215,21 @@ private:
                                 operating.cycleTime = state.time;
                             }
                         }
-                        operating.instantaneousRpm = state.rpm();
-                        operating.instantaneousTorqueNm = state.shaftTorque;
-                        operating.instantaneousPowerW = state.shaftTorque * state.omega;
                     });
+                    if (produceAudio && !stateQueue_.flush() && !stop.stop_requested())
+                        throw std::runtime_error("real-time audio worker stopped");
                     if (useGhost && ghostRecorder.observe(session))
                         saveLapGhost(ghostRecorder.best(), options_.ghost);
+                    computeTime += std::chrono::duration<double>(Clock::now() - computeStart).count();
                 }
                 const auto publishNow = Clock::now();
                 const double publishInterval = std::chrono::duration<double>(publishNow - lastPublish).count();
                 if (publishInterval >= 0.012) {
                     lastPublish = publishNow;
+                    const auto& state = session.engine().state();
+                    operating.instantaneousRpm = state.rpm();
+                    operating.instantaneousTorqueNm = state.shaftTorque;
+                    operating.instantaneousPowerW = state.shaftTorque * state.omega;
                     std::lock_guard lock(output_->mutex);
                     output_->telemetry = session.telemetry();
                     output_->vehicle = session.vehicleState();
@@ -1207,29 +1240,36 @@ private:
                     output_->gear = session.gear();
                     output_->totalRatio = session.driveline().config().totalRatio(session.gear());
                     output_->throughput = elapsed > 0.05
-                        ? std::clamp((session.time() - simulatedStart - lead) / elapsed, 0.0, 4.0)
+                        ? std::clamp((session.time() - simulatedStart - primeTime) / elapsed, 0.0, 4.0)
                         : 1.0;
+                    output_->computeFactor = computeTime > 0.0 ? integratedTime / computeTime : 0.0;
+                    output_->computeSeconds = computeTime;
+                    output_->maxTargetLagMs = maxTargetLagMs;
                     output_->publishTime = publishNow;
                     output_->ready = true;
                 }
                 if (session.time() >= targetTime - 1e-9) {
-                    std::unique_lock lock(input_->mutex);
-                    lock.unlock();
                     Sleep(1);
                 }
             }
         } catch (const std::exception& cause) {
             std::lock_guard lock(output_->mutex);
-            output_->error = cause.what();
+            if (output_->error.empty()) output_->error = cause.what();
         }
     }
 
     Options options_;
     DrivePreset preset_;
     AudioQueue& audio_;
-    AudioPacketRing stateRing_;
+    AudioStateQueue stateQueue_;
     std::shared_ptr<SharedInput> input_;
     std::shared_ptr<SharedOutput> output_;
+    std::shared_ptr<AudioPlaybackClock> playbackClock_;
+    Clock::time_point playbackStart_{};
+    std::atomic<DriveClockMode> clockMode_{DriveClockMode::priming};
+    std::atomic<std::uint64_t> lateAudioFrames_{};
+    std::atomic<bool> audioOnEfficiencyCores_{};
+    std::atomic<bool> physicsPriorityBoosted_{};
     std::jthread thread_;
 };
 
@@ -1248,6 +1288,9 @@ struct FrameState {
     int gear{1};
     double totalRatio{};
     double throughput{};
+    double computeFactor{};
+    double computeSeconds{};
+    double maxTargetLagMs{};
     double audioLatencyMs{-1};
     std::uint64_t audioUnderruns{};
     std::uint64_t audioDrains{};
@@ -1429,9 +1472,9 @@ public:
             if (skyVao_) gl_->DeleteVertexArrays(1, &skyVao_);
             if (staticVbo_) gl_->DeleteBuffers(1, &staticVbo_);
             if (dynamicVbo_) gl_->DeleteBuffers(1, &dynamicVbo_);
-            for (GLuint vao : {carStaticVao_, carStaticTransVao_, wheelVao_, tireVao_, caliperVao_})
+            for (GLuint vao : {carStaticVao_, carStaticTransVao_, carDynamicVao_, wheelVao_, tireVao_, caliperVao_})
                 if (vao) gl_->DeleteVertexArrays(1, &vao);
-            for (GLuint vbo : {carStaticVbo_, carStaticTransVbo_, wheelVbo_, tireVbo_, caliperVbo_})
+            for (GLuint vbo : {carStaticVbo_, carStaticTransVbo_, carDynamicVbo_, wheelVbo_, tireVbo_, caliperVbo_})
                 if (vbo) gl_->DeleteBuffers(1, &vbo);
             if (hudMapVao_) gl_->DeleteVertexArrays(1, &hudMapVao_);
             if (hudMapVbo_) gl_->DeleteBuffers(1, &hudMapVbo_);
@@ -1578,17 +1621,21 @@ public:
         const M4 carPose = M4::pose(carPosition, frame.vehicle.orientation);
 
         ensureCarStaticMeshes(frame.visual);
-        Builder carOpaque, carTransparent, worldOpaque, worldTransparent, hud, ghostBuilder;
-        carOpaque.vertices.reserve(lastDynamicOpaqueVertices_);
-        carTransparent.vertices.reserve(lastDynamicTransparentVertices_);
+        auto& carOpaque = carOpaque_;
+        auto& carTransparent = carTransparent_;
+        auto& worldOpaque = worldOpaque_;
+        auto& worldTransparent = worldTransparent_;
+        auto& hud = hud_;
+        auto& ghostBuilder = ghostBuilder_;
+        for (auto* builder : {&carOpaque, &carTransparent, &worldOpaque, &worldTransparent, &hud, &ghostBuilder})
+            builder->clear();
         hud.vertices.reserve(4096);
         hud.textVertices.reserve(24576);
         const auto buildStart = Clock::now();
         buildVehicleVisualDynamic(config_, frame.vehicle, frame.engine, frame.surface, frame.visual,
                                   visualWheelAngle_, carOpaque, carTransparent, visualMetrics_,
                                   vehicleDynamicVisualLodForQuality(quality_));
-        lastDynamicOpaqueVertices_ = std::max(lastDynamicOpaqueVertices_, carOpaque.vertices.size());
-        lastDynamicTransparentVertices_ = std::max(lastDynamicTransparentVertices_, carTransparent.vertices.size());
+        const auto carDynamicMesh = uploadMesh(carDynamicVao_, carDynamicVbo_, carOpaque, GL_DYNAMIC_DRAW);
         frameUprightTransforms_ = visualMetrics_.uprightTransforms;
         frameWheelTransforms_ = visualMetrics_.wheelTransforms;
         contactNormal_ = visualMetrics_.contactNormal;
@@ -1628,7 +1675,7 @@ public:
                 drawShadowMesh(tireVao_,tireMesh_,frameWheelTransforms_[index],lightVP,contactNormal_[index],contactOffset_[index]);
                 drawShadowMesh(caliperVao_, caliperMesh_, frameUprightTransforms_[static_cast<std::size_t>(i)], lightVP);
             }
-            drawShadowBatch(carOpaque, carPose, lightVP);
+            drawShadowMesh(carDynamicVao_, carDynamicMesh, carPose, lightVP);
             drawShadowBatch(worldOpaque, M4::identity(), lightVP);
         }
         if (useFarShadow) {
@@ -1647,7 +1694,7 @@ public:
                 drawShadowMesh(tireVao_,tireMesh_,frameWheelTransforms_[index],farLightVP,contactNormal_[index],contactOffset_[index]);
                 drawShadowMesh(caliperVao_, caliperMesh_, frameUprightTransforms_[static_cast<std::size_t>(i)], farLightVP);
             }
-            drawShadowBatch(carOpaque, carPose, farLightVP);
+            drawShadowMesh(carDynamicVao_, carDynamicMesh, carPose, farLightVP);
             drawShadowBatch(worldOpaque, M4::identity(), farLightVP);
         }
 
@@ -1698,7 +1745,7 @@ public:
             drawMesh(tireVao_,tireMesh_,frameWheelTransforms_[index],viewProjection,1.0f,false,contactNormal_[index],contactOffset_[index]);
             drawMesh(caliperVao_, caliperMesh_, frameUprightTransforms_[static_cast<std::size_t>(i)], viewProjection, 1.0f, false);
         }
-        drawBatch(carOpaque, carPose, viewProjection, 1.0f, false);
+        drawMesh(carDynamicVao_, carDynamicMesh, carPose, viewProjection, 1.0f, false);
         drawBatch(worldOpaque, M4::identity(), viewProjection, 1.0f, false);
         glEnable(GL_BLEND);
         glDepthMask(GL_FALSE);
@@ -1788,7 +1835,6 @@ public:
     int visualCollectorCount{},visualPrimaryCount{};
     VehicleVisualMetrics visualMetrics_{};
     std::size_t visualPartCount_{}, visualMaterialCount_{};
-    std::size_t lastDynamicOpaqueVertices_{}, lastDynamicTransparentVertices_{};
     std::size_t visualStaticVertices_{}, visualWheelVertices_{}, visualTireVertices_{}, visualCaliperVertices_{};
     double gpuFrameMs{}, gpuFrameMsAvg{}, gpuFrameMsMax{};
     int gpuFrameSamples{};
@@ -1964,7 +2010,7 @@ private:
         gl_->BindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
-    MeshInfo uploadMesh(GLuint& vao, GLuint& vbo, const Builder& builder) {
+    MeshInfo uploadMesh(GLuint& vao, GLuint& vbo, const Builder& builder, GLenum usage = GL_STATIC_DRAW) {
         if (builder.vertices.empty()) return {};
         if (!vao) {
             gl_->GenVertexArrays(1, &vao);
@@ -1973,7 +2019,7 @@ private:
         }
         gl_->BindBuffer(GL_ARRAY_BUFFER, vbo);
         gl_->BufferData(GL_ARRAY_BUFFER, static_cast<std::ptrdiff_t>(builder.vertices.size() * sizeof(Vtx)),
-                        builder.vertices.data(), GL_STATIC_DRAW);
+                        builder.vertices.data(), usage);
         gl_->BindBuffer(GL_ARRAY_BUFFER, 0);
         return {static_cast<GLsizei>(builder.vertices.size())};
     }
@@ -2147,7 +2193,6 @@ private:
             const auto index = static_cast<std::size_t>(i);
             visualWheelAngle_[index] += frame.vehicle.wheelOmega[index] * clamped;
         }
-        visualFrame_ = frame;
     }
 
     void addShadow(Builder& b, const FrameState& frame) {
@@ -3078,6 +3123,7 @@ private:
     GLuint staticVao_{}, staticVbo_{}, dynamicVao_{}, dynamicVbo_{}, skyVao_{};
     MeshInfo staticMesh_;
     GLuint carStaticVao_{}, carStaticVbo_{}, carStaticTransVao_{}, carStaticTransVbo_{};
+    GLuint carDynamicVao_{}, carDynamicVbo_{};
     GLuint wheelVao_{}, wheelVbo_{}, tireVao_{}, tireVbo_{}, caliperVao_{}, caliperVbo_{};
     MeshInfo carStaticMesh_, carStaticTransMesh_, wheelMesh_, tireMesh_, caliperMesh_;
     bool carStaticBuilt_{};
@@ -3124,7 +3170,7 @@ private:
     std::array<double, 4> visualWheelAngle_{};
     bool cameraInitialized_{};
     V3 smoothedEye_{}, smoothedTarget_{};
-    FrameState visualFrame_;
+    Builder carOpaque_, carTransparent_, worldOpaque_, worldTransparent_, hud_, ghostBuilder_;
     LapGhost ghost_;
     bool ghostAvailable_{};
     Builder skidMarks_;
@@ -3287,13 +3333,18 @@ public:
             ghost_ = loadLapGhost(options_.ghost);
         track_ = std::make_unique<Track>(trackConfig_);
         trackLength_ = track_->length();
+        // Keep render submission off the engine's performance-core group on
+        // hybrid hosts with sufficient efficiency cores for rendering and audio.
+        if (const auto mask = efficiencyCoreAffinityMask(); std::popcount(mask) >= 2)
+            renderOnEfficiencyCores_ = SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(mask)) != 0;
+        if (renderOnEfficiencyCores_) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        timeBeginPeriod(1);
         startEngineSession();
         ShowWindow(window_, options_.capture.empty() ? show : SW_SHOWNOACTIVATE);
         UpdateWindow(window_);
         layout();
         if (!renderer_) throw std::runtime_error(error_.empty() ? "OpenGL renderer unavailable" : error_);
         if (dynoVisible_) beginDynoForCurrentEngine();
-        timeBeginPeriod(1);
         lastTick_ = Clock::now();
         auto nextFrame = lastTick_;
         int exitCode = 0;
@@ -3562,10 +3613,11 @@ private:
         input_->assists = options_.assists;
         output_ = std::make_shared<SharedOutput>();
         audio_ = std::make_unique<AudioQueue>();
-        worker_ = std::make_unique<Worker>(options_, drivePreset_, *audio_, input_, output_);
+        auto playbackClock = std::make_shared<AudioPlaybackClock>();
+        worker_ = std::make_unique<Worker>(options_, drivePreset_, *audio_, input_, output_, playbackClock);
         if (renderer_) renderer_->setAssists(options_.assists);
         const auto primeDeadline = Clock::now() + std::chrono::milliseconds(1500);
-        while (audio_->size() < idleRingFrames && Clock::now() < primeDeadline) {
+        while (audio_->size() < driveAudioPrimeFrames(options_.audioRingFrames) && Clock::now() < primeDeadline) {
             bool failed{};
             {
                 std::lock_guard lock(output_->mutex);
@@ -3574,9 +3626,12 @@ private:
             if (failed) break;
             Sleep(2);
         }
-        started_ = Clock::now();
-        try { player_ = std::make_unique<WavePlayer>(*audio_, 0, 256); }
+        try { player_ = std::make_unique<WavePlayer>(*audio_, 0, driveAudioBlockFrames, playbackClock); }
         catch (...) { player_.reset(); }
+        worker_->beginPlayback(player_ != nullptr);
+        started_ = Clock::now();
+        realtimeSamples_.clear();
+        nextRealtimeSample_ = 1.0;
         frame_ = FrameState{};
         frame_.visual.layout = drivePreset_.driveline.layout;
         error_.clear();
@@ -3602,7 +3657,7 @@ private:
 
     void pollDyno() {
         std::lock_guard lock(dynoMutex_);
-        if (dynoShared_.key.empty() || dynoView_.key != dynoShared_.key) return;
+        if (!dynoShared_.changed || dynoShared_.key.empty() || dynoView_.key != dynoShared_.key) return;
         auto& view = dynoView_;
         const auto& shared = dynoShared_;
         view.engineId = shared.curve.engineId;
@@ -3620,6 +3675,8 @@ private:
             dynoCacheFromDisk_[shared.key] = false;
             dynoShared_.cached = true;
         }
+        dynoShared_.changed = false;
+        if (renderer_) renderer_->setDynoView(dynoView_);
     }
 
     void beginDynoForCurrentEngine() {
@@ -3627,6 +3684,10 @@ private:
         const std::string key = options_.config.generic_string();
         if (dynoView_.key == key && (dynoView_.complete || dynoView_.computing)) return;
         stopDynoWorker();
+        {
+            std::lock_guard lock(dynoMutex_);
+            dynoShared_ = DynoSharedState{};
+        }
         auto applyCompleteCurve = [&](const DynoCurve& curve) {
             dynoView_ = DynoView{};
             dynoView_.key = key;
@@ -3666,6 +3727,7 @@ private:
                 dynoShared_.curve.engineId = engineChoiceId_;
                 dynoShared_.curve.engineLabel = engineChoiceName_;
                 dynoShared_.error = cause.what();
+                dynoShared_.changed = true;
             }
             if (renderer_) renderer_->setDynoView(dynoView_);
             return;
@@ -3725,6 +3787,7 @@ private:
             dynoShared_.curve.idleRpm = cfg.idleRpm;
             dynoShared_.curve.limitRpm = cfg.limitRpm;
             dynoShared_.computing = true;
+            dynoShared_.changed = true;
         }
         if (renderer_) renderer_->setDynoView(dynoView_);
         dynoCancel_.store(false, std::memory_order_relaxed);
@@ -3745,6 +3808,7 @@ private:
                         dynoShared_.curve.progress = progress.progress;
                         dynoShared_.curve.complete = progress.complete;
                         dynoShared_.computing = !progress.complete;
+                        dynoShared_.changed = true;
                     });
                 std::lock_guard lock(dynoMutex_);
                 if (dynoShared_.key == key) {
@@ -3752,6 +3816,7 @@ private:
                     dynoShared_.computing = false;
                     dynoShared_.complete = dynoShared_.curve.complete;
                     dynoShared_.cached = false;
+                    dynoShared_.changed = true;
                 }
             } catch (const std::exception& cause) {
                 std::lock_guard lock(dynoMutex_);
@@ -3759,6 +3824,7 @@ private:
                     dynoShared_.computing = false;
                     dynoShared_.complete = false;
                     dynoShared_.error = cause.what();
+                    dynoShared_.changed = true;
                 }
             }
         });
@@ -4238,6 +4304,9 @@ private:
                 frame_.gear = output_->gear;
                 frame_.totalRatio = output_->totalRatio;
                 frame_.throughput = output_->throughput;
+                frame_.computeFactor = output_->computeFactor;
+                frame_.computeSeconds = output_->computeSeconds;
+                frame_.maxTargetLagMs = output_->maxTargetLagMs;
                 frame_.publishTime = output_->publishTime;
                 frame_.ready = true;
                 frame_.surface = track_->surface(frame_.vehicle.x, frame_.vehicle.y);
@@ -4245,15 +4314,21 @@ private:
         }
         frame_.error = error_;
         if (player_) {
-            frame_.audioLatencyMs = player_->latencyMs();
+            frame_.audioLatencyMs = worker_ && worker_->playbackFailed() ? -1.0 : player_->latencyMs();
             frame_.audioUnderruns = player_->underruns();
             frame_.audioDrains = player_->queueDrains();
+        }
+        const double elapsed = std::chrono::duration<double>(now - started_).count();
+        if (!options_.log.empty() && frame_.ready && elapsed >= nextRealtimeSample_) {
+            realtimeSamples_.push_back({elapsed, frame_.telemetry.time, frame_.telemetry.rpm,
+                frame_.computeSeconds, frame_.maxTargetLagMs, frame_.audioLatencyMs, frame_.audioUnderruns,
+                worker_ ? worker_->audioQueueWaits() : 0, worker_ ? worker_->audioQueueHighWater() : 0});
+            nextRealtimeSample_ = elapsed + 1.0;
         }
         pollDyno();
         if (renderer_) {
             renderer_->setDynoVisible(dynoVisible_);
             renderer_->setGaugesVisible(gaugesVisible_);
-            renderer_->setDynoView(dynoView_);
         }
         renderFrame(realDt);
         if (renderer_) renderer_->swapBuffers();
@@ -4330,6 +4405,7 @@ private:
         const double gaugeWarningRpm = tachometerWarningRpm(gaugeLimitRpm);
         const bool gaugeWarning = tachometerWarningActive(frame_.telemetry.rpm, gaugeLimitRpm);
         const bool gaugeLimiterActive = frame_.engine.limiter || frame_.telemetry.rpm >= gaugeLimitRpm;
+        const auto audioLatency = player_ ? player_->latencyStats() : AudioLatencyStats{};
         out << std::setprecision(9)
             << "scenario=drive3d autopilot=" << (options_.autopilot ? 1 : 0)
             << "\nengine_preset=" << engineChoiceId_
@@ -4384,6 +4460,9 @@ private:
             << "\ndrive_front_nm=" << (frame_.driveline.wheelTorque[0] + frame_.driveline.wheelTorque[1])
             << "\ndrive_rear_nm=" << (frame_.driveline.wheelTorque[2] + frame_.driveline.wheelTorque[3])
             << "\nphysics_factor=" << frame_.throughput
+            << "\nphysics_compute_factor=" << frame_.computeFactor
+            << "\nphysics_max_target_lag_ms=" << frame_.maxTargetLagMs
+            << "\nphysics_priority_boosted=" << (worker_ && worker_->physicsPriorityBoosted() ? 1 : 0)
             << "\nfps=" << fpsAvg_
             << "\nfps_1pct_low=" << (frame_.frameMsP99 > 1e-6 ? 1000.0 / frame_.frameMsP99 : 0.0)
             << "\nframe_ms_avg=" << frame_.frameMsAvg
@@ -4391,6 +4470,7 @@ private:
             << "\nframe_ms_max=" << frame_.frameMsMax
             << "\nrender_cpu_ms_avg=" << frame_.renderMsAvg
             << "\nrender_cpu_ms_max=" << frame_.renderMsMax
+            << "\nrender_efficiency_cores=" << (renderOnEfficiencyCores_ ? 1 : 0)
             << "\nvisual_header_clearance_m=" << (renderer_ ? renderer_->headerClearance : 0.0)
             << "\nvisual_header_min_bend_radius_m=" << (renderer_ ? renderer_->headerBendRadius : 0.0)
             << "\nvisual_header_collectors=" << (renderer_ ? renderer_->visualCollectorCount : 0)
@@ -4487,7 +4567,19 @@ private:
             << "\nengine_instant_power_kw=" << frame_.engine.shaftTorque * frame_.engine.omega / 1000.0
             << "\nengine_instant_power_hk=" << kilowattsToMetricHorsepower(frame_.engine.shaftTorque * frame_.engine.omega / 1000.0)
             << "\naudio_latency_ms=" << (player_ ? player_->latencyMs() : -1)
+            << "\naudio_latency_mean_ms=" << audioLatency.meanMs
+            << "\naudio_latency_min_ms=" << audioLatency.minMs
+            << "\naudio_latency_max_ms=" << audioLatency.maxMs
+            << "\naudio_ring_target_ms=" << 1000.0 * options_.audioRingFrames / deviceRate
+            << "\naudio_clock=" << (worker_ && worker_->usingPlaybackClock() ? "device" : "wall")
+            << "\naudio_device_open=" << (player_ ? 1 : 0)
+            << "\naudio_device_failed=" << (worker_ && worker_->playbackFailed() ? 1 : 0)
+            << "\naudio_efficiency_cores=" << (worker_ && worker_->audioOnEfficiencyCores() ? 1 : 0)
             << "\naudio_underrun_blocks=" << (player_ ? player_->underruns() : 0)
+            << "\naudio_starved_frames=" << (worker_ ? worker_->concealedAudioFrames() : 0)
+            << "\naudio_late_frames_skipped=" << (worker_ ? worker_->lateAudioFrames() : 0)
+            << "\naudio_state_queue_full_waits=" << (worker_ ? worker_->audioQueueWaits() : 0)
+            << "\naudio_state_queue_max_batches=" << (worker_ ? worker_->audioQueueHighWater() : 0)
             << "\naudio_device_queue_drains=" << (player_ ? player_->queueDrains() : 0)
             << "\naudio_mastering=" << audioModeName(options_.audio.mastering)
             << "\naudio_source=" << audioModeName(options_.audio.exhaustSource)
@@ -4511,6 +4603,11 @@ private:
             << "\nwindow_width=" << width_ << "\nwindow_height=" << height_
             << "\nrenderer=" << (renderer_ ? renderer_->driver() : std::string("unavailable"))
             << "\nerror=" << error_ << '\n';
+        out << "realtime_sample_header=wall_s,sim_s,rpm,compute_s,max_target_lag_ms,latency_ms,underrun_blocks,state_queue_waits,state_queue_max_batches\n";
+        for (const auto& sample : realtimeSamples_)
+            out << "realtime_sample=" << sample.wall << ',' << sample.sim << ',' << sample.rpm << ','
+                << sample.compute << ',' << sample.maxLag << ',' << sample.latency << ',' << sample.underruns << ','
+                << sample.queueWaits << ',' << sample.queueHighWater << '\n';
     }
 
     struct XInputState {
@@ -4525,6 +4622,14 @@ private:
 
     Options options_;
     WNDCLASSEXW windowClass_{};
+    bool renderOnEfficiencyCores_{};
+    struct RealtimeSample {
+        double wall{}, sim{}, rpm{}, compute{}, maxLag{}, latency{};
+        std::uint64_t underruns{}, queueWaits{};
+        std::size_t queueHighWater{};
+    };
+    std::vector<RealtimeSample> realtimeSamples_;
+    double nextRealtimeSample_{1.0};
     HWND window_{};
     int width_{1450}, height_{910};
     std::filesystem::path executablePath_;
@@ -4747,6 +4852,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
             else if (option == L"--capture") options.capture = argv[++i];
             else if (option == L"--ir") options.ir = argv[++i];
             else if (option == L"--seconds") options.seconds = std::clamp(std::stod(argv[++i]), 0.5, 600.0);
+            else if (option == L"--audio-ring-ms") {
+                const std::wstring value = argv[++i];
+                std::size_t parsed{};
+                const int ms = std::stoi(value, &parsed);
+                if (parsed != value.size() || ms < 32 || ms > 160)
+                    throw std::invalid_argument("expected audio ring target of 32 to 160 ms");
+                options.audioRingFrames = static_cast<unsigned>(ms) * deviceRate / 1000;
+            }
             else if (option == L"--threads") {
                 options.threads = static_cast<unsigned>(std::stoi(argv[++i]));
                 if (options.threads < 1 || options.threads > 12) throw std::invalid_argument("expected 1 to 12 workers");

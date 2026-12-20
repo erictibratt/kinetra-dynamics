@@ -452,7 +452,8 @@ void DriveSession::updateTrack() {
     wrongWay_ = update.wrongWay;
 }
 
-void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bool shiftDown, double dt) {
+void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bool shiftDown, double dt,
+                                      const ShiftThresholds& thresholds) {
     const double speed = vehicle_.state().speed();
     const double rpm = engine_->state().rpm();
     const double idle = engine_->config().idleRpm;
@@ -527,15 +528,10 @@ void DriveSession::updateTransmission(const DriverInput& input, bool shiftUp, bo
             const double predicted = predictedEngineRpm(speed, gear_);
             const bool locked = speed > 2.0 && clutch_ > 0.99 && drivelineOutput_.locked
                 && std::abs(drivelineOutput_.slip) < 2.0;
-            const double upshiftRpm = automaticUpshiftThresholdRpm(
-                engine_->config(), options_.gearbox, options_, input.throttle);
-            const double brakeDownshiftRpm = options_.sportShift
-                ? sportDownshiftThresholdRpm(engine_->config(), options_) : 1850.0;
-            const double kickdownRpm = options_.sportShift
-                ? sportKickdownThresholdRpm(engine_->config(), options_) : 3500.0;
-            const double downshiftTargetUpper = options_.sportShift
-                ? sportDownshiftTargetUpperRpm(engine_->config(), options_.gearbox, options_, input.throttle)
-                : 6200.0;
+            const double upshiftRpm = thresholds.upshift;
+            const double brakeDownshiftRpm = thresholds.brakeDownshift;
+            const double kickdownRpm = thresholds.kickdown;
+            const double downshiftTargetUpper = thresholds.downshiftUpper;
             const double upshiftActiveThrottle = options_.sportShift ? 0.05 : 0.15;
             if (locked) {
                 if (input.throttle > upshiftActiveThrottle && rpm > upshiftRpm
@@ -636,6 +632,17 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
     double advanced = 0;
     const double engineInertia = engine_->config().inertia + engine_->config().flywheel;
     const auto gearbox = gearboxProfile(options_.gearbox);
+    ShiftThresholds thresholds;
+    if (gearbox.automaticShift) {
+        const auto& config = engine_->config();
+        thresholds.upshift = automaticUpshiftThresholdRpm(config, options_.gearbox, options_, input.throttle);
+        thresholds.brakeDownshift = options_.sportShift ? sportDownshiftThresholdRpm(config, options_) : 1850.0;
+        thresholds.kickdown = options_.sportShift ? sportKickdownThresholdRpm(config, options_) : 3500.0;
+        thresholds.downshiftUpper = options_.sportShift
+            ? sportDownshiftTargetUpperRpm(config, options_.gearbox, options_, input.throttle) : 6200.0;
+    }
+    double nominalGripCapacity = 0.0, surfaceGripCapacity = 0.0;
+    bool gripCapacityDirty = true;
 
     while (advanced < maxSimulationTime - 1e-12) {
         const auto& state = engine_->state();
@@ -711,8 +718,13 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
 
         const double updatedSpeed = vehicle_.state().speed();
         const auto& vehicleState = vehicle_.state();
-        const double nominalGripCapacity = lateralGripCapacity(vehicle_.config(), vehicleState, 1.0);
-        const double surfaceGripCapacity = lateralGripCapacity(vehicle_.config(), vehicleState, surfaceGrip_);
+        // Normal loads change at vehicle steps and the track surface update.
+        // Between those events the steering input uses the exact same capacity.
+        if (gripCapacityDirty) {
+            nominalGripCapacity = lateralGripCapacity(vehicle_.config(), vehicleState, 1.0);
+            surfaceGripCapacity = lateralGripCapacity(vehicle_.config(), vehicleState, surfaceGrip_);
+            gripCapacityDirty = false;
+        }
         SteeringControllerInput steeringInput;
         steeringInput.dt = dt;
         steeringInput.steerInput = steerDemand_;
@@ -734,7 +746,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         steeringTrim_ = steering.steeringTrim;
         steeringState_ = steering.steerCommand;
 
-        autoHolding_ = autoHold && throttleDemand_ < 0.04 && vehicle_.state().speed() < 0.45;
+        autoHolding_ = autoHold && throttleDemand_ < 0.04 && updatedSpeed < 0.45;
         double brake = std::clamp(std::isfinite(input.brake) ? input.brake : 0.0, 0.0, 1.0);
         if (antiLockBrakes && brake > 0 && updatedSpeed > 2.0) {
             double minimumSlip = 0;
@@ -801,7 +813,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
             // (rather than a 20 ms control tick): height, normal/slopes and
             // grip stay consistent across longitudinal grade and banking and
             // remove the vertical step kicks at speed on GP elevation.
-            const auto vehiclePosition = vehicle_.state();
+            const auto& vehiclePosition = vehicle_.state();
             projection_ = track_.projectNear(vehiclePosition.x, vehiclePosition.y,
                                              surfaceHintSegment_, surfaceHintSegment_);
             const auto surface = track_.surface(projection_, vehiclePosition.x, vehiclePosition.y);
@@ -822,6 +834,7 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
                 meanInertia[index] = accumulatedReflectedInertia_[index] / vehicleAccumulator_;
             }
             vehicle_.step(vehicleAccumulator_, vehicleInput, meanDrive, meanInertia);
+            gripCapacityDirty = true;
             vehicleAccumulator_ = 0;
             accumulatedWheelDriveTorque_ = {};
             accumulatedReflectedInertia_ = {};
@@ -832,8 +845,9 @@ double DriveSession::advance(const DriverInput& input, double maxSimulationTime,
         if (trackTimer_ >= 0.02) {
             trackTimer_ = 0;
             updateTrack();
+            gripCapacityDirty = true;
         }
-        updateTransmission(input, shiftUp, shiftDown, dt);
+        updateTransmission(input, shiftUp, shiftDown, dt, thresholds);
         shiftUp = shiftDown = false;
         advanced += dt;
     }

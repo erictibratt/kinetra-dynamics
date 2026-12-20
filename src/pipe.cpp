@@ -13,10 +13,10 @@ namespace kinetra {
 int pipePrimitiveAvx2(const Gas* state,Primitive* primitive,int cells,bool variable);
 void pipeSlopesAvx2(const Primitive* state,Primitive* slopes,int cells,bool variable);
 int pipeFluxAvx2(const Primitive* state,const Primitive* slopes,Gas* flux,int count,bool variable);
-int pipeRkAvx2(const Primitive* w,const PipeCell* cells,const Gas* flux,const Gas* source,
+int pipeRkAvx2(Primitive* w,const PipeCellColumns* cells,const Gas* flux,const Gas* source,
                const Gas* initial,Gas* output,int count,double dt,bool& valid,double& heat,
                double dx,double* nextRate,bool variable);
-int pipeCflAvx2(const Gas* state,const PipeCell* cells,int count,double dx,double& rate,bool variable);
+int pipeCflAvx2(const Gas* state,const PipeCellColumns* cells,int count,double dx,double& rate,bool variable);
 
 namespace {
 bool avx2Supported() {
@@ -70,6 +70,20 @@ void Pipe::setGeometry(std::span<const double> faceArea, double friction, double
         const double heat = heatTransfer * pi * diameter / area;
         cells_[i] = {faceArea[i], faceArea[i + 1], 1 / (area * dx_), drag, heat, wallTemperature};
     }
+#ifdef KINETRA_ENABLE_AVX2
+    cellColumns_.resize(cells_.size() / 4);
+    for (std::size_t i = 0; i < cellColumns_.size() * 4; ++i) {
+        const auto& cell = cells_[i];
+        auto& columns = cellColumns_[i / 4];
+        const auto lane = i % 4;
+        columns.areaLeft[lane] = cell.areaLeft;
+        columns.areaRight[lane] = cell.areaRight;
+        columns.inverseVolume[lane] = cell.inverseVolume;
+        columns.drag[lane] = cell.drag;
+        columns.heat[lane] = cell.heat;
+        columns.wallTemperature[lane] = cell.wallTemperature;
+    }
+#endif
     waveRate_ = stagedWaveRate_ = 0;
 }
 
@@ -78,6 +92,7 @@ void Pipe::fill(Primitive initial) {
     if (!physical(value)) throw std::invalid_argument("invalid pipe state");
     std::fill(state_.begin(), state_.end(), value);
     waveRate_ = 0;
+    primitivesCurrent_ = primitivesStaged_ = false;
 }
 
 void Pipe::set(int i, Primitive w) {
@@ -85,6 +100,7 @@ void Pipe::set(int i, Primitive w) {
     if (!physical(value)) throw std::invalid_argument("invalid pipe cell state");
     state_.at(static_cast<std::size_t>(i)) = value;
     waveRate_ = 0;
+    primitivesCurrent_ = primitivesStaged_ = false;
 }
 
 void Pipe::replaceState(std::span<const Gas> state) {
@@ -92,6 +108,7 @@ void Pipe::replaceState(std::span<const Gas> state) {
         throw std::invalid_argument("invalid pipe field size or state");
     std::copy(state.begin(),state.end(),state_.begin());
     waveRate_ = 0;
+    primitivesCurrent_ = primitivesStaged_ = false;
 }
 
 double Pipe::area(int face) const {
@@ -104,7 +121,7 @@ double Pipe::stableStep(double cfl) const {
     std::size_t first=0;
 #ifdef KINETRA_ENABLE_AVX2
     static const bool avx2=avx2Supported();
-    if(avx2) first=pipeCflAvx2(state_.data(),cells_.data(),size(),dx_,rate,variableGas_);
+    if(avx2) first=pipeCflAvx2(state_.data(),cellColumns_.data(),size(),dx_,rate,variableGas_);
 #endif
     for (std::size_t i = first; i < state_.size(); ++i)
         rate = std::max(rate, pipeRate(primitive(state_[i], variableGas_), cells_[i], dx_, variableGas_));
@@ -124,7 +141,7 @@ void Pipe::verifyBoundaries() const {
         throw std::invalid_argument("periodic faces require equal areas");
 }
 
-template<bool variable> void Pipe::evaluate(std::span<const Gas> q, bool linear) {
+template<bool variable> void Pipe::preparePrimitives(std::span<const Gas> q) {
     const int n = size();
     int primitiveStart = 0;
 #ifdef KINETRA_ENABLE_AVX2
@@ -132,6 +149,13 @@ template<bool variable> void Pipe::evaluate(std::span<const Gas> q, bool linear)
     if (avx2) primitiveStart = pipePrimitiveAvx2(q.data(), w_.data(), n, variable);
 #endif
     for (int i = primitiveStart; i < n; ++i) w_[i] = primitive(q[i], variable);
+}
+
+template<bool variable> void Pipe::evaluate(bool linear) {
+    const int n = size();
+#ifdef KINETRA_ENABLE_AVX2
+    static const bool avx2 = avx2Supported();
+#endif
     const bool periodic = left.type == BoundaryType::periodic;
     const auto ghostL = periodic ? w_.back() : outside(w_.front(), left, -1, variable);
     const auto ghostR = periodic ? w_.front() : outside(w_.back(), right, 1, variable);
@@ -153,9 +177,16 @@ template<bool variable> void Pipe::evaluate(std::span<const Gas> q, bool linear)
     if (periodic) {
         flux_[0] = flux_[n] = hllc(face(n - 1, 0.5), face(0, -0.5), variable);
     } else {
-        const auto innerL = face(0, -0.5), innerR = face(n - 1, 0.5);
-        flux_[0] = left.type == BoundaryType::prescribed ? left.flow : hllc(outside(innerL, left, -1, variable), innerL, variable);
-        flux_[n] = right.type == BoundaryType::prescribed ? right.flow : hllc(innerR, outside(innerR, right, 1, variable), variable);
+        if (left.type == BoundaryType::prescribed) flux_[0] = left.flow;
+        else {
+            const auto inner = face(0, -0.5);
+            flux_[0] = hllc(outside(inner, left, -1, variable), inner, variable);
+        }
+        if (right.type == BoundaryType::prescribed) flux_[n] = right.flow;
+        else {
+            const auto inner = face(n - 1, 0.5);
+            flux_[n] = hllc(inner, outside(inner, right, 1, variable), variable);
+        }
     }
 }
 
@@ -167,7 +198,11 @@ bool Pipe::stage(double dt, bool linear, StepLimit limit) {
 
 template<bool variable> bool Pipe::stageFields(double dt, bool linear, StepLimit limit) {
     bool valid = true;
-    evaluate<variable>(state_, linear);
+    if (!primitivesCurrent_) preparePrimitives<variable>(state_);
+    // Both RK stages also prepare their output primitives. The cache is only
+    // associated with committed gas after commit, never after a rejected step.
+    primitivesCurrent_ = primitivesStaged_ = false;
+    evaluate<variable>(linear);
     finalLeft_ = flux_.front() * 0.5;
     finalRight_ = flux_.back() * 0.5;
     wallHeat_ = 0;
@@ -175,23 +210,25 @@ template<bool variable> bool Pipe::stageFields(double dt, bool linear, StepLimit
     std::size_t first=0;
 #ifdef KINETRA_ENABLE_AVX2
     static const bool avx2=avx2Supported();
-    if(avx2) first=pipeRkAvx2(w_.data(),cells_.data(),flux_.data(),state_.data(),nullptr,trial_.data(),size(),dt,valid,wallHeat_,dx_,nullptr,variable);
+    if(avx2) first=pipeRkAvx2(w_.data(),cellColumns_.data(),flux_.data(),state_.data(),nullptr,trial_.data(),size(),dt,valid,wallHeat_,dx_,nullptr,variable);
 #endif
     for (std::size_t i = first; i < state_.size(); ++i) {
         const auto& cell = cells_[i];
         const auto rhs = pipeRhs(w_[i], cell, flux_[i], flux_[i + 1], variable);
         trial_[i] = state_[i] + rhs * dt;
         if (cell.heat != 0) wallHeat_ += cell.heat * (cell.wallTemperature - w_[i].temperature(variable)) / cell.inverseVolume;
-        valid &= physical(trial_[i]);
+        const bool admissible = physical(trial_[i]);
+        valid &= admissible;
+        if (admissible) w_[i] = primitive(trial_[i], variable);
     }
     if (!valid) return false;
-    evaluate<variable>(trial_, linear);
+    evaluate<variable>(linear);
     finalLeft_ += flux_.front() * 0.5;
     finalRight_ += flux_.back() * 0.5;
     const bool prepareNext = limit == StepLimit::prepareNext;
     first=0;
 #ifdef KINETRA_ENABLE_AVX2
-    if(avx2) first=pipeRkAvx2(w_.data(),cells_.data(),flux_.data(),trial_.data(),state_.data(),end_.data(),size(),dt,valid,wallHeat_,
+    if(avx2) first=pipeRkAvx2(w_.data(),cellColumns_.data(),flux_.data(),trial_.data(),state_.data(),end_.data(),size(),dt,valid,wallHeat_,
                                   dx_,prepareNext ? &stagedWaveRate_ : nullptr,variable);
 #endif
     for (std::size_t i = first; i < state_.size(); ++i) {
@@ -200,16 +237,22 @@ template<bool variable> bool Pipe::stageFields(double dt, bool linear, StepLimit
         if (cell.heat != 0) wallHeat_ += cell.heat * (cell.wallTemperature - w_[i].temperature(variable)) / cell.inverseVolume;
         const bool admissible = physical(end_[i]);
         valid &= admissible;
-        if (prepareNext && admissible)
-            stagedWaveRate_ = std::max(stagedWaveRate_, pipeRate(primitive(end_[i], variable), cell, dx_, variable));
+        if (admissible) {
+            w_[i] = primitive(end_[i], variable);
+            if (prepareNext)
+                stagedWaveRate_ = std::max(stagedWaveRate_, pipeRate(w_[i], cell, dx_, variable));
+        }
     }
     wallHeat_ *= 0.5 * dt;
+    primitivesStaged_ = valid;
     return valid;
 }
 
 void Pipe::commit() {
     state_.swap(end_);
     waveRate_ = stagedWaveRate_;
+    primitivesCurrent_ = primitivesStaged_;
+    primitivesStaged_ = false;
 }
 
 void Pipe::advance(double dt) {

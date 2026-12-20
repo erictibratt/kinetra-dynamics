@@ -6,6 +6,8 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <algorithm>
+#include <chrono>
+#include <mutex>
 #include <thread>
 
 namespace kinetra::desktop {
@@ -28,9 +30,14 @@ struct WavePlayer::Impl {
     int block{};
     std::atomic<std::uint64_t> missedBlocks{};
     std::atomic<std::uint64_t> drainedQueues{};
+    std::shared_ptr<AudioPlaybackClock> clock;
+    mutable std::mutex statsMutex;
+    std::uint64_t latencySamples{}, latencyFramesTotal{};
+    std::size_t latencyFramesMin{}, latencyFramesMax{};
     std::jthread worker;
 
-    Impl(AudioQueue& ring,int frames):source(ring),buffers(playbackBufferCount(frames)),block(frames) {}
+    Impl(AudioQueue& ring,int frames,std::shared_ptr<AudioPlaybackClock> playbackClock)
+        :source(ring),buffers(playbackBufferCount(frames)),block(frames),clock(std::move(playbackClock)) {}
     ~Impl() {
         worker.request_stop();
         if(event) SetEvent(event);
@@ -62,6 +69,8 @@ struct WavePlayer::Impl {
 
     void play(std::stop_token stop) {
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
+        using Clock = std::chrono::steady_clock;
+        auto lastSubmission = Clock::now();
         float left=0,right=0,gain=0;
         bool submitted=false;
         while(!stop.stop_requested()) {
@@ -70,7 +79,7 @@ struct WavePlayer::Impl {
             })) ++drainedQueues;
             for(auto& buffer:buffers) {
                 if(buffer.header.dwFlags&WHDR_INQUEUE) continue;
-                bool starved=false;
+                unsigned missingFrames=0;
                 for(int i=0;i<block;++i) {
                     AudioFrame frame;
                     if(source.pop(frame)) {
@@ -81,28 +90,58 @@ struct WavePlayer::Impl {
                         left*=0.97f;
                         right*=0.97f;
                         gain=0;
-                        starved=true;
+                        ++missingFrames;
                     }
                     buffer.pcm[2*i]=pcm16(left);
                     buffer.pcm[2*i+1]=pcm16(right);
                 }
-                if(starved) ++missedBlocks;
-                if(waveOutWrite(wave,&buffer.header,sizeof(WAVEHDR))!=MMSYSERR_NOERROR) { ++missedBlocks; return; }
+                if(missingFrames) {
+                    ++missedBlocks;
+                    if(clock) clock->concealedFrames.fetch_add(missingFrames, std::memory_order_release);
+                }
+                if(waveOutWrite(wave,&buffer.header,sizeof(WAVEHDR))!=MMSYSERR_NOERROR) {
+                    ++missedBlocks;
+                    if(clock) clock->failed.store(true);
+                    return;
+                }
+                if(clock) clock->submittedFrames.fetch_add(block, std::memory_order_release);
+                lastSubmission=Clock::now();
                 submitted=true;
+            }
+            // A stalled device clock would otherwise stop a paced simulation.
+            if(clock && submitted && Clock::now()-lastSubmission>std::chrono::milliseconds(500)) {
+                clock->failed.store(true);
+                return;
+            }
+            if(submitted) {
+                const auto frames=block*buffers.size()+source.size();
+                std::lock_guard lock(statsMutex);
+                latencyFramesMin=latencySamples?std::min(latencyFramesMin,frames):frames;
+                latencyFramesMax=std::max(latencyFramesMax,frames);
+                latencyFramesTotal+=frames;
+                ++latencySamples;
             }
             WaitForSingleObject(event,40);
         }
     }
 };
 
-WavePlayer::WavePlayer(AudioQueue& source,unsigned device,int blockFrames) {
+WavePlayer::WavePlayer(AudioQueue& source,unsigned device,int blockFrames,
+                       std::shared_ptr<AudioPlaybackClock> clock) {
     if(blockFrames<128||blockFrames>2048) throw std::invalid_argument("audio block size out of range");
-    impl_=std::make_unique<Impl>(source,blockFrames);
+    impl_=std::make_unique<Impl>(source,blockFrames,std::move(clock));
     impl_->start(device);
 }
 WavePlayer::~WavePlayer()=default;
 std::uint64_t WavePlayer::underruns() const { return impl_->missedBlocks.load(std::memory_order_relaxed); }
 std::uint64_t WavePlayer::queueDrains() const { return impl_->drainedQueues.load(std::memory_order_relaxed); }
 double WavePlayer::latencyMs() const { return (impl_->block*impl_->buffers.size()+impl_->source.size())*1000.0/deviceRate; }
+AudioLatencyStats WavePlayer::latencyStats() const {
+    std::lock_guard lock(impl_->statsMutex);
+    if(!impl_->latencySamples) return {};
+    constexpr double scale=1000.0/deviceRate;
+    return {static_cast<double>(impl_->latencyFramesTotal)/impl_->latencySamples*scale,
+            impl_->latencyFramesMin*scale,impl_->latencyFramesMax*scale};
+}
 
 } // namespace kinetra::desktop

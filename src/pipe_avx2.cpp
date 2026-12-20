@@ -183,8 +183,8 @@ template<bool variable> int solve(Columns l,Columns r,Gas* output) {
     return _mm256_movemask_pd(_mm256_or_pd(admissible,_mm256_or_pd(supersonicLeft,supersonicRight)));
 }
 
-Vec4 field(const PipeCell* cells,double PipeCell::*member) {
-    return _mm256_setr_pd(cells[0].*member,cells[1].*member,cells[2].*member,cells[3].*member);
+Vec4 field(const std::array<double, 4>& values) {
+    return _mm256_loadu_pd(values.data());
 }
 
 bool validColumns(Columns q, Vec4 kinetic) {
@@ -286,7 +286,7 @@ int pipeFluxAvx2(const Primitive* state,const Primitive* slopes,Gas* flux,int co
 }
 
 template<bool variable>
-int pipeRk(const Primitive* state,const PipeCell* cells,const Gas* flux,const Gas* source,
+int pipeRk(Primitive* state,const PipeCellColumns* cells,const Gas* flux,const Gas* source,
                const Gas* initial,Gas* output,int count,double dt,bool& valid,double& heat,
                double dx,double* nextRate) {
     const int vectorCount=count&~3;
@@ -295,11 +295,12 @@ int pipeRk(const Primitive* state,const PipeCell* cells,const Gas* flux,const Ga
     const auto sign=_mm256_set1_pd(-0.0);
     for(int i=0;i<vectorCount;i+=4) {
         const auto w=gather(state+i);
-        const auto al=field(cells+i,&PipeCell::areaLeft), ar=field(cells+i,&PipeCell::areaRight);
-        const auto iv=field(cells+i,&PipeCell::inverseVolume);
-        const auto drag=field(cells+i,&PipeCell::drag);
-        const auto transfer=field(cells+i,&PipeCell::heat);
-        const auto target=field(cells+i,&PipeCell::wallTemperature);
+        const auto& geometry=cells[i/4];
+        const auto al=field(geometry.areaLeft), ar=field(geometry.areaRight);
+        const auto iv=field(geometry.inverseVolume);
+        const auto drag=field(geometry.drag);
+        const auto transfer=field(geometry.heat);
+        const auto target=field(geometry.wallTemperature);
         const auto fl=gather(flux+i),fr=gather(flux+i+1),q=gather(source+i);
         const auto force=Vec4(-1)*drag*w.rho*w.u*Vec4(_mm256_andnot_pd(_mm256_set1_pd(-0.0),w.u.value));
         const auto wall=transfer*(target-gasTemperature<variable>(w));
@@ -325,6 +326,10 @@ int pipeRk(const Primitive* state,const PipeCell* cells,const Gas* flux,const Ga
             const auto rate=cflRate<variable>(result,kinetic,absolute,drag,transfer,dx);
             largest = _mm256_max_pd(largest,rate.value);
         }
+        if (admissible) {
+            const auto pressure = conservativePressure<variable>(result, kinetic);
+            scatter(Columns{result.rho, speed, pressure, result.fresh / result.rho}, state+i, &Primitive::rho);
+        }
         scatter(result,output+i,&Gas::mass);
     }
     double values[4]{};
@@ -337,7 +342,7 @@ int pipeRk(const Primitive* state,const PipeCell* cells,const Gas* flux,const Ga
     return vectorCount;
 }
 
-int pipeRkAvx2(const Primitive* state,const PipeCell* cells,const Gas* flux,const Gas* source,
+int pipeRkAvx2(Primitive* state,const PipeCellColumns* cells,const Gas* flux,const Gas* source,
                const Gas* initial,Gas* output,int count,double dt,bool& valid,double& heat,
                double dx,double* nextRate,bool variable) {
     return variable?pipeRk<true>(state,cells,flux,source,initial,output,count,dt,valid,heat,dx,nextRate)
@@ -345,7 +350,7 @@ int pipeRkAvx2(const Primitive* state,const PipeCell* cells,const Gas* flux,cons
 }
 
 template<bool variable>
-int pipeCfl(const Gas* state,const PipeCell* cells,int count,double dx,double& rate) {
+int pipeCfl(const Gas* state,const PipeCellColumns* cells,int count,double dx,double& rate) {
     const int vectorCount=count&~3;
     const auto sign=_mm256_set1_pd(-0.0);
     auto largest=_mm256_setzero_pd();
@@ -353,8 +358,9 @@ int pipeCfl(const Gas* state,const PipeCell* cells,int count,double dx,double& r
         const auto q=gather(state+i);
         const auto u=q.u/q.rho;
         const Vec4 speed=_mm256_andnot_pd(sign,u.value);
+        const auto& geometry=cells[i/4];
         const auto bound=cflRate<variable>(q,Vec4(0.5)*q.u*u,speed,
-                field(cells+i,&PipeCell::drag),field(cells+i,&PipeCell::heat),dx);
+                field(geometry.drag),field(geometry.heat),dx);
         largest=_mm256_max_pd(largest,bound.value);
     }
     double values[4]{};
@@ -363,7 +369,7 @@ int pipeCfl(const Gas* state,const PipeCell* cells,int count,double dx,double& r
     return vectorCount;
 }
 
-int pipeCflAvx2(const Gas* state,const PipeCell* cells,int count,double dx,double& rate,bool variable) {
+int pipeCflAvx2(const Gas* state,const PipeCellColumns* cells,int count,double dx,double& rate,bool variable) {
     return variable?pipeCfl<true>(state,cells,count,dx,rate):pipeCfl<false>(state,cells,count,dx,rate);
 }
 

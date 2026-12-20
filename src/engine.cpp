@@ -156,6 +156,7 @@ public:
         }
 #ifdef _WIN32
         affinity_ = requestedAffinity ? requestedAffinity : cpuTopology().performanceMask;
+        workerPriority_ = GetThreadPriority(GetCurrentThread());
         if (affinity_) {
             const auto previous = SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(affinity_));
             if (previous) previousAffinity_ = static_cast<std::uintptr_t>(previous);
@@ -168,6 +169,8 @@ public:
             for(unsigned i=1;i<count;++i) workers_.emplace_back([this,i]{
 #ifdef _WIN32
                 pinCurrentThread(affinity_);
+                if (workerPriority_ != THREAD_PRIORITY_ERROR_RETURN)
+                    SetThreadPriority(GetCurrentThread(), workerPriority_);
 #endif
                 run(i);
             });
@@ -286,6 +289,7 @@ private:
 #ifdef _WIN32
     std::uintptr_t affinity_{};
     std::uintptr_t previousAffinity_{};
+    int workerPriority_{THREAD_PRIORITY_NORMAL};
 #endif
     double dt_{};
     bool linear_{};
@@ -638,17 +642,20 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
                          throttleArea,airbox.area(airbox.size()),inlet,false)};
     }
 
+    std::array<Primitive, 2> collectorState{};
+    for (int bank = 0; bank < 2; ++bank)
+        if (tails_[bank] >= 0) collectorState[bank] = collectors_[bank].state(variable);
     for (std::size_t i = 0; i < cylinders_.size(); ++i) {
         auto& cyl = nextCylinders_[i];
         const double phase = wrap(state_.angle - layout_[i].phase, cycle);
+        stagePhase_[i] = phase;
         const double middle = phase + 0.5 * delta;
         cyl.intakeLift = valveLift(config_.intake, middle - intakeOffset);
         cyl.exhaustLift = valveLift(config_.exhaust, middle - exhaustOffset);
         auto& intake = pipes_[runners_[i][0]];
         auto& exhaust = pipes_[runners_[i][1]];
         intake.left = {BoundaryType::ambient, plenum[plenumCount==2?layout_[i].bank:0]};
-        exhaust.right = {BoundaryType::ambient, collectors_[layout_[i].bank].state(variable)};
-        const auto cylinder = cyl.state();
+        exhaust.right = {BoundaryType::ambient, collectorState[layout_[i].bank]};
         const auto inletEnd = port(runners_[i][0],false);
         const auto exhaustEnd = port(runners_[i][1],true);
         const double runnerArea = intake.area(intake.size());
@@ -657,15 +664,19 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
             const double ratio = valveThroat/runnerArea;
             valveThroat /= std::sqrt(1+flapLoss*ratio*ratio);
         }
+        const double exhaustThroat = config_.exhaustDischarge * valveArea(config_.exhaust, cyl.exhaustLift);
+        // A closed restriction only uses the reflected pipe-wall pressure;
+        // its cylinder primitive is unnecessary while both valves are closed.
+        const auto cylinder = !(valveThroat <= 0 && exhaustThroat <= 0) ? cyl.state() : Primitive{};
         intake.right = {BoundaryType::prescribed, {}, restriction<variable>(inletEnd,cylinder,
                          valveThroat,runnerArea,inletEnd,false)};
         exhaust.left = {BoundaryType::prescribed, {}, restriction<variable>(cylinder, exhaustEnd,
-                    config_.exhaustDischarge*valveArea(config_.exhaust,cyl.exhaustLift), exhaust.area(0), exhaustEnd, true)};
+                    exhaustThroat, exhaust.area(0), exhaustEnd, true)};
     }
     for (int bank = 0; bank < 2; ++bank) {
         if (tails_[bank] < 0) continue;
         auto& tail=pipes_[tails_[bank]];
-        const auto collector=collectors_[bank].state(variable);
+        const auto collector=collectorState[bank];
         tail.left = {BoundaryType::ambient, collector};
         nextReflection_[bank+2]=reflectedPressure(reflection_[bank+2],port(tails_[bank],false),ambient,1,
                                                  config_.tailDiameter*0.5,dt,variable);
@@ -674,7 +685,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         if(crossover_[bank]>=0) {
             auto& duct=pipes_[crossover_[bank]];
             duct.left={BoundaryType::ambient,collector};
-            duct.right={BoundaryType::ambient,config_.crossover==1?collectors_[1].state(variable):merge_.state(variable)};
+            duct.right={BoundaryType::ambient,config_.crossover==1?collectorState[1]:merge_.state(variable)};
         }
     }
     if (detailedProfiling_) profile_.couplingSeconds += elapsed(start);
@@ -720,6 +731,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
     nextState_.indicatedTorque = 0;
     nextState_.mechanicalForce = 0;
     nextState_.valveSeatVelocity = 0;
+    const double pistonArea = config_.pistonArea();
 
     for (std::size_t i = 0; i < cylinders_.size(); ++i) {
         auto& cyl = nextCylinders_[i];
@@ -752,7 +764,7 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         cyl.gas.momentum = 0;
         if (!physical(cyl.gas)) return false;
 
-        const double phase = wrap(state_.angle - layout_[i].phase, cycle);
+        const double phase = stagePhase_[i];
         const auto position = slider(config_, phase + delta);
         const double beforeWork = cyl.gas.energy;
         const double ratio = cyl.volume / position.volume;
@@ -809,13 +821,13 @@ template<bool variable> bool Engine::stage(const Control& control, double dt, bo
         }
         nextState_.cylinderBurning[static_cast<std::size_t>(i)] = cyl.burnFuel > 0 && cyl.burnProgress < 1;
         const auto thermodynamic = cyl.state();
-        const double surface = 2 * config_.pistonArea() + 4 * cyl.volume / config_.bore;
+        const double surface = 2 * pistonArea + 4 * cyl.volume / config_.bore;
         const double heat = config_.heatTransfer * surface * (config_.wallTemperature - thermodynamic.temperature(variable)) * dt;
         cyl.gas.energy += heat;
         nextBalance_.cylinderHeat += heat;
         if (!physical(cyl.gas)) return false;
         nextState_.cylinderPressure[i] = thermodynamic.p;
-        nextState_.mechanicalForce += (thermodynamic.p - atmosphere) * config_.pistonArea();
+        nextState_.mechanicalForce += (thermodynamic.p - atmosphere) * pistonArea;
         const auto& prior = cylinders_[i];
         if (cyl.intakeLift < seatLift && prior.intakeLift >= seatLift)
             nextState_.valveSeatVelocity += (prior.intakeLift - cyl.intakeLift) / dt;

@@ -283,9 +283,11 @@ int runDrive(EngineConfig cfg, DrivePreset preset, double seconds, unsigned thre
         session.advance(input, dt, [&](const EngineState& state) {
             if (!mixer) return;
             const auto begin = Clock::now();
-            const auto& vehicle = session.vehicleState();
-            tireAudio.excite(tireSquealExcitation(vehicle.slipRatio, vehicle.slipAngle, vehicle.speed()),
-                             vehicle.speed());
+            if constexpr (tireSquealMixEnabled) {
+                const auto& vehicle = session.vehicleState();
+                const double speed = vehicle.speed();
+                tireAudio.excite(tireSquealExcitation(vehicle.slipRatio, vehicle.slipAngle, speed), speed);
+            }
             AudioStemFrames stems;
             const auto frames = mixer->update(state, mix, stemWriters.active ? &stems : nullptr);
             audioSeconds += std::chrono::duration<double>(Clock::now() - begin).count();
